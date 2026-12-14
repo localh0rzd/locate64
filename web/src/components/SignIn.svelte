@@ -5,11 +5,14 @@
     onsubmit,
     failure,
     notice = null,
+    onsetup = null,
   }: {
     onsubmit: (username: string, password: string) => void;
     failure: { retryAfter: number | null } | null;
     /** Something the page has to say after signing out (for example that the local data could not be deleted). */
     notice?: string | null;
+    /** Setup is still required: the way back to the setup page. */
+    onsetup?: (() => void) | null;
   } = $props();
   let username = $state("");
   let password = $state("");
@@ -29,4 +32,5 @@
     {#if failure}<p class="query-error" role="alert">{failure.retryAfter === null ? t("ui-sign-in-failed") : t("ui-sign-in-rate-limited", { seconds: failure.retryAfter })}</p>{/if}
     <button type="submit">{t("ui-sign-in")}</button>
   </form>
+  {#if onsetup}<button type="button" onclick={onsetup}>{t("ui-setup-back")}</button>{/if}
 </main>

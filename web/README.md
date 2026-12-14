@@ -43,7 +43,11 @@ npm run check   # svelte-check
 npm run dev     # Vite dev server; run `npm run wasm` first. API calls go to the dev origin, so proxy /api yourself or use the built bundle
 ```
 
-Pages: the search window at the base, the settings page at `settings` below
+Pages: while the Admin has no password (`server-info.setup_required`) the
+sign-in page is replaced by the setup page (`src/components/Setup.svelte`: the
+one-time setup token and the new password, which signs in as the Admin; "Sign in
+instead" leads to the sign-in page, which offers the way back). The search
+window at the base, the settings page at `settings` below
 it (a client route; the Server serves `index.html` for it). The User menu's
 "API tokens" and "Saved searches" items open the settings page, at those
 sections; its Back button and its Saved searches link return to the search

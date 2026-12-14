@@ -102,7 +102,12 @@ proxy settings.)
   start, so a password changed through the API is reverted by the next restart;
   remove the variable to let the stored one stand). Without it the Server
   prints `Admin setup token (one-time): ...` to its log until a password is
-  set through `POST /api/v1/setup/admin-password`. When the Admin already has
+  set. The web app shows a setup page for it (paste the token, choose the
+  password twice; you are signed in as the Admin); without a browser, call
+  `POST /api/v1/setup/admin-password` with `{"token": ..., "password": ...}`.
+  The setup page appears while `GET /api/v1/server-info` says
+  `setup_required` (the Admin has no password); "Sign in instead" leads to the
+  normal sign-in page. When the Admin already has
   a password it logs `Admin password is already set; no setup step needed`
   instead (`locate64 service install` reads both lines).
 - **Logs** (operational messages and one JSON audit line per event) go to
@@ -804,6 +809,10 @@ url: https://127.0.0.1:26464
 setup token: ...
 open the URL and use the one-time setup token to choose the Admin password
 ```
+
+The web app opens on a setup page while the Admin has no password: paste the
+token there and choose the password. (`POST /api/v1/setup/admin-password`
+does the same without a browser.)
 
 If the Admin already has a password it says `the Admin is already set up; no
 setup token is needed`; if the token is not in the log it prints the command

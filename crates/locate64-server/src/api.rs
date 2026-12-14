@@ -1773,6 +1773,7 @@ async fn server_info(
         // HTTP/2 has no Host header, only the request's authority
         .or_else(|| uri.authority().map(|a| a.as_str().to_string()))
         .unwrap_or_default();
+    let setup_required = !app.store.admin_has_password()?;
     let mut methods = vec!["password"];
     if app.oidc().is_some() {
         methods.push("oidc");
@@ -1783,6 +1784,7 @@ async fn server_info(
         "guest_access": guest_access,
         "guest_has_access": guest_has_access,
         "sign_in_methods": methods,
+        "setup_required": setup_required,
     })))
 }
 

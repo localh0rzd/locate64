@@ -838,6 +838,12 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
 });
 
 describe("the sign-in screen after signing out", () => {
+  it("shows the sign-out notice on the setup page too", async () => {
+    const { default: Setup } = await import("../src/components/Setup.svelte");
+    render(Setup, { onsubmit: async () => {}, onsignin: () => {}, failure: null, notice: "Local data could not be deleted" });
+    expect((await screen.findByText(/could not be deleted/)).getAttribute("role")).toBe("status");
+  });
+
   it("tells what went wrong while signing out, such as local data that could not be deleted", async () => {
     const SignIn = (await import("../src/components/SignIn.svelte")).default;
     render(SignIn, { onsubmit: () => {}, failure: null, notice: "Local data could not be deleted" });

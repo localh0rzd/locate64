@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { baseUrl, routeOf, serverKey } from "./lib/base";
-  import { loadSession, PublicUrlCache, signIn, type Session } from "./lib/bootstrap";
+  import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session } from "./lib/bootstrap";
+  import { fetchServerInfo } from "./lib/http";
   import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
@@ -20,6 +21,7 @@
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
   import Settings from "./components/Settings.svelte";
+  import Setup from "./components/Setup.svelte";
   import SignIn from "./components/SignIn.svelte";
   import Toast from "./components/Toast.svelte";
 
@@ -31,8 +33,11 @@
   let heldLink: string | null = null;
   const doFetch: typeof fetch = (...args) => fetch(...args);
 
-  let screen = $state<"loading" | "sign-in" | "error" | "link-invalid" | "ready">("loading");
+  let screen = $state<"loading" | "sign-in" | "setup" | "error" | "link-invalid" | "ready">("loading");
   let signInFailure = $state<{ retryAfter: number | null } | null>(null);
+  // The Admin has no password yet (`server-info.setup_required`, read each time the sign-in page is about to show).
+  let setupRequired = $state(false);
+  let setupFailure = $state<"token" | "other" | null>(null);
   let view = $state.raw<ViewState | null>(null);
   let notice = $state<{ id: string; text: string } | null>(null);
   // Each boot() takes a number; a boot that is no longer the latest drops what it fetched.
@@ -85,7 +90,8 @@
       // a failed load keeps the Query for the Retry; open() still checks the principal
       if (result.state !== "error") resume = null;
       // Signed out, the model's route for a Hit link is the sign-in page; the address is left alone, so signing in lands on the Hit.
-      screen = result.state;
+      if (result.state === "sign-in") showSignIn(result.setupRequired);
+      else screen = result.state;
       return;
     }
     let followed: FollowedHitLink | null = null;
@@ -100,11 +106,38 @@
         resume = null;
         dropWindow();
         signInFailure = null;
-        screen = "sign-in";
+        await signInScreen(id);
         return;
       }
     }
     await open(result.session, id, followed);
+  }
+
+  /** `server-info` with a time limit: a read that hangs counts as a failed one (`null`). */
+  async function readServerInfo() {
+    let timer: number | undefined;
+    const limit = new Promise<null>((resolve) => (timer = window.setTimeout(() => resolve(null), 5000)));
+    try {
+      return await Promise.race([fetchServerInfo(doFetch, base), limit]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  /** The sign-in page, or the setup page while the Admin has no password. */
+  function showSignIn(setup: boolean) {
+    setupRequired = setup;
+    setupFailure = null;
+    signInFailure = null;
+    screen = setup ? "setup" : "sign-in";
+  }
+
+  /** Reads `setup_required` afresh (no boot ran: what an earlier boot knew may be stale) and shows the page for it. */
+  async function signInScreen(id: number) {
+    screen = "loading";
+    const info = await readServerInfo();
+    if (id !== bootId) return;
+    showSignIn(info?.setupRequired === true);
   }
 
   function dropWindow() {
@@ -325,18 +358,14 @@
     // only the sign-in the link asked for leads back to it; the Guest's own "Sign in" does not
     if (forHitLink && heldLink !== null) history.replaceState({}, "", new URL("open" + heldLink, base));
     heldLink = null;
-    screen = "sign-in";
+    void signInScreen(bootId);
   }
 
   function signedOut() {
     bootId++; // a boot still waiting must not bring the window back
     resume = null;
-    teardown();
-    view = null;
-    host = null;
-    settingsHost = null;
-    settingsView = null;
-    screen = "sign-in";
+    dropWindow();
+    void signInScreen(bootId);
   }
 
   onMount(() => {
@@ -369,6 +398,31 @@
     if (result.ok) await boot();
     else signInFailure = { retryAfter: result.retryAfter };
   }
+
+  async function setup(token: string, password: string) {
+    const id = bootId; // another screen (a sign-in, a sign-out) taking over ends this setup
+    setupFailure = null;
+    signInFailure = null;
+    const set = await setAdminPassword(doFetch, base, token, password);
+    if (id !== bootId) return;
+    if (!set.ok) {
+      setupFailure = set.reason;
+      if (set.reason === "token") {
+        // set elsewhere meanwhile: then the sign-in page, else the page stays with what was typed
+        const info = await readServerInfo();
+        if (id === bootId && info?.setupRequired === false) showSignIn(false);
+      }
+      return;
+    }
+    // the same path as a normal sign-in, as the Admin; if only that fails, the password exists: the sign-in page
+    const result = await signIn(doFetch, base, "admin", password);
+    if (id !== bootId) return;
+    if (result.ok) await boot();
+    else {
+      showSignIn(false);
+      signInFailure = { retryAfter: result.retryAfter };
+    }
+  }
 </script>
 
 <Toast />
@@ -381,7 +435,9 @@
     <button type="button" onclick={boot}>{t("ui-retry")}</button>
   </main>
 {:else if screen === "sign-in"}
-  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} />
+  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} onsetup={setupRequired ? () => showSignIn(true) : null} />
+{:else if screen === "setup"}
+  <Setup onsubmit={setup} onsignin={() => ((signInFailure = null), (screen = "sign-in"))} failure={setupFailure} notice={notice?.text ?? null} />
 {:else if screen === "link-invalid"}
   <LinkInvalid />
 {:else if view && host}

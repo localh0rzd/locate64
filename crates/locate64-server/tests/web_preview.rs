@@ -217,6 +217,7 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
             user("reader", Permission::Content),
             user("viewer", Permission::Metadata),
         ],
+        admin_password: Some("admin-pw".into()),
         ..Seed::default()
     };
     let mut options = ServerOptions::new(state.path().to_path_buf(), seed);
@@ -324,6 +325,7 @@ async fn local_search_server(
             user("syncer", Permission::Metadata),
             user("other", Permission::Metadata),
         ],
+        admin_password: Some("admin-pw".into()),
         ..Seed::default()
     };
     let mut options = ServerOptions::new(state.path().to_path_buf(), seed);

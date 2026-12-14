@@ -13,6 +13,7 @@ vi.mock("../src/lib/wasm", async () => {
     createModel: async (sources: unknown, platform: unknown) => (platforms.push(platform), new wasm.SearchWindowModel(JSON.stringify(sources), JSON.stringify(platform))),
     createSettingsModel: async (platform: unknown) => new wasm.SettingsWindowModel(JSON.stringify(platform)),
     loadTransformPresets: async () => JSON.parse(wasm.transformPresets()),
+    hitLinkRoute: async (query: string, access: string, databases: string[]) => JSON.parse(wasm.hitLinkRoute(query, access, JSON.stringify(databases))),
   };
 });
 
@@ -506,5 +507,302 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
       await search();
       expect(await screen.findByLabelText("Password")).toBeTruthy();
     });
+  });
+});
+
+describe.skipIf(!existsSync(wasmFile))("First Admin password on the web", () => {
+  const FRESH = { guest_access: false, guest_has_access: false, setup_required: true };
+  const SETUP_PATH = "api/v1/setup/admin-password";
+
+  /** A fresh Server: the setup answers by `setup`, and a successful one makes the Admin's password exist. */
+  function freshServer(setup: (body: any) => Response = () => new Response(null, { status: 204 }), extra: Parameters<typeof serverOf>[0] = {}) {
+    const bodies: any[] = [];
+    const sessions: any[] = [];
+    const server = serverOf({
+      info: FRESH,
+      ...extra,
+      route: (c, init) => {
+        if (c.path.endsWith(SETUP_PATH)) {
+          const body = JSON.parse(String(init?.body));
+          bodies.push(body);
+          const r = setup(body);
+          if (r.ok) (server.info as Record<string, unknown>).setup_required = false;
+          return r;
+        }
+        if (c.path.endsWith("api/v1/session") && c.method === "POST") sessions.push(JSON.parse(String(init?.body)));
+        return extra.route?.(c, init);
+      },
+    });
+    return { ...server, bodies, sessions };
+  }
+
+  const fill = async (token: string, password: string, again = password) => {
+    await fireEvent.input(await screen.findByLabelText("Setup token"), { target: { value: token } });
+    await fireEvent.input(screen.getByLabelText("Password"), { target: { value: password } });
+    await fireEvent.input(screen.getByLabelText("Repeat the password"), { target: { value: again } });
+  };
+
+  it("shows the setup page instead of the sign-in page while the Admin has no password, with the fixed user name and the right autocomplete", async () => {
+    freshServer();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByLabelText("Setup token");
+    expect(screen.getByText(/Admin setup token \(one-time\):/)).toBeTruthy();
+    const user = screen.getByDisplayValue("admin") as HTMLInputElement;
+    expect(user.readOnly).toBe(true);
+    expect(user.autocomplete).toBe("username");
+    expect((screen.getByLabelText("Setup token") as HTMLInputElement).autocomplete).toBe("off");
+    expect((screen.getByLabelText("Password") as HTMLInputElement).autocomplete).toBe("new-password");
+    expect((screen.getByLabelText("Repeat the password") as HTMLInputElement).autocomplete).toBe("new-password");
+  });
+
+  it("shows the sign-in page for an older Server without the field", async () => {
+    serverOf({ info: { guest_access: false, guest_has_access: false } });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    expect(await screen.findByLabelText("Username")).toBeTruthy();
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+  });
+
+  it("shows the sign-in page when server-info cannot be read", async () => {
+    serverOf({ route: (c) => (c.path.endsWith("api/v1/server-info") ? reply({}, 500) : undefined) });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    expect(await screen.findByLabelText("Username")).toBeTruthy();
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+  });
+
+  it("gives a Guest who can see a Database the search window first, and the setup page when the Guest asks to sign in", async () => {
+    serverOf({ info: { setup_required: true } });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByText("Guest");
+    await fireEvent.click(within(screen.getByRole("navigation", { name: "Menu" })).getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByLabelText("Setup token")).toBeTruthy();
+  });
+
+  it("shows the setup page for a Hit link that needs a sign-in", async () => {
+    serverOf({
+      info: { setup_required: true },
+      route: (c) => (c.path.endsWith("api/v1/databases") ? reply([{ name: "other" }]) : undefined),
+    });
+    history.replaceState({}, "", "/open?db=media&path=%2Fpics%2FBeach.jpg");
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    expect(await screen.findByLabelText("Setup token")).toBeTruthy();
+  });
+
+  it("refuses passwords that differ without sending a request", async () => {
+    const { bodies } = freshServer();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "one", "two");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("do not match");
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("sends the token without surrounding white space and the password as typed, then signs in as the Admin and opens the window", async () => {
+    const { bodies, sessions } = freshServer();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("  tok-123\n", " pw with spaces ");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await screen.findByText("Mirror");
+    expect(bodies).toEqual([{ token: "tok-123", password: " pw with spaces " }]);
+    expect(sessions).toEqual([{ username: "admin", password: " pw with spaces " }]);
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+  });
+
+  it("follows a Hit link in the address after the setup", async () => {
+    freshServer();
+    history.replaceState({}, "", "/open?db=media&path=%2Fpics%2FBeach.jpg");
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await screen.findByText("Mirror");
+    // the link was followed (and dropped from the address) by the window the setup opened
+    await waitFor(() => expect(location.search).toBe(""));
+    expect(await screen.findByText("Beach.jpg")).toBeTruthy();
+  });
+
+  it("does nothing on a second submit while one runs", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const { bodies } = freshServer(() => new Response(null, { status: 204 }), {
+      route: undefined,
+    });
+    // slow the endpoint down by wrapping fetch
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith(SETUP_PATH)) await gate;
+      return inner(url, init);
+    });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    const button = screen.getByRole("button", { name: "Set the password" });
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+    release();
+    await screen.findByText("Mirror");
+    expect(bodies).toHaveLength(1);
+  });
+
+  it("says a refused token is wrong or no longer valid, and keeps what was typed", async () => {
+    freshServer(() => reply({ code: "invalid_setup_token" }, 403));
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("old", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/wrong or no longer valid.*newest/);
+    expect((screen.getByLabelText("Setup token") as HTMLInputElement).value).toBe("old");
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("pw");
+  });
+
+  it("has its own text for any other failure", async () => {
+    freshServer(() => reply({ code: "internal" }, 500));
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    const text = (await screen.findByRole("alert")).textContent!;
+    expect(text).toContain("could not be set");
+    expect(text).not.toContain("wrong or no longer valid");
+  });
+
+  it("shows the sign-in page, not the setup page, when only the sign-in after the setup fails", async () => {
+    freshServer(undefined, { route: (c) => (c.path.endsWith("api/v1/session") && c.method === "POST" ? reply({ code: "x" }, 500) : undefined) });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await waitFor(() => expect(screen.queryByLabelText("Setup token")).toBeNull());
+    expect(screen.getByLabelText("Username")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Set the Admin password" })).toBeNull();
+  });
+
+  it("leads from 'Sign in instead' to the sign-in page, which offers the way back while setup is required", async () => {
+    freshServer();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: "Sign in instead" }));
+    expect(await screen.findByLabelText("Username")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Set the Admin password" }));
+    expect(await screen.findByLabelText("Setup token")).toBeTruthy();
+  });
+
+  it("shows the sign-in page after a sign-out that follows the setup", async () => {
+    freshServer();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await screen.findByText("Mirror");
+    await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Sign out" }));
+    expect(await screen.findByLabelText("Username")).toBeTruthy();
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Set the Admin password" })).toBeNull();
+  });
+
+  it("never puts the token or password in the address, localStorage or the console", async () => {
+    freshServer();
+    const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn"), vi.spyOn(console, "info")];
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("secret-token", "secret-pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await screen.findByText("Mirror");
+    expect(location.href).not.toContain("secret");
+    expect(JSON.stringify({ ...localStorage })).not.toContain("secret");
+    expect(JSON.stringify(logs.map((l) => l.mock.calls))).not.toContain("secret");
+  });
+
+  /** Holds back the setup request until `release()`. */
+  function holdSetup() {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith(SETUP_PATH)) await gate;
+      return inner(url, init);
+    });
+    return () => release();
+  }
+
+  it("shows a waiting text and leaves 'Sign in instead' off while the setup request runs", async () => {
+    freshServer();
+    const release = holdSetup();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    expect(await screen.findByText("Setting the password…")).toBeTruthy();
+    const instead = screen.getByRole("button", { name: "Sign in instead" }) as HTMLButtonElement;
+    expect(instead.disabled).toBe(true);
+    await fireEvent.click(instead);
+    expect(screen.getByLabelText("Setup token")).toBeTruthy();
+    release();
+    await screen.findByText("Mirror");
+  });
+
+  it("clears an old sign-in failure when the pages are switched", async () => {
+    freshServer(undefined, { route: (c) => (c.path.endsWith("api/v1/session") && c.method === "POST" ? reply({ code: "x" }, 401) : undefined) });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: "Sign in instead" }));
+    await fireEvent.input(await screen.findByLabelText("Username"), { target: { value: "bob" } });
+    await fireEvent.input(screen.getByLabelText("Password"), { target: { value: "x" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByText("Sign-in failed");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the Admin password" }));
+    await screen.findByLabelText("Setup token");
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in instead" }));
+    await screen.findByRole("button", { name: "Set the Admin password" });
+    expect(screen.queryByText("Sign-in failed")).toBeNull();
+  });
+
+  it("keeps the sign-in failure when only the sign-in after the setup fails", async () => {
+    freshServer(undefined, { route: (c) => (c.path.endsWith("api/v1/session") && c.method === "POST" ? reply({ code: "x" }, 401) : undefined) });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("tok", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    expect(await screen.findByText("Sign-in failed")).toBeTruthy();
+  });
+
+  it("shows the sign-in page when the server-info read before it hangs", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let hang = false;
+      serverOf({ route: (c) => (hang && c.path.endsWith("api/v1/server-info") ? (new Promise(() => {}) as any) : undefined) });
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await vi.advanceTimersByTimeAsync(10);
+      await screen.findByText("Guest");
+      hang = true;
+      await fireEvent.click(within(screen.getByRole("navigation", { name: "Menu" })).getByRole("button", { name: "Sign in" }));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(screen.getByLabelText("Password")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("goes to the sign-in page after a refused token when the password was set elsewhere meanwhile, else keeps the page", async () => {
+    const server = freshServer(() => reply({ code: "invalid_setup_token" }, 403));
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fill("old", "pw");
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await screen.findByRole("alert");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Set the password" }) as HTMLButtonElement).disabled).toBe(false));
+    expect((screen.getByLabelText("Setup token") as HTMLInputElement).value).toBe("old");
+    (server.info as Record<string, unknown>).setup_required = false;
+    await fireEvent.click(screen.getByRole("button", { name: "Set the password" }));
+    await waitFor(() => expect(screen.queryByLabelText("Setup token")).toBeNull());
+    expect(screen.getByLabelText("Username")).toBeTruthy();
   });
 });

@@ -17,6 +17,8 @@ export function retryAfterSeconds(response: Response): number | null {
 export interface ServerInfo {
   name: string | null;
   guestHasAccess: boolean | null;
+  /** The Admin has no password yet: the setup page, not the sign-in page. `null` for an older Server. */
+  setupRequired: boolean | null;
 }
 
 /** Reads `GET /api/v1/server-info`; `null` when the Server cannot be asked or answers no success. */
@@ -24,10 +26,11 @@ export async function fetchServerInfo(fetcher: typeof fetch, base: string): Prom
   try {
     const response = await fetcher(apiUrl(base, "api/v1/server-info"), { credentials: "same-origin" });
     if (!response.ok) return null;
-    const info = (await response.json()) as { name?: unknown; guest_has_access?: unknown } | null;
+    const info = (await response.json()) as { name?: unknown; guest_has_access?: unknown; setup_required?: unknown } | null;
     return {
       name: typeof info?.name === "string" && info.name !== "" ? info.name : null,
       guestHasAccess: typeof info?.guest_has_access === "boolean" ? info.guest_has_access : null,
+      setupRequired: typeof info?.setup_required === "boolean" ? info.setup_required : null,
     };
   } catch {
     return null;

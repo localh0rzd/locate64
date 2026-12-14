@@ -59,6 +59,19 @@ impl Running {
             .unwrap()
     }
 
+    async fn setup_required(&self) -> Value {
+        let info: Value = self
+            .http
+            .get(self.url("/api/v1/server-info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        info["setup_required"].clone()
+    }
+
     async fn databases(&self, password: &str) -> Value {
         let token = self.token(password).await;
         let r = self
@@ -163,6 +176,43 @@ async fn without_an_admin_password_a_one_time_setup_token_sets_it_exactly_once()
     assert_eq!(again.status(), 403);
     assert_eq!(s.sign_in("pw-two").await.status(), 401);
     assert_eq!(s.sign_in("pw-one").await.status(), 200);
+}
+
+#[tokio::test]
+async fn server_info_says_setup_is_required_exactly_while_the_admin_has_no_password() {
+    let state = tempfile::tempdir().unwrap();
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    let token = setup_token(&s.log).unwrap();
+    assert_eq!(s.setup_required().await, json!(true));
+    // the token is never in it
+    let info = s
+        .http
+        .get(s.url("/api/v1/server-info"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!info.contains(&token));
+
+    // a refused token changes nothing
+    s.set_admin_password("wrong", "pw").await;
+    assert_eq!(s.setup_required().await, json!(true));
+    assert_eq!(s.set_admin_password(&token, "pw").await.status(), 204);
+    // no restart needed
+    assert_eq!(s.setup_required().await, json!(false));
+}
+
+#[tokio::test]
+async fn server_info_needs_no_setup_for_a_seeded_admin_password() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = Seed {
+        admin_password: Some("seeded".into()),
+        ..Seed::default()
+    };
+    let s = start(options(state.path(), seed)).await.unwrap();
+    assert_eq!(s.setup_required().await, json!(false));
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 import { apiUrl, serverKey } from "./base";
-import { JSON_WRITE_HEADERS, fetchServerInfo, retryAfterSeconds } from "./http";
+import { JSON_WRITE_HEADERS, errorCode, fetchServerInfo, retryAfterSeconds } from "./http";
 import type { Viewer } from "./types";
 
 export interface Session {
@@ -23,7 +23,7 @@ export function contentPermissionOf(list: { content?: boolean }[]): boolean {
   return list.some((d) => d.content !== false);
 }
 
-export type BootResult = { state: "ready"; session: Session } | { state: "sign-in" } | { state: "error" };
+export type BootResult = { state: "ready"; session: Session } | { state: "sign-in"; setupRequired: boolean } | { state: "error" };
 
 /**
  * Who is looking and what they can search: `GET /api/v1/server-info`, `/api/v1/user` and
@@ -31,18 +31,20 @@ export type BootResult = { state: "ready"; session: Session } | { state: "sign-i
  * search window only when the Server says the Guest can see a Database; else the sign-in page.
  */
 export async function loadSession(fetcher: typeof fetch, base: string): Promise<BootResult> {
+  let setupRequired = false;
   try {
     const [info, user] = await Promise.all([
       fetchServerInfo(fetcher, base),
       fetcher(apiUrl(base, "api/v1/user"), { credentials: "same-origin" }),
     ]);
-    if (user.status === 401) return { state: "sign-in" };
+    setupRequired = info?.setupRequired === true;
+    if (user.status === 401) return { state: "sign-in", setupRequired };
     if (!user.ok) return { state: "error" };
     const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean };
     const guest = who.guest === true;
-    if (guest && info?.guestHasAccess !== true) return { state: "sign-in" };
+    if (guest && info?.guestHasAccess !== true) return { state: "sign-in", setupRequired };
     const databases = await fetcher(apiUrl(base, "api/v1/databases"), { credentials: "same-origin" });
-    if (databases.status === 401) return { state: "sign-in" };
+    if (databases.status === 401) return { state: "sign-in", setupRequired };
     if (!databases.ok) return { state: "error" };
     const list = (await databases.json()) as { name: string; content?: boolean }[];
     const server = serverKey(base);
@@ -77,6 +79,24 @@ export async function signIn(fetcher: typeof fetch, base: string, username: stri
     return { ok: false, retryAfter: response.status === 429 ? retryAfterSeconds(response) : null };
   } catch {
     return { ok: false, retryAfter: null };
+  }
+}
+
+export type SetupResult = { ok: true } | { ok: false; reason: "token" | "other" };
+
+/** Sets the first Admin password with the one-time setup token (`POST /api/v1/setup/admin-password`). */
+export async function setAdminPassword(fetcher: typeof fetch, base: string, token: string, password: string): Promise<SetupResult> {
+  try {
+    const response = await fetcher(apiUrl(base, "api/v1/setup/admin-password"), {
+      method: "POST",
+      headers: JSON_WRITE_HEADERS,
+      body: JSON.stringify({ token, password }),
+      credentials: "same-origin",
+    });
+    if (response.ok) return { ok: true };
+    return { ok: false, reason: response.status === 403 && (await errorCode(response)) === "invalid_setup_token" ? "token" : "other" };
+  } catch {
+    return { ok: false, reason: "other" };
   }
 }
 

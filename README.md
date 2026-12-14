@@ -164,8 +164,8 @@ cannot read it there. By default the Server listens on `127.0.0.1:26464`, so
 only this machine can reach it.
 
 `install` starts the Service and prints its URL and a one-time **setup token**.
-Open the URL, accept the self-signed certificate, and use the token to choose
-the Admin password. To read the token again, run `journalctl -u locate64-server`
+Open the URL, accept the self-signed certificate, and paste the token into the
+setup page that opens to choose the Admin password. To read the token again, run `journalctl -u locate64-server`
 on Linux. On Windows it is in `%ProgramData%\locate64\serve.log`, which you
 read as Administrator.
 

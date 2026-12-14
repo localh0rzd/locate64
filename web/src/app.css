@@ -52,6 +52,7 @@ input::-ms-reveal { display: none; }
 .card { max-width: 380px; margin: 12vh auto; padding: 24px; border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; gap: 12px; }
 .card form { display: flex; flex-direction: column; gap: 12px; }
 .card label { display: flex; flex-direction: column; gap: 4px; }
+.setup-status { min-height: 1.4em; margin: 0; }
 
 /* The bands of the search window keep their height whatever comes and goes: what appears
    (notices, errors, a long status) is laid over the window or cut off, never inserted. */
