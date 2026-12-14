@@ -8,11 +8,12 @@
    * The sidebar and the Settings page both render this, so that the two never disagree: both only send the model's events.
    */
   let { row, locally, send }: { row: SourceRow; locally: SearchLocallyView; send: (e: ModelEvent) => void } = $props();
+  const label = $derived(locally.restoring ? t("ui-search-locally-loading", { name: row.display_name }) : t("ui-search-locally-of", { name: row.display_name }));
 </script>
 
 <label class="search-locally">
   <input type="checkbox" data-locally={row.source} disabled={locally.restoring} checked={locally.enabled || locally.confirmation !== null || locally.restoring} aria-label={t("ui-search-locally-of", { name: row.display_name })} onchange={(e) => send({ SearchLocallyToggled: { source: row.source, enabled: e.currentTarget.checked } })} />
-  <small>{locally.restoring ? t("ui-search-locally-loading", { name: row.display_name }) : t("ui-search-locally-of", { name: row.display_name })}</small>
+  <small title={label}>{label}</small>
 </label>
 {#if locally.syncing}
   <progress class="sync-progress" max="100" value={row.sync_progress ?? undefined} aria-label={t("ui-search-locally-syncing", { name: row.display_name })}></progress>

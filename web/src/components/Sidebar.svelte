@@ -68,28 +68,34 @@
 
 {#snippet source(row: SourceRow)}
   <li class="source" class:unreachable={row.health === "Unreachable"}>
-    <label>
-      <input type="checkbox" checked={row.checked} onchange={(e) => send({ SourceToggled: { source: row.source, checked: e.currentTarget.checked } })} />
-      <span class="source-name">{row.display_name}</span>
-    </label>
-    {#if row.health === "Unreachable"}<span class="health" title={t("ui-unreachable")} role="img" aria-label={t("ui-unreachable")}>⚠</span>{/if}
-    {#if row.last_synced}<small class="last-synced">{m(row.last_synced)}</small>{/if}
-    {#if row.search_locally}<LocallyControls {row} locally={row.search_locally} {send} />{/if}
-    {#if row.update.line}<small class="update-line">{m(row.update.line)}</small>{/if}
-    {#if row.update.can_start || row.update.can_stop}
-      <span class="row-menu" role="presentation" onkeydown={(e) => menuKey(e, row.source)}>
-        <button type="button" class="small" aria-haspopup="menu" aria-expanded={menu === row.source} aria-label={t("ui-more-for", { name: row.display_name })} onclick={(e) => toggle(row.source, e.currentTarget.parentElement!)}>⋯</button>
-        {#if menu === row.source}
-          <ul role="menu" class="menu">
-            {#if row.update.can_start}
-              <li role="none"><button type="button" role="menuitem" onclick={() => { menu = null; send({ UpdateRequested: { source: row.source } }); }}>{t("ui-admin-db-update-now")}</button></li>
-            {/if}
-            {#if row.update.can_stop}
-              <li role="none"><button type="button" role="menuitem" onclick={() => stop(row)}>{t("ui-admin-db-stop")}</button></li>
-            {/if}
-          </ul>
-        {/if}
-      </span>
+    <div class="source-main">
+      <label>
+        <input type="checkbox" checked={row.checked} onchange={(e) => send({ SourceToggled: { source: row.source, checked: e.currentTarget.checked } })} />
+        <span class="source-name" title={row.display_name}>{row.display_name}</span>
+      </label>
+      {#if row.health === "Unreachable"}<span class="health" title={t("ui-unreachable")} role="img" aria-label={t("ui-unreachable")}>⚠</span>{/if}
+      {#if row.update.can_start || row.update.can_stop}
+        <span class="row-menu" role="presentation" onkeydown={(e) => menuKey(e, row.source)}>
+          <button type="button" class="small" aria-haspopup="menu" aria-expanded={menu === row.source} aria-label={t("ui-more-for", { name: row.display_name })} onclick={(e) => toggle(row.source, e.currentTarget.parentElement!)}>⋯</button>
+          {#if menu === row.source}
+            <ul role="menu" class="menu">
+              {#if row.update.can_start}
+                <li role="none"><button type="button" role="menuitem" onclick={() => { menu = null; send({ UpdateRequested: { source: row.source } }); }}>{t("ui-admin-db-update-now")}</button></li>
+              {/if}
+              {#if row.update.can_stop}
+                <li role="none"><button type="button" role="menuitem" onclick={() => stop(row)}>{t("ui-admin-db-stop")}</button></li>
+              {/if}
+            </ul>
+          {/if}
+        </span>
+      {/if}
+    </div>
+    {#if row.last_synced || row.search_locally || row.update.line}
+      <div class="source-sub">
+        {#if row.search_locally}<LocallyControls {row} locally={row.search_locally} {send} />{/if}
+        {#if row.last_synced}<small class="last-synced">{m(row.last_synced)}</small>{/if}
+        {#if row.update.line}<small class="update-line">{m(row.update.line)}</small>{/if}
+      </div>
     {/if}
     {#if confirmingStop === row.source}
       <StopConfirm name={row.display_name} onstop={() => { confirmingStop = null; send({ UpdateStopRequested: { source: row.source } }); }} onkeep={() => (confirmingStop = null)} />

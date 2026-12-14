@@ -618,6 +618,28 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const rowOf = (name: string) => within(document.querySelector<HTMLElement>(".sidebar")!).getByText(name).closest("li") as HTMLElement;
     const menuOf = (name: string) => within(rowOf(name)).getByRole("button", { name: `More for ${name}` });
 
+    it("lays a Database row out in two lines: checkbox, name and the menu, then the rest; the full name is a tooltip", async () => {
+      const { emit } = await start(true);
+      emit("update_detail", detail("media"));
+      const menu = await within(rowOf("media")).findByRole("button", { name: "More for media" });
+      const row = rowOf("media");
+      const main = row.querySelector(".source-main")!;
+      const sub = row.querySelector(".source-sub")!;
+      expect(main.querySelector("input[type=checkbox]")).not.toBeNull();
+      expect(main.querySelector(".source-name")!.getAttribute("title")).toBe("media");
+      expect(main.contains(menu)).toBe(true);
+      expect(sub.contains(menu)).toBe(false);
+      expect(sub.textContent).toContain("42%");
+      // the Search-locally label leads the second line; "synced ..." and the rest follow it
+      const kids = [...sub.children];
+      const locally = kids.findIndex((k) => k.classList.contains("search-locally"));
+      const synced = kids.findIndex((k) => k.classList.contains("last-synced"));
+      if (locally >= 0) expect(locally).toBe(0);
+      if (synced >= 0) expect(synced).toBeGreaterThan(locally);
+      // the main line comes first in the document, for the keyboard and screen readers
+      expect(main.compareDocumentPosition(sub) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
     it("lets the Admin start an Update from the row menu and shows the compact line the SSE events feed", async () => {
       const { calls, emit } = await start(true);
       await fireEvent.click(menuOf("media"));

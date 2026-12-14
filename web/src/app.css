@@ -13,6 +13,9 @@
   --danger: light-dark(#b91c1c, #f87171);
   font: 14px/1.45 system-ui, sans-serif;
   accent-color: var(--accent);
+  /* heights of the bars at the window's foot; only :root declares them (default, coarse pointer, phone), so the bars, the toast and the page's notice read one value */
+  --actions-h: 44px;
+  --status-h: 28px;
 }
 :root[data-scheme="dark"] { color-scheme: dark; }
 :root[data-scheme="light"] { color-scheme: light; }
@@ -52,7 +55,7 @@ input::-ms-reveal { display: none; }
 
 /* The bands of the search window keep their height whatever comes and goes: what appears
    (notices, errors, a long status) is laid over the window or cut off, never inserted. */
-.window-layout { display: flex; flex-direction: column; height: 100%; position: relative; --menu-h: 32px; --header-h: 40px; --toolbar-h: 52px; --chips-h: 40px; --status-h: 28px; }
+.window-layout { display: flex; flex-direction: column; height: 100%; position: relative; --menu-h: 32px; --header-h: 40px; --toolbar-h: 52px; --chips-h: 40px; }
 .app-header { display: flex; align-items: center; gap: 12px; height: var(--header-h); flex: none; overflow: visible; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .server-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-menu > button { white-space: nowrap; }
@@ -68,8 +71,8 @@ input::-ms-reveal { display: none; }
 .popover { position: absolute; top: 100%; left: 0; }
 .context-menu { position: fixed; }
 .banner { margin: 0; padding: 6px 12px; background: var(--select); }
-/* a notice from the page floats above the status bar */
-.underlay > .notice.banner { position: absolute; left: 12px; right: 12px; bottom: 36px; z-index: 25; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
+/* a notice from the page floats above the Action bar and the status bar, so it covers no button */
+.underlay > .notice.banner { position: absolute; left: 12px; right: 12px; bottom: calc(var(--actions-h) + var(--status-h) + 8px); z-index: 25; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
 .toolbar-query { position: relative; flex: 1; min-width: 0; }
 .query-bar { display: flex; gap: 6px; }
 .query-field { position: relative; flex: 1; display: flex; align-items: center; }
@@ -115,6 +118,17 @@ input::-ms-reveal { display: none; }
 .sidebar h2:first-child, .start-panel h2:first-child { margin-top: 0; }
 .sidebar ul { list-style: none; margin: 0; padding: 0; }
 .source { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; min-height: 32px; }
+/* the sidebar's Database: line 1 is checkbox, name (shortened) and the menu; line 2 the rest (Search locally, progress, size) */
+.sidebar .source { display: block; }
+.source-main { min-height: 24px; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.source-main > label { flex: 1; min-width: 0; }
+.source-main > .health { flex: none; }
+.source-main input[type="checkbox"] { flex: none; }
+.source-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.source-sub > .search-locally { flex: 1 1 100%; max-width: 100%; min-width: 0; }
+.source-sub > .search-locally input { flex: none; }
+.source-sub > .search-locally small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source label { display: flex; align-items: center; gap: 8px; }
 .source.unreachable .source-name { color: var(--warn); }
 .saved button { width: 100%; min-height: 32px; text-align: left; border: 0; background: none; padding: 4px 8px; }
@@ -212,7 +226,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .phone .row.two-line .second-line { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .phone .body { flex-direction: column; }
 /* the buttons scroll sideways; the fade at the end says there are more */
-.phone .action-bar { --actions-h: calc(56px + env(safe-area-inset-bottom)); order: 10; padding: 0 8px env(safe-area-inset-bottom); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+.phone .action-bar { order: 10; padding: 0 8px env(safe-area-inset-bottom); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
 .phone .action-bar button { flex: none; }
 .phone .status-bar { order: 9; }
 .phone .new-above { top: 8px; }
@@ -358,7 +372,9 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
   .query { padding-right: 44px; }
   .query.has-star { padding-right: 88px; }
   .save-wrap { right: 44px; }
-  .window-layout { --toolbar-h: 56px; --chips-h: 52px; --actions-h: 52px; }
+  :root { --actions-h: 52px; }
+  .source-main { min-height: 36px; }
+  .window-layout { --toolbar-h: 56px; --chips-h: 52px; }
   .guest-note { height: 44px; }
   .guest-note button { min-height: 36px; }
   .status-bar button.small { min-height: 0; }
@@ -367,4 +383,6 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 @media (prefers-reduced-motion: no-preference) {
   button, .row, .settings-categories button { transition: background-color 0.12s, border-color 0.12s; }
 }
-.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(1.5rem + env(safe-area-inset-bottom)); margin: 0; padding: 8px 16px; background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); z-index: 45; pointer-events: none; }
+.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--actions-h) + var(--status-h) + 12px); margin: 0; padding: 8px 16px; background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); z-index: 45; pointer-events: none; }
+/* a phone: the Action bar is taller, with the safe area under it */
+@media (max-width: 640px) { :root { --actions-h: calc(56px + env(safe-area-inset-bottom)); } }
