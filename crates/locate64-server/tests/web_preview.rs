@@ -242,7 +242,7 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
         "sessions": [
             {"user": "reader", "password": "reader-pw", "checks": reader},
             {"user": "viewer", "password": "viewer-pw", "expectRefused": true, "checks": [
-                {"name": "zzmarkup.txt", "kind": "none", "reason": "No content Permission"},
+                {"name": "zzmarkup.txt", "kind": "none", "reason": "Ask the Admin for access to its content"},
             ]},
         ],
     });

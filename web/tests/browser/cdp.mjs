@@ -6,6 +6,9 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+/** The size of a desktop window: below 1024 px the sidebar and the Preview pane start closed. */
+export const DESKTOP = { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false };
+
 /** `LOCATE64_CHROME`, else a Chrome/Chromium on PATH or in Playwright's cache; null when none. */
 export function findChrome() {
   if (process.env.LOCATE64_CHROME) return process.env.LOCATE64_CHROME;
@@ -160,6 +163,7 @@ export class Page {
     });
     this.byId = new Map();
     await Promise.all([this.send("Page.enable"), this.send("Runtime.enable"), this.send("Network.enable"), this.send("Log.enable")]);
+    await this.send("Emulation.setDeviceMetricsOverride", DESKTOP);
     // CSP violations are console errors too (`Log.entryAdded`, kept in `problems`
     // across navigations); the page's own event adds the directive. It is drained
     // into `violations` after every check, so a reload does not lose them.

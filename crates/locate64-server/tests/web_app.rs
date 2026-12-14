@@ -326,7 +326,8 @@ async fn the_built_web_app_fits_the_content_security_policy_and_the_bundle_contr
     );
     assert!(!index.contains("javascript:"));
 
-    // every URL the page loads is relative, below assets/, and served with its type
+    // every URL the page loads is relative and below assets/ (cached for good),
+    // but for the icon, which keeps its name and so must not be
     let mut urls = Vec::new();
     for attr in ["src=\"", "href=\""] {
         for part in index.split(attr).skip(1) {
@@ -338,19 +339,15 @@ async fn the_built_web_app_fits_the_content_security_policy_and_the_bundle_contr
     }
     assert!(urls.len() >= 2, "{urls:?}");
     for url in &urls {
+        let icon = url == "./favicon.svg";
         assert!(
-            url.starts_with("./assets/"),
+            icon || url.starts_with("./assets/"),
             "{url} is not a relative asset URL"
         );
         let r = h.get(&format!("/{}", url.trim_start_matches("./"))).await;
         assert_eq!(r.status(), 200, "{url}");
-        assert!(
-            r.headers()["cache-control"]
-                .to_str()
-                .unwrap()
-                .contains("immutable"),
-            "{url}"
-        );
+        let cache = r.headers()["cache-control"].to_str().unwrap();
+        assert_eq!(cache.contains("immutable"), !icon, "{url}: {cache}");
     }
 
     // the model module is part of the bundle and served as WebAssembly
