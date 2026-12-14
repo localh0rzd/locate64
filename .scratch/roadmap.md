@@ -100,6 +100,10 @@ Then: search-window/20 and settings-window/23 ("Search locally" on the web), onc
 
 Everything else in blocker order, roughly: the rest of server (09, 10, 11, 12, 14, 15), folder-size/09–12, the rest of search-window (08, 13, 14, 15, 16 final, 17), settings-window, desktop-integration, export-sync, content-access, packaging-deployment.
 
+## Cloudflare Tunnel
+
+Planned 2026-12-14 (`.scratch/cloudflare-tunnel/`, ADR 0018), not yet placed in the order above: 01 → 02, 03 → 04 (needs 03), 05, 06, 07 (need 02) → 08 → 09 (by hand, needs a Cloudflare account and a domain). Start after server/23.
+
 ## Update control
 
 `.scratch/update-control/`: 01 → 02, 03, 04 (independent of each other) → 05 → 06; 07 needs 03, 04, search-window/17 and settings-window/17.

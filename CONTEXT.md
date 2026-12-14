@@ -135,6 +135,10 @@ _Avoid_: data dir, state dir (unqualified)
 The complete address people use to reach a Server's web UI from outside, when it differs from what the Server sees itself (a reverse proxy, a port forward). Every address the Server hands out (Hit links, sign-in links, the single sign-on callback) starts with it when set.
 _Avoid_: external URL, base URL, host name
 
+**Tunnel**:
+A connection the Server opens outward to Cloudflare, so that browsers can reach its web UI at the Public URL without an open port. It has a fixed address and belongs to one Server.
+_Avoid_: Cloudflare proxy, quick tunnel, remote access
+
 **Chunk**:
 A content-addressed piece of a serialized Index (or of its Folded names).
 _Avoid_: block, segment, shard
