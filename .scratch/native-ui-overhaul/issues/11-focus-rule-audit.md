@@ -9,3 +9,7 @@
 - [ ] The audit's list (location, what changed, the fix) under Comments
 - [ ] Reviewer checklist names the rule
 - [ ] Hand check of each fixed spot, both UIs
+
+## Comments
+
+- 2026-12-14, found in a hand check, for the list: in the web app the browser's own clear button of `input[type="search"]` (`QueryBar.svelte`) appears beside our "×" while the field has focus or the pointer is over it, and goes with it, so there are two. Hide `::-webkit-search-cancel-button`.

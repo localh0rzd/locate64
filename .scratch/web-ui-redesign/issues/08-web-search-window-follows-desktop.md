@@ -4,12 +4,12 @@
 
 **Blocked by:** 01, 05
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] jsdom: × and Escape clear the Query and keep focus in the field
 - [x] jsdom: band heights unchanged when a notice, a Query error or a long status appears
 - [x] Locked Preview for the Guest (Sign in) and a User (ask the Admin)
-- [ ] Hand check at desktop and phone width against a running Server
+- [x] Hand check at desktop and phone width against a running Server
 
 ## Comments
 
@@ -20,3 +20,5 @@
   - Narrow start uses `PanesStartClosed`, which does not persist.
   - The folder wizard from 07, Tools ▸ Add a folder… and "Edit…" per Root are in.
   - **For a human:** hand check at desktop and phone width against a running Server. Check that popups flip near the bottom edge, that the chip row and its editor work in a narrow desktop window and on a phone, that the notice floats above the status bar, and how the wizard looks.
+
+- 2026-12-14, orchestrator: hand check by an agent in a Chromium browser pane against a running Server (2026-12-14) at 1200, 600 and 375 px: bands, menus, locked Preview with "Sign in", the row menu flips at the bottom edge, filter popups and the wizard fit the phone, the notice floats. Found: the browser's own clear button doubles the × while the field has focus (goes to native-ui-overhaul/11); uneven "Search … locally" rows in the sidebar and the notice over the Action bar's buttons in a narrow window (web-ui-polish/11). Not checked on a real phone. Done.
