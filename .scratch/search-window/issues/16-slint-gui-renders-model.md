@@ -4,10 +4,10 @@
 
 **Blocked by:** 01–14 (renders what they provide; can start on 01 and grow alongside)
 
-**Status:** ready-for-agent
+**Status:** needs-info
 
-- [ ] Every view-state element listed in the spec has a rendering
-- [ ] Platform input is forwarded only as model events; no sorting, chip or enablement logic in Slint code
+- [x] Every view-state element listed in the spec has a rendering
+- [x] Platform input is forwarded only as model events; no sorting, chip or enablement logic in Slint code
 - [x] Virtualised results scroll smoothly at 1M Hits
 - [ ] Light/dark follows the OS with an override; English and German both render
 - [x] Manual smoke check of the keyboard model on Windows and Linux (macOS: wontfix, out of scope 2026-12-03)
@@ -76,3 +76,7 @@
   - **German:** Settings offers Deutsch and writes `language = "de"`, but every string stays English, because there are no Fluent catalogs. No ticket covers the catalogs yet. The box stays open.
   - **Correction:** the ☀-looking button at the right of the toolbar is the Settings button (a gear), not a theme toggle. The theme override lives in Settings › Appearance.
 - 2026-12-14, orchestrator: "Virtualised results scroll smoothly at 1M Hits" ticked after native-ui-overhaul/19; numbers are in its Comments.
+- 2026-12-14, orchestrator: two boxes ticked after a read of the code (every public field of `ViewState` and the structs it holds, searched for in `crates/locate64-gui/src`; every `enabled:` and the sort callbacks in `ui/*.slint`).
+  - **Rendering:** the fields the desktop does not read are for the web or the phone only (`hit_link_gone`, `search_locally`, `search_locally_storage`, `storage_warning`, `phone`, `view_modes`), or shown by another route: `total_size` is in `selection_status`, `sync_progress` in `sync_line`, and `preview_lock` / `content_allowed` are never set because the desktop's preview loader shows the Server's refusal itself.
+  - **No logic in Slint:** enablement is bound to flags from the host or the model, at most negated or joined ("Back to Ranked order" is off while the order is ranked); sort clicks are forwarded.
+  - **Open:** only "English and German both render". It needs the desktop's Fluent catalogs, which no ticket covers (see native-ui-overhaul/14).
