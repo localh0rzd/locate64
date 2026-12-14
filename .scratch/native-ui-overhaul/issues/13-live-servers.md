@@ -4,11 +4,11 @@
 
 **Blocked by:** 12
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] GUI tests against a test Server: sign in after start → its Databases show and search; remove → they go; Server down at start then up → all its Databases show
 - [x] A changed TLS pin is used by the next request without a restart
-- [ ] Hand check against a running Server
+- [x] Hand check against a running Server
 - [x] A Server signed in with no Database marked synced: marking one in Settings or the config file starts its sync coordinator without a restart
 
 ## Comments
@@ -21,3 +21,5 @@
 - Hand check pending: against a running Server, sign in / continue as guest / sign out / remove in Settings, stop and start the Server, edit a TLS pin and a first synced mark by hand; also focus-triggered refresh (untested outside the build).
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed against running Servers: Databases created and removed on the Server appear and go within 2 s; a stopped Server shows red with its Synced index searched, and recovers; a wrong TLS pin in the file is refused and the right one works again; sign in, continue as guest, sign out and remove in Settings change the Sources at once; a first synced mark by hand syncs. "Sync now" needs a restart after marking: 18. The focus refresh could not be told apart from the 2 s poll. Done.

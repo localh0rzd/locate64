@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] No custom component remains that duplicates a std-widget
 - [x] Keyboard focus and tab order still reach every control
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 Implementation (hand check pending: no screenshots taken, no display available to this run; its box stays unchecked):
 - Replaced by std widgets: `PushButton` (Action bar, Preview "Open", "Open config file") and `IconButton` (toolbar, query box history/save) by `Button` (the latter with `icon` and `colorize-icon`); `Segment` (Details | List | Thumbnails) by three checkable `Button`s; the sidebar `Check` by a `CheckBox`; the status bar "Cancel", the "Back to Ranked order" header badge and the "N new above" pill by `Button`s; the Save search name field by a `LineEdit`; the Settings category list by one `ToggleButton` per category (checkable, follows `selected`) with its note as a visible caption under it and as `accessible-description` (the Server categories all read "Server"; the note names the Server). `HintTouchArea` (only they used it) is gone.
@@ -26,3 +26,5 @@ Implementation (hand check pending: no screenshots taken, no display available t
 ## Comments
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. Done.

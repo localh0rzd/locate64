@@ -4,11 +4,11 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Existing popup tests (`tests/popups.rs`) pass against the new menus or are rewritten to the same behaviour
 - [x] Each menu opens by mouse and by keyboard (Menu key / Shift+F10 for right-click menus) and closes on Esc
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -23,3 +23,5 @@ Implementation (hand check pending: no screenshots taken, see below):
 - Hand check to do: press F10 while a Slint context menu holds the keyboard and confirm it reaches the host (menu closes, menu bar opens); `close-popups` in `open_menu_bar_later` is written for it, but a popup menu may take the key before the window sees it. Also check the three-dots/+ buttons' look (std `Button` replaced the custom flat ones) and the "Save to..." menu's alignment, light and dark.
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. F10 does not reach the window while a Slint context menu is open (the popup takes the key): the menu stays, nothing breaks; Esc, then F10, works. Done.

@@ -4,11 +4,11 @@
 
 **Blocked by:** 06
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] No inline confirmation or inline form remains (grep the `.slint` for the old kinds)
 - [x] Esc / Cancel keeps; the action button acts; focus returns to the row that asked
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -27,3 +27,5 @@ Second review fixes: (1) Esc works with a dialog button focused: `DialogButton` 
 Checks: clippy for locate64-gui clean; full workspace suite green, except that `server::http_stream::cancelling_closes_a_real_connection_that_has_gone_silent` (untouched here) failed once in a full run and passed in 10 reruns. Still pending: the by-hand hand check in a real (nested/headless) desktop session.
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. Dialog sizes, button height and initial focus were put right in 09. Done.

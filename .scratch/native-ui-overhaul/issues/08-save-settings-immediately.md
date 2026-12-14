@@ -4,12 +4,12 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Core tests: a committed edit writes once; an invalid one does not write; an outside change while not editing is shown; an outside change to the field being edited marks it and both choices work
 - [x] A failed write shows the error and keeps the field's value for another try
 - [x] Web and desktop: no Apply button; wasm rebuilt
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -19,3 +19,5 @@
 - `tests/settings_window_model.rs` is a seeded random test of the model (40 seeds; `MODEL_SEEDS=n` runs more, `MODEL_SEED=n` one). Run a wide sweep after changing `plan`, `take_back`, `restore` or the merge of outside changes.
 - Known limits: with a Database the file already has invalid, the parser reports only the first problem. An outside edit within the poller's 1 to 2 s gap can still be overwritten: 17.
 - For the hand check: the space reserved under each text field for its error, the elided one-line errors with a tooltip, the error strip above the page, the conflict row, and the cursor and focus while a save happens.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. Seen: a value is written on Return; an invalid name shows its error and is not written; an outside change to a Scan path being edited shows "Changed in the file to…", and both choices do what they say; a failed write shows the error above the page and keeps the value. The History limit and other General fields have no conflict mark: 18. Done.

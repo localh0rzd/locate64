@@ -4,11 +4,11 @@
 
 **Blocked by:** 03, 04, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `tests/settings*.rs` pass (adapted where only layout changed)
 - [x] No page shows more than one button per list row outside the "⋯" menu, except a row's one primary action
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -33,3 +33,5 @@ Hand check to do: light/dark, default and minimum size of Settings; CardLine and
 Open minor points from the second review (for the hand check or a later pass): the Databases page opens with the "Databases" header directly over the "Global exclusions" header; `external-error` is drawn above the page title; the Users server header is not bold like the other server headers; the Update now/Stop swap drops keyboard focus after the press; the repeated `width/height: parent.*` on every `MoreButton` could move into `MoreSlot`; the guest "Sign in" body is duplicated between Button and MenuItem.
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. The open minor points above stay as they are. Done.

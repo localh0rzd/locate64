@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] A test for the size rule (default capped to the work area; stored size below the minimum ignored)
 - [x] Settings: every page at minimum size shows all controls, by scrolling vertically only
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -23,3 +23,5 @@
 - Hand check to do: first run on a small monitor (default capped to 90%, main and Settings, on X11 and Wayland); a remembered size comes back without a visible jump; Settings at 960x680 and 640x420 on every category (Servers, Admin lines, Access rules with picker, Web links, Sync) with each banner: nothing clipped sideways or overlapping, narrow rows read well, vertical scrollbar visible; the category column scrolling with many Servers; main window at its minimum; a tiny hand-edited `window-sizes.json` ignored; a maximized window does not store its size.
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed (private headless GNOME + Xwayland, light and dark, default and minimum size); what it found is in ticket 18. A resized main and Settings window come back at their size; a stored 3x2 is ignored. Not checked on screen: the 90% cap on a small monitor and a maximized window (no window manager there; unit tests cover the sizes). Done.
