@@ -1128,6 +1128,44 @@ export struct FolderRowData {
     note: string,
 }
 
+// A folder of the wizard's list: the whole width, the name at the left and the note ("hidden",
+// "symlink") at the right. A std Button draws it; the texts lie over its empty face.
+component FolderRow inherits Rectangle {
+    in property <string> name;
+    in property <string> note;
+    callback clicked();
+    min-height: button.min-height;
+    preferred-height: button.preferred-height;
+    vertical-stretch: 0;
+    button := Button {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: root.name;
+        accessible-description: root.note;
+        clicked => { root.clicked(); }
+    }
+    note-text := Text {
+        x: parent.width - self.width - Spacing.m;
+        width: self.preferred-width;
+        height: parent.height;
+        text: root.note;
+        font-size: Type.caption;
+        color: Pal.muted;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    Text {
+        x: Spacing.m;
+        width: max(0px, note-text.x - Spacing.m - Spacing.s);
+        height: parent.height;
+        text: root.name;
+        color: Pal.text;
+        overflow: elide;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
 export struct PresetData {
     name: string,
     on: bool,
@@ -1143,13 +1181,32 @@ export component FolderWizardDialog inherits Window {
     in property <bool> dark;
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
-    // The height follows the content; the page scrolls when the window is shorter.
+    // A size of its own, not the content's: the folder list fills in after the Server answers,
+    // and the step pages must not change the window's height. The page scrolls when shorter. The
+    // minimum is the layout's, but never below the floors in the layout (wider content raises it).
     preferred-width: 560px;
+    preferred-height: 480px;
     out property <length> smallest-width: root.min-width;
     out property <length> smallest-height: root.min-height;
-    // Where the window opens when no size is remembered: the width above, the height of the content.
+    // Where the window opens when no size is remembered: the size above.
     out property <length> default-width: root.preferred-width;
     out property <length> default-height: root.preferred-height;
+    property <length> gutter: 14px;
+    // Test hooks (tests/popups.rs, folder_wizard): where the page and its controls are.
+    out property <length> page-width: page.width;
+    out property <length> page-height: page.height;
+    out property <length> page-content-width: page.content-width;
+    out property <length> page-right: page.absolute-position.x + page.width;
+    out property <length> page-bottom: page.absolute-position.y + page.height;
+    in-out property <length> first-crumb-width;
+    in-out property <length> first-row-y;
+    in-out property <length> go-left;
+    in-out property <length> up-right;
+    in-out property <length> crumbs-view-width;
+    in-out property <length> crumbs-content-end;
+    in-out property <length> crumbs-content-width;
+    in-out property <length> first-row-width;
+    in-out property <length> first-row-height;
     in property <string> title-text;
     in property <string> server;
     in property <int> step;
@@ -1212,131 +1269,174 @@ export component FolderWizardDialog inherits Window {
     callback finish();
     callback cancel();
 
-    VerticalLayout {
-        padding: Spacing.l;
-        spacing: Spacing.s;
-        Text { text: root.server; font-size: Type.caption; color: Pal.muted; overflow: elide; }
-        HorizontalLayout {
-            spacing: Spacing.m;
-            for name[i] in root.steps : Text {
-                text: (i + 1) + ". " + name;
-                font-weight: i == root.step ? Type.strong-weight : 400;
-                color: i == root.step ? Pal.text : Pal.muted;
-            }
-        }
-        ScrollView {
-            vertical-stretch: 1;
+    // height floor: a horizontal layout takes the tallest minimum of its children
+    HorizontalLayout {
+        Rectangle { width: 0px; min-height: 380px; }
+        VerticalLayout {
+            // width floor: a vertical layout takes the widest minimum of its children (the four
+            // presets of the skip step need about 445 px)
+            Rectangle { height: 0px; min-width: 480px; }
             VerticalLayout {
+                padding: Spacing.l;
                 spacing: Spacing.s;
-                alignment: start;
-                if root.step == 0 : VerticalLayout {
-                    spacing: Spacing.s;
-                    HorizontalLayout {
-                        spacing: Spacing.xs;
-                        for c in root.crumbs : Button { text: c.name; clicked => { root.browse(c.path); } }
+                Text { text: root.server; font-size: Type.caption; color: Pal.muted; overflow: elide; }
+                HorizontalLayout {
+                    spacing: Spacing.m;
+                    for name[i] in root.steps : Text {
+                        text: (i + 1) + ". " + name;
+                        font-weight: i == root.step ? Type.strong-weight : 400;
+                        color: i == root.step ? Pal.text : Pal.muted;
                     }
-                    HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "Path"; vertical-alignment: center; }
-                        path-field := SyncedEdit {
-                            value: root.folder-path;
-                            accepted => { root.browse(self.text); }
-                        }
-                        Button { text: "Go"; clicked => { root.browse(path-field.text); } }
-                        Button { text: "Up"; enabled: root.can-up; clicked => { root.up(); } }
-                    }
-                    if root.folder-loading : Text { text: "Loading\u{2026}"; font-size: Type.caption; color: Pal.muted; }
-                    if root.folder-error != "" : Text { text: root.folder-error; color: Pal.error; wrap: word-wrap; }
-                    for e in root.entries : HorizontalLayout {
-                        spacing: Spacing.s;
-                        Button { text: e.name; clicked => { root.entered(e.name); } }
-                        Text { text: e.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
-                    }
-                    if root.truncated != "" : Text { text: root.truncated; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-                    if root.folder-server-error != "" : Text { text: root.folder-server-error; color: Pal.error; wrap: word-wrap; }
                 }
-                if root.step == 1 : VerticalLayout {
-                    spacing: Spacing.s;
-                    LabelledCombo {
-                        label: "Database";
-                        choices: root.source-choices;
-                        value: root.source-choice;
-                        combo-enabled: !root.source-locked;
-                        selected(c) => { root.source-chosen(c); }
-                    }
-                    if root.source-choice == root.source-choices.length - 1 && !root.source-locked : HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "New name"; vertical-alignment: center; min-width: 80px; }
-                        SyncedEdit { value: root.new-name; edited(t) => { root.new-name-edited(t); } }
-                    }
-                    if root.new-name-error != "" : Text { text: root.new-name-error; color: Pal.error; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "Shown as"; vertical-alignment: center; min-width: 80px; }
-                        SyncedEdit { value: root.published; edited(t) => { root.published-edited(t); } }
-                    }
-                    if root.published-error != "" : Text { text: root.published-error; color: Pal.error; wrap: word-wrap; }
-                    if root.example != "" : Text { text: root.example; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-                    if root.where-server-error != "" : Text { text: root.where-server-error; color: Pal.error; wrap: word-wrap; }
-                }
-                if root.step == 2 : VerticalLayout {
-                    spacing: Spacing.s;
-                    HorizontalLayout {
+                page := ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
                         spacing: Spacing.s;
-                        for p[i] in root.presets : SyncedCheck {
-                            text: p.name;
-                            value: p.on;
-                            toggled => { root.preset-toggled(i); }
+                        alignment: start;
+                        // the scroll bar's own gutter (the Fluent bar is 14 px), so it never covers a control
+                        padding-right: gutter;
+                        if root.step == 0 : VerticalLayout {
+                            spacing: Spacing.s;
+                            // Only this row scrolls (sideways) when the path is deep, and it shows its
+                            // end: the current folder. Each crumb keeps its own width.
+                            crumb-view := Flickable {
+                                height: crumb-row.preferred-height;
+                                content-width: max(crumb-row.preferred-width, self.width);
+                                interactive: false;
+                                // The end is set by hand, not by a binding: Slint drops a binding when the Flickable
+                                // scrolls itself (the keyboard on a hidden crumb).
+                                property <string> path: root.folder-path;
+                                function show-end() {
+                                    self.content-x = min(0px, self.width - self.content-width);
+                                    root.crumbs-view-width = self.width;
+                                    root.crumbs-content-end = self.content-x + crumb-row.preferred-width;
+                                }
+                                init => { self.show-end(); }
+                                changed width => { self.show-end(); }
+                                changed content-width => { self.show-end(); }
+                                // a new folder: its end in view, and the list from its top
+                                changed path => { self.show-end(); page.content-y = 0px; }
+                                crumb-row := HorizontalLayout {
+                                    width: crumb-view.content-width;
+                                    alignment: start;
+                                    spacing: Spacing.xs;
+                                    changed width => { root.crumbs-content-width = self.preferred-width; }
+                                    for c[i] in root.crumbs : Button {
+                                        text: c.name;
+                                        horizontal-stretch: 0;
+                                        changed width => { if i == 0 { root.first-crumb-width = self.width; } }
+                                        init => { if i == 0 { root.first-crumb-width = self.width; } }
+                                        clicked => { root.browse(c.path); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: Spacing.m;
+                                Text { text: "Path"; vertical-alignment: center; }
+                                path-field := SyncedEdit {
+                                    value: root.folder-path;
+                                    accepted => { root.browse(self.text); }
+                                }
+                                Button { text: "Go"; changed absolute-position => { root.go-left = self.absolute-position.x; } clicked => { root.browse(path-field.text); } }
+                                Button { text: "Up"; changed absolute-position => { root.up-right = self.absolute-position.x + self.width; } changed width => { root.up-right = self.absolute-position.x + self.width; } enabled: root.can-up; clicked => { root.up(); } }
+                            }
+                            if root.folder-loading : Text { text: "Loading\u{2026}"; font-size: Type.caption; color: Pal.muted; }
+                            if root.folder-error != "" : Text { text: root.folder-error; color: Pal.error; wrap: word-wrap; }
+                            for e[i] in root.entries : FolderRow {
+                                name: e.name;
+                                note: e.note;
+                                changed width => { if i == 0 { root.first-row-width = self.width; } }
+                                changed height => { if i == 0 { root.first-row-height = self.height; } }
+                                changed absolute-position => { if i == 0 { root.first-row-y = self.absolute-position.y; } }
+                                clicked => { root.entered(e.name); }
+                            }
+                            if root.truncated != "" : Text { text: root.truncated; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                            if root.folder-server-error != "" : Text { text: root.folder-server-error; color: Pal.error; wrap: word-wrap; }
+                        }
+                        if root.step == 1 : VerticalLayout {
+                            spacing: Spacing.s;
+                            LabelledCombo {
+                                label: "Database";
+                                choices: root.source-choices;
+                                value: root.source-choice;
+                                combo-enabled: !root.source-locked;
+                                selected(c) => { root.source-chosen(c); }
+                            }
+                            if root.source-choice == root.source-choices.length - 1 && !root.source-locked : HorizontalLayout {
+                                spacing: Spacing.m;
+                                Text { text: "New name"; vertical-alignment: center; min-width: 80px; }
+                                SyncedEdit { value: root.new-name; edited(t) => { root.new-name-edited(t); } }
+                            }
+                            if root.new-name-error != "" : Text { text: root.new-name-error; color: Pal.error; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: Spacing.m;
+                                Text { text: "Shown as"; vertical-alignment: center; min-width: 80px; }
+                                SyncedEdit { value: root.published; edited(t) => { root.published-edited(t); } }
+                            }
+                            if root.published-error != "" : Text { text: root.published-error; color: Pal.error; wrap: word-wrap; }
+                            if root.example != "" : Text { text: root.example; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                            if root.where-server-error != "" : Text { text: root.where-server-error; color: Pal.error; wrap: word-wrap; }
+                        }
+                        if root.step == 2 : VerticalLayout {
+                            spacing: Spacing.s;
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                for p[i] in root.presets : SyncedCheck {
+                                    text: p.name;
+                                    value: p.on;
+                                    toggled => { root.preset-toggled(i); }
+                                }
+                            }
+                            for pattern[i] in root.patterns : HorizontalLayout {
+                                spacing: Spacing.s;
+                                Text { text: pattern; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                Button { text: "Remove"; clicked => { root.pattern-removed(i); } }
+                            }
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                pattern-field := SyncedEdit {
+                                    placeholder-text: "pattern to skip, e.g. build/";
+                                    value: root.add-text;
+                                    edited(t) => { root.pattern-text-edited(t); }
+                                    accepted => { root.pattern-added(self.text); }
+                                }
+                                Button { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
+                            }
+                            if root.add-error != "" : Text { text: root.add-error; color: Pal.error; wrap: word-wrap; }
+                            if root.sample-note != "" : Text { text: root.sample-note; font-size: Type.caption; color: Pal.muted; }
+                            for s in root.sample : Text { text: s; font-size: Type.caption; color: Pal.muted; overflow: elide; }
+                            if root.skip-server-error != "" : Text { text: root.skip-server-error; color: Pal.error; wrap: word-wrap; }
+                        }
+                        if root.step == 3 : VerticalLayout {
+                            spacing: Spacing.s;
+                            HorizontalLayout {
+                                spacing: Spacing.m;
+                                Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
+                                SyncedEdit { value: root.link-prefix; edited(t) => { root.link-prefix-edited(t); } }
+                            }
+                            if root.link-prefix-error != "" : Text { text: root.link-prefix-error; color: Pal.error; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: Spacing.m;
+                                Text { text: "Address"; vertical-alignment: center; min-width: 80px; }
+                                SyncedEdit { placeholder-text: "https://files.example/"; value: root.link-url; edited(t) => { root.link-url-edited(t); } }
+                            }
+                            if root.link-url-error != "" : Text { text: root.link-url-error; color: Pal.error; wrap: word-wrap; }
+                            if root.link-note != "" : Text { text: root.link-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                            if root.link-server-error != "" : Text { text: root.link-server-error; color: Pal.error; wrap: word-wrap; }
                         }
                     }
-                    for pattern[i] in root.patterns : HorizontalLayout {
-                        spacing: Spacing.s;
-                        Text { text: pattern; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                        Button { text: "Remove"; clicked => { root.pattern-removed(i); } }
-                    }
-                    HorizontalLayout {
-                        spacing: Spacing.s;
-                        pattern-field := SyncedEdit {
-                            placeholder-text: "pattern to skip, e.g. build/";
-                            value: root.add-text;
-                            edited(t) => { root.pattern-text-edited(t); }
-                            accepted => { root.pattern-added(self.text); }
-                        }
-                        Button { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
-                    }
-                    if root.add-error != "" : Text { text: root.add-error; color: Pal.error; wrap: word-wrap; }
-                    if root.sample-note != "" : Text { text: root.sample-note; font-size: Type.caption; color: Pal.muted; }
-                    for s in root.sample : Text { text: s; font-size: Type.caption; color: Pal.muted; overflow: elide; }
-                    if root.skip-server-error != "" : Text { text: root.skip-server-error; color: Pal.error; wrap: word-wrap; }
                 }
-                if root.step == 3 : VerticalLayout {
+                if root.error != "" : Text { text: root.error; color: Pal.error; wrap: word-wrap; }
+                if root.reason != "" : Text { text: root.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                HorizontalLayout {
                     spacing: Spacing.s;
-                    HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
-                        SyncedEdit { value: root.link-prefix; edited(t) => { root.link-prefix-edited(t); } }
-                    }
-                    if root.link-prefix-error != "" : Text { text: root.link-prefix-error; color: Pal.error; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "Address"; vertical-alignment: center; min-width: 80px; }
-                        SyncedEdit { placeholder-text: "https://files.example/"; value: root.link-url; edited(t) => { root.link-url-edited(t); } }
-                    }
-                    if root.link-url-error != "" : Text { text: root.link-url-error; color: Pal.error; wrap: word-wrap; }
-                    if root.link-note != "" : Text { text: root.link-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-                    if root.link-server-error != "" : Text { text: root.link-server-error; color: Pal.error; wrap: word-wrap; }
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.cancel(); } }
+                    Button { text: "Back"; enabled: root.can-back && !root.finishing; clicked => { root.back(); } }
+                    if root.step < 3 : Button { text: "Next"; primary: true; enabled: root.can-next; clicked => { root.next(); } }
+                    if root.step == 3 : Button { text: root.finishing ? "Saving\u{2026}" : "Finish"; primary: true; enabled: root.can-finish && !root.finishing; clicked => { root.finish(); } }
                 }
             }
-        }
-        if root.error != "" : Text { text: root.error; color: Pal.error; wrap: word-wrap; }
-        if root.reason != "" : Text { text: root.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: Spacing.s;
-            alignment: end;
-            Button { text: "Cancel"; clicked => { root.cancel(); } }
-            Button { text: "Back"; enabled: root.can-back && !root.finishing; clicked => { root.back(); } }
-            if root.step < 3 : Button { text: "Next"; primary: true; enabled: root.can-next; clicked => { root.next(); } }
-            if root.step == 3 : Button { text: root.finishing ? "Saving\u{2026}" : "Finish"; primary: true; enabled: root.can-finish && !root.finishing; clicked => { root.finish(); } }
         }
     }
 }

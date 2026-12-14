@@ -3913,6 +3913,259 @@ mod prompt_dialogs {
         key_in(ui.window(), Key::Return);
         assert_eq!(*n.borrow(), 0);
     }
+
+    /// The add-folder wizard's window: a size of its own that the Server's answer does not
+    /// change, its buttons in view with a deep path, even folder rows and a gutter for the scroll
+    /// bar.
+    mod folder_wizard {
+        use super::*;
+        use ui::{CrumbData, FolderRowData, FolderWizardDialog};
+
+        /// The wizard looking at `path`: its crumbs and its Path field.
+        fn go_to(ui: &FolderWizardDialog, path: &str) {
+            let mut crumbs = vec![CrumbData {
+                name: "/".into(),
+                path: "/".into(),
+            }];
+            let mut at = String::new();
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                at.push('/');
+                at.push_str(part);
+                crumbs.push(CrumbData {
+                    name: part.into(),
+                    path: at.clone().into(),
+                });
+            }
+            ui.set_crumbs(ModelRc::new(VecModel::from(crumbs)));
+            ui.set_folder_path(path.into());
+        }
+
+        fn wizard(path: &str, entries: usize) -> FolderWizardDialog {
+            platform();
+            let ui = FolderWizardDialog::new().unwrap();
+            ui.set_steps(ModelRc::new(VecModel::from(vec![
+                "Folder".into(),
+                "Where it shows".into(),
+                "What to skip".into(),
+                "Web link".into(),
+            ])));
+            go_to(&ui, path);
+            ui.set_can_up(true);
+            let rows: Vec<FolderRowData> = (0..entries)
+                .map(|i| FolderRowData {
+                    name: format!("folder-{i}").into(),
+                    note: if i % 2 == 0 {
+                        "hidden".into()
+                    } else {
+                        "".into()
+                    },
+                })
+                .collect();
+            ui.set_entries(ModelRc::new(VecModel::from(rows)));
+            ui.show().unwrap();
+            ui
+        }
+
+        fn at(ui: &FolderWizardDialog, w: u32, h: u32) {
+            ui.window().set_size(PhysicalSize::new(w, h));
+            lay_out(ui.window());
+        }
+
+        fn at_default(ui: &FolderWizardDialog) {
+            at(
+                ui,
+                ui.get_default_width() as u32,
+                ui.get_default_height() as u32,
+            );
+        }
+
+        fn at_smallest(ui: &FolderWizardDialog) {
+            at(
+                ui,
+                ui.get_smallest_width().ceil() as u32,
+                ui.get_smallest_height().ceil() as u32,
+            );
+        }
+
+        const DEEP: &str = "/tmp/a/b/c/d/e";
+        const LONG: &str =
+            "/tmp/a-very-long-folder-name/and-another-long-name/and-yet-one-more/last";
+
+        #[test]
+        fn it_opens_high_enough_for_the_list_whatever_the_answer_was() {
+            let empty = wizard("/", 0);
+            let full = wizard("/", 60);
+            assert!(
+                empty.get_default_height() >= 400.0,
+                "{}",
+                empty.get_default_height()
+            );
+            assert_eq!(empty.get_default_height(), full.get_default_height());
+            assert_eq!(empty.get_default_width(), full.get_default_width());
+        }
+
+        #[test]
+        fn at_its_smallest_the_list_still_shows_a_few_folders() {
+            let ui = wizard("/", 60);
+            at_smallest(&ui);
+            // whole rows from the first row's top to the page's bottom, rows 8 px apart
+            let rows = |ui: &FolderWizardDialog| {
+                let room = ui.get_page_bottom() - ui.get_first_row_y();
+                ((room + 8.0) / (ui.get_first_row_height() + 8.0)).floor()
+            };
+            assert!(rows(&ui) >= 3.0, "{} whole rows", rows(&ui));
+            ui.set_reason("The folder cannot be read by the Server, so it cannot be added.".into());
+            lay_out(ui.window());
+            assert!(rows(&ui) >= 2.0, "{} whole rows with a reason", rows(&ui));
+        }
+
+        #[test]
+        fn every_step_fits_the_smallest_window_without_scrolling_sideways() {
+            let ui = wizard("/", 5);
+            ui.set_presets(ModelRc::new(VecModel::from(
+                ["Git", "node_modules", "Caches", "Thumbnails"]
+                    .map(|name| ui::PresetData {
+                        name: name.into(),
+                        on: false,
+                    })
+                    .to_vec(),
+            )));
+            for step in 0..4 {
+                ui.set_step(step);
+                at_smallest(&ui);
+                assert!(
+                    ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+                    "step {step}: {} in {}",
+                    ui.get_page_content_width(),
+                    ui.get_page_width()
+                );
+            }
+        }
+
+        #[test]
+        fn the_crumb_row_shows_its_end_again_after_the_keyboard_scrolled_it() {
+            let ui = wizard(LONG, 5);
+            at_smallest(&ui);
+            key_in(ui.window(), Key::Tab);
+            lay_out(ui.window());
+            go_to(
+                &ui,
+                "/tmp/another-very-long-folder-name/and-a-second-long-name/and-a-third-one/deep",
+            );
+            lay_out(ui.window());
+            assert!(
+                ui.get_crumbs_content_width() > ui.get_crumbs_view_width(),
+                "the path must overflow for this test"
+            );
+            assert!(
+                ui.get_crumbs_content_end() <= ui.get_crumbs_view_width() + 0.5,
+                "{} past {}",
+                ui.get_crumbs_content_end(),
+                ui.get_crumbs_view_width()
+            );
+        }
+
+        #[test]
+        fn go_and_up_stay_in_the_window_with_a_deep_path() {
+            for path in ["/", DEEP, LONG] {
+                let ui = wizard(path, 5);
+                for size in 0..2 {
+                    if size == 0 {
+                        at_default(&ui)
+                    } else {
+                        at_smallest(&ui)
+                    }
+                    let width = ui.window().size().width as f32;
+                    assert!(
+                        ui.get_up_right() > ui.get_go_left() && ui.get_go_left() > 0.0,
+                        "{path}: Go at {}, Up ends at {}",
+                        ui.get_go_left(),
+                        ui.get_up_right()
+                    );
+                    assert!(
+                        ui.get_up_right() <= width,
+                        "{path}: {} of {width}",
+                        ui.get_up_right()
+                    );
+                    assert!(
+                        ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+                        "{path}: the page is wider than its window"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn the_crumb_row_ends_at_the_current_folder() {
+            let ui = wizard(LONG, 5);
+            at_smallest(&ui);
+            assert!(
+                ui.get_crumbs_view_width() < ui.get_crumbs_content_width(),
+                "the path must overflow for this test"
+            );
+            assert!(
+                ui.get_crumbs_content_end() <= ui.get_crumbs_view_width() + 0.5,
+                "{} past {}",
+                ui.get_crumbs_content_end(),
+                ui.get_crumbs_view_width()
+            );
+        }
+
+        #[test]
+        fn a_lone_root_crumb_is_not_stretched() {
+            let ui = wizard("/", 5);
+            at_default(&ui);
+            assert!(
+                ui.get_first_crumb_width() > 0.0 && ui.get_first_crumb_width() < 60.0,
+                "{}",
+                ui.get_first_crumb_width()
+            );
+        }
+
+        #[test]
+        fn folder_rows_are_as_wide_as_the_list() {
+            let ui = wizard("/", 5);
+            at_default(&ui);
+            assert!(
+                ui.get_first_row_width() >= ui.get_page_width() - 20.0,
+                "{} of {}",
+                ui.get_first_row_width(),
+                ui.get_page_width()
+            );
+        }
+
+        #[test]
+        fn the_keyboard_reaches_a_folder_and_return_enters_it() {
+            let ui = wizard(DEEP, 3);
+            at_default(&ui);
+            let entered = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = entered.clone();
+            ui.on_entered(move |n| sink.borrow_mut().push(n.to_string()));
+            for _ in 0..30 {
+                key_in(ui.window(), Key::Tab);
+                key_in(ui.window(), Key::Return);
+                if !entered.borrow().is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(
+                entered.borrow().first().map(String::as_str),
+                Some("folder-0")
+            );
+        }
+
+        #[test]
+        fn the_scroll_bar_has_its_own_gutter() {
+            let ui = wizard("/", 60);
+            at_default(&ui);
+            assert!(
+                ui.get_up_right() <= ui.get_page_right() - 14.0,
+                "{} of {}",
+                ui.get_up_right(),
+                ui.get_page_right()
+            );
+        }
+    }
 }
 
 /// The grip at a Details column's right edge: a drag asks for the width the pointer is at, and the
