@@ -8,8 +8,8 @@
 
 - [x] Hover switching and pointer-following highlight verified on Linux before the swap (recorded under Comments)
 - [ ] Every shortcut works and is visible in its menu item; toolbar tooltips name theirs
-- [ ] Keyboard: F10 opens the bar, arrows move, Esc closes
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Keyboard: F10 opens the bar, arrows move, Esc closes
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
 
 ## Comments
 
@@ -28,3 +28,4 @@ Key clashes with `key-input` (the model's `key_action`): one, for the user to de
 - F10 and a lone Alt (press and release with no other key) open the first menu where Slint draws the bar (Linux); `Keyboard::with_drawn_menu_bar`. Native bars (Windows, macOS) open themselves. It works by a synthetic click on the first title (`input::open_menu_bar`, `FIRST_MENU_TITLE`), then PointerExited so the title is not left highlighted; an open popup menu is closed first. Unchecked by hand after the review changes (no off-screen run). Alt is cleared by any other key and by a focus move; on X11 the synthetic Alt release of an Alt+Tab arrives before the focus loss, so the Alt path skips the open unless the window still has the keyboard (`window-focused()`). UNMET: a pointer press between Alt press and release is not detected (Slint has no hook).
 - Toolbar tooltips (hint line): Sources sidebar (Ctrl+B), Save search (Ctrl+S), Settings (Ctrl+,), the three view segments (Ctrl+1/2/3). Preview has no shortcut but Space.
 - Close-out (orchestrator): menu bar, shortcuts, F10 and lone-Alt (Linux, Slint-drawn bar only) landed after three review rounds. Set to needs-info for the two user decisions above (Ctrl+S vs "Save search…", Left/Right between menus); the screenshot hand check after the last round of changes is still pending. Ticket 03 builds on the landed code and does not wait on these decisions.
+- 2026-12-14, orchestrator: hand check passed (light and dark, default and minimum size): F10 opens the bar, Up/Down move, Esc closes and the Results have the focus again; hover switching works; shortcuts are shown. Only the two decisions for the user are left.
