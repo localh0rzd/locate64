@@ -588,6 +588,30 @@ impl AppState {
         &self.deployment.trusted_proxies
     }
 
+    /// Whether `peer` may vouch for a client through headers. The tunnel
+    /// port trusts no proxy: its client address came from a header itself.
+    pub(crate) fn peer_is_trusted_proxy(
+        &self,
+        via: crate::tunnel::ViaTunnel,
+        peer: std::net::IpAddr,
+    ) -> bool {
+        !via.0 && self.trusted_proxies().is_trusted(peer)
+    }
+
+    /// The client's address: behind a trusted proxy the one it forwards.
+    pub(crate) fn client_ip(
+        &self,
+        via: crate::tunnel::ViaTunnel,
+        peer: std::net::IpAddr,
+        headers: &axum::http::HeaderMap,
+    ) -> std::net::IpAddr {
+        if via.0 {
+            peer.to_canonical()
+        } else {
+            self.trusted_proxies().client_ip(peer, headers)
+        }
+    }
+
     /// Whether `key` is new: debug events that would otherwise repeat on
     /// every request (a header sign-in, a Guest's visit) are logged on the
     /// first. The set is dropped when it grows large, so a flood of keys
@@ -915,23 +939,48 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             secure_cookies_behind_https_proxy,
         ))
+        .layer(axum::middleware::map_response(private_unless_stated))
         .with_state(state)
+}
+
+/// Whether the client reached the Server over HTTPS: the Server terminates
+/// TLS, the request came in on the tunnel port (a Tunnel always reaches the
+/// visitor over https), or a trusted proxy says so.
+pub(crate) fn client_on_https(
+    app: &AppState,
+    via: crate::tunnel::ViaTunnel,
+    peer: Option<std::net::IpAddr>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    app.deployment.secure_cookies || via.0 || forwarded_https(app, via, peer, headers)
 }
 
 /// Whether the request came through a trusted proxy that says the client
 /// used HTTPS: the first `X-Forwarded-Proto` value, set by the proxy nearest
 /// the client. From any other peer the header is ignored.
-pub(crate) fn forwarded_https(
+fn forwarded_https(
     app: &AppState,
+    via: crate::tunnel::ViaTunnel,
     peer: Option<std::net::IpAddr>,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    peer.is_some_and(|ip| app.trusted_proxies().is_trusted(ip))
+    peer.is_some_and(|ip| app.peer_is_trusted_proxy(via, ip))
         && headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
             .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+/// A response that states no `Cache-Control` may not be stored by a shared
+/// cache: Cloudflare caches by file extension, and file names, Hits,
+/// previews, thumbnails and file bytes are for the one User who asked.
+async fn private_unless_stated(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("private, no-cache"));
+    response
 }
 
 /// Every cookie the Server sets carries `Secure` when the client is on
@@ -947,8 +996,9 @@ async fn secure_cookies_behind_https_proxy(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
+    let via = crate::tunnel::ViaTunnel::of(request.extensions());
     let add_secure =
-        !app.deployment.secure_cookies && forwarded_https(&app, peer, request.headers());
+        !app.deployment.secure_cookies && client_on_https(&app, via, peer, request.headers());
     let mut response = next.run(request).await;
     if add_secure {
         let headers = response.headers_mut();
@@ -1043,6 +1093,7 @@ pub(crate) fn start_session(
 async fn sign_in(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: axum::http::HeaderMap,
     ApiJson(body): ApiJson<SignIn>,
 ) -> Result<Response, ApiError> {
@@ -1052,7 +1103,7 @@ async fn sign_in(
     }
     let now = app.clock.now();
     // behind a trusted proxy the peer is the proxy, not the client
-    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    let client = app.client_ip(via, peer.ip(), &headers);
     let attempt = app
         .sign_in_limiter
         .begin(&body.username, client, now)
@@ -1232,13 +1283,14 @@ fn invalid_setup_token() -> ApiError {
 async fn set_admin_password(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: axum::http::HeaderMap,
     ApiJson(body): ApiJson<SetAdminPassword>,
 ) -> Result<StatusCode, ApiError> {
     if body.password.is_empty() {
         return Err(ApiError::invalid_request());
     }
-    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    let client = app.client_ip(via, peer.ip(), &headers);
     // the setup endpoint has no rate limit, so wrong tokens are recorded
     // once a minute per address; never the token
     let refuse = |app: &AppState| {
@@ -2214,7 +2266,7 @@ fn stream_response(
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CACHE_CONTROL, "private, no-cache"),
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
         axum::body::Body::from_stream(LineStream {

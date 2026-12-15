@@ -36,6 +36,7 @@ mod test_log;
 mod thumbnails;
 mod tls;
 mod trust;
+mod tunnel;
 mod updates;
 mod video;
 mod web_app;
@@ -54,6 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub use stream::SearchHook;
 pub use trust::{HeaderAuth, TrustedProxies, TrustedProxy};
+pub use tunnel::{DEFAULT_TUNNEL_BIND, TunnelSettings};
 
 /// What precedes the one-time Admin setup token on its log line.
 pub const SETUP_TOKEN_PREFIX: &str = "Admin setup token (one-time): ";
@@ -88,6 +90,8 @@ pub struct ServerOptions {
     /// the host the request came in on.
     pub server_name: Option<String>,
     pub tls: Tls,
+    /// The Tunnel (ADR 0018): with a token, a second plain-HTTP listener.
+    pub tunnel: TunnelSettings,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
     pub base_path: BasePath,
@@ -147,6 +151,8 @@ pub struct SettingSources {
     pub tls: SettingSource,
     pub tls_cert: SettingSource,
     pub tls_key: SettingSource,
+    pub tunnel_token: SettingSource,
+    pub tunnel_bind: SettingSource,
     /// How each setting was resolved, layer by layer, for the debug level
     /// (one line each when displayed). Secrets show as `set` or `unset`.
     pub layers: Vec<SettingLayers>,
@@ -496,6 +502,10 @@ impl ServerOptions {
             oidc: None,
             server_name: None,
             tls: Tls::Off,
+            tunnel: TunnelSettings {
+                token: None,
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            },
             base_path: BasePath::default(),
             web_app: None,
             shutdown_grace: std::time::Duration::from_secs(10),
@@ -687,7 +697,9 @@ pub struct Server;
 /// A Server serving in this process. Dropping it stops serving.
 pub struct RunningServer {
     addr: SocketAddr,
+    tunnel_addr: Option<SocketAddr>,
     task: tokio::task::JoinHandle<()>,
+    tunnel_task: Option<tokio::task::JoinHandle<()>>,
     scheduler: tokio::task::JoinHandle<()>,
     state: Arc<api::AppState>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -697,6 +709,17 @@ pub struct RunningServer {
 impl RunningServer {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn tunnel_abort(&self) {
+        if let Some(task) = &self.tunnel_task {
+            task.abort();
+        }
+    }
+
+    /// The tunnel port, when the Tunnel is on and the port could be taken.
+    pub fn tunnel_addr(&self) -> Option<SocketAddr> {
+        self.tunnel_addr
     }
 
     /// Stops accepting connections, cancels in-flight searches and lets
@@ -709,12 +732,16 @@ impl RunningServer {
         self.state.begin_shutdown();
         self.scheduler.abort();
         let _ = self.stop.send(true);
-        if tokio::time::timeout_at(deadline, &mut self.task)
-            .await
-            .is_err()
-        {
+        let both = async {
+            let _ = (&mut self.task).await;
+            if let Some(task) = &mut self.tunnel_task {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, both).await.is_err() {
             // the grace ran out: drop the connections still open
             self.task.abort();
+            self.tunnel_abort();
         }
         while !self.state.updates_idle() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -725,6 +752,7 @@ impl RunningServer {
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.task.abort();
+        self.tunnel_abort();
         self.scheduler.abort();
     }
 }
@@ -749,6 +777,7 @@ impl Server {
             ))
         })?;
         seed::validate(&options.seed)?;
+        options.tunnel.validate()?;
         summary::log_settings(&options);
         let store = store::Store::open(&options.data_dir.join("state.sqlite3"))
             .map_err(|e| StartError::Store(e.0))?;
@@ -849,13 +878,42 @@ impl Server {
                 ))
             })?;
         let addr = listener.local_addr()?;
-        let scheduler = updates::spawn_scheduler(state.clone(), options.updates.scheduler_tick);
         let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (tunnel_addr, tunnel_task) = if options.tunnel.enabled() {
+            match tokio::net::TcpListener::bind(options.tunnel.bind).await {
+                Ok(tunnel_listener) => {
+                    let tunnel_addr = tunnel_listener.local_addr()?;
+                    let tunnel_app = app.clone().layer(axum::middleware::from_fn_with_state(
+                        state.clone(),
+                        tunnel::mark,
+                    ));
+                    let task = crate::task::spawn(serve::run(
+                        tunnel_listener,
+                        None,
+                        tunnel_app,
+                        stopped.clone(),
+                    ));
+                    (Some(tunnel_addr), Some(task))
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "cannot listen on the tunnel port {}: {e}; the Tunnel is unavailable",
+                        options.tunnel.bind
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let scheduler = updates::spawn_scheduler(state.clone(), options.updates.scheduler_tick);
         let grace = options.shutdown_grace;
         let task = crate::task::spawn(serve::run(listener, acceptor, app, stopped));
         Ok(RunningServer {
             addr,
+            tunnel_addr,
             task,
+            tunnel_task,
             scheduler,
             state,
             stop,

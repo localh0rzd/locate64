@@ -364,7 +364,10 @@ pub(crate) async fn events(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(response)
 }

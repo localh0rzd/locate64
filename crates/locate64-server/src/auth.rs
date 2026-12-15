@@ -157,7 +157,9 @@ impl Credential {
     fn trusted_header(parts: &Parts, app: &AppState) -> Option<Credential> {
         let name = app.header_auth().header_name()?;
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>()?.0;
-        if !app.trusted_proxies().is_trusted(peer.ip()) {
+        // never on the tunnel port, whoever its peer is
+        let via = crate::tunnel::ViaTunnel::of(&parts.extensions);
+        if !app.peer_is_trusted_proxy(via, peer.ip()) {
             return None;
         }
         let mut values = parts.headers.get_all(name).iter();
@@ -203,10 +205,10 @@ impl AuthUser {
 /// The client's address (behind a trusted proxy, the one it forwards);
 /// `None` without connection info.
 fn client_ip_of(parts: &Parts, app: &AppState) -> Option<IpAddr> {
-    parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| app.trusted_proxies().client_ip(c.0.ip(), &parts.headers))
+    parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| {
+        let via = crate::tunnel::ViaTunnel::of(&parts.extensions);
+        app.client_ip(via, c.0.ip(), &parts.headers)
+    })
 }
 
 fn is_safe(method: &Method) -> bool {

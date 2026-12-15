@@ -427,7 +427,13 @@ impl Oidc {
     /// The callback address for a login that begins now: the settings'
     /// `redirect_url`, else the Public URL, else the old `external_url`,
     /// else the address the browser used for this request.
-    fn redirect_for(&self, app: &AppState, peer: IpAddr, headers: &HeaderMap) -> String {
+    fn redirect_for(
+        &self,
+        app: &AppState,
+        via: crate::tunnel::ViaTunnel,
+        peer: IpAddr,
+        headers: &HeaderMap,
+    ) -> String {
         if self.settings.redirect_url.is_some()
             && let Some(url) = &self.redirect
         {
@@ -443,8 +449,7 @@ impl Oidc {
         if let Some(url) = &self.redirect {
             return url.to_string();
         }
-        let https =
-            app.deployment.secure_cookies || crate::api::forwarded_https(app, Some(peer), headers);
+        let https = crate::api::client_on_https(app, via, Some(peer), headers);
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -734,8 +739,13 @@ fn store_failed<E>(_: E) -> Failure {
 }
 
 /// What a client address is counted as: IPv4 one by one, IPv6 by /64.
-fn client_key(app: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    crate::ratelimit::key_of(app.trusted_proxies().client_ip(peer.ip(), headers))
+fn client_key(
+    app: &AppState,
+    via: crate::tunnel::ViaTunnel,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> IpAddr {
+    crate::ratelimit::key_of(app.client_ip(via, peer.ip(), headers))
 }
 
 /// A path inside this Server: one leading `/`, no scheme, host, backslash,
@@ -805,6 +815,7 @@ fn native_of(params: &LoginParams) -> Result<Option<Native>, ApiError> {
 async fn login(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: HeaderMap,
     Query(params): Query<LoginParams>,
 ) -> Result<Response, ApiError> {
@@ -816,7 +827,7 @@ async fn login(
     }
     let now = app.clock.now();
     let discovery = oidc.discover(now).await.map_err(|f| {
-        let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+        let client = app.client_ip(via, peer.ip(), &headers);
         refuse(&app, client, *f)
     })?;
     let (state, nonce, verifier, binder) = (
@@ -826,7 +837,7 @@ async fn login(
         random_token(),
     );
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let redirect = oidc.redirect_for(&app, peer.ip(), &headers);
+    let redirect = oidc.redirect_for(&app, via, peer.ip(), &headers);
     let mut url = discovery.authorization_endpoint.clone();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
@@ -838,7 +849,7 @@ async fn login(
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
     let pending = Pending {
-        client: client_key(&app, peer, &headers),
+        client: client_key(&app, via, peer, &headers),
         seq: oidc
             .next_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -874,12 +885,13 @@ struct CallbackParams {
 async fn callback(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: HeaderMap,
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
     let oidc = app.oidc().ok_or_else(ApiError::not_found)?;
     let cookie_name = params.state.as_deref().and_then(binder_name);
-    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    let client = app.client_ip(via, peer.ip(), &headers);
     let mut response =
         match sign_in(&app, oidc, &headers, client, cookie_name.as_deref(), params).await {
             Ok(response) => response,
@@ -1092,6 +1104,7 @@ struct RedeemBody {
 async fn redeem(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: HeaderMap,
     ApiJson(body): ApiJson<RedeemBody>,
 ) -> Result<Response, ApiError> {
@@ -1111,7 +1124,7 @@ async fn redeem(
         .ok_or_else(invalid)?;
     let requester = Requester {
         actor: Actor::Oidc(handoff.username.clone()),
-        client_ip: Some(app.trusted_proxies().client_ip(peer.ip(), &headers)),
+        client_ip: Some(app.client_ip(via, peer.ip(), &headers)),
     };
     let (info, secret) = mint_api_token(&app, &requester, &handoff.username, &body.token_name)?;
     Ok((

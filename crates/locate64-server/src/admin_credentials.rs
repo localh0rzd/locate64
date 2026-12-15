@@ -146,11 +146,12 @@ async fn create_link(
 async fn redeem_link(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
     headers: HeaderMap,
     Path(secret): Path<String>,
 ) -> Result<Response, ApiError> {
     let now = app.clock.now();
-    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    let client = app.client_ip(via, peer.ip(), &headers);
     let Some(user) = app.store.redeem_sign_in_link(&hash_secret(&secret), now)? else {
         // one record a minute per address; never the link
         let key = format!("addr:{}", crate::ratelimit::key_of(client));

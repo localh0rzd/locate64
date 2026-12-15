@@ -111,6 +111,8 @@ struct Opts {
     claim: &'static str,
     secret: Option<&'static str>,
     base_path: &'static str,
+    /// The tunnel port is on, and the settings name no external address.
+    tunnel: bool,
 }
 
 impl Default for Opts {
@@ -123,6 +125,7 @@ impl Default for Opts {
             claim: "",
             secret: Some(SECRET),
             base_path: "",
+            tunnel: false,
         }
     }
 }
@@ -138,6 +141,7 @@ struct Harness {
     base: String,
     base_path: &'static str,
     admin: String,
+    tunnel_base: Option<String>,
 }
 
 async fn harness(opts: Opts) -> Harness {
@@ -185,11 +189,15 @@ async fn harness(opts: Opts) -> Harness {
                 audit_sink.lock().unwrap().push(r.clone())
             })),
             base_path: locate64_server::BasePath::parse(opts.base_path).unwrap(),
+            tunnel: locate64_server::TunnelSettings {
+                token: opts.tunnel.then(|| "tunnel-token".to_string()),
+                bind: "127.0.0.1:0".parse().unwrap(),
+            },
             oidc: Some(OidcSettings {
                 issuer,
                 client_id: CLIENT_ID.into(),
                 client_secret: opts.secret.map(str::to_string),
-                external_url: Some("https://files.example.test/".into()),
+                external_url: (!opts.tunnel).then(|| "https://files.example.test/".into()),
                 user_claim: opts.claim.into(),
                 auto_create: opts.auto_create,
                 scopes: opts.scopes.iter().map(|s| s.to_string()).collect(),
@@ -243,6 +251,7 @@ async fn harness(opts: Opts) -> Harness {
         .build()
         .unwrap();
     let base = format!("http://{}", server.addr());
+    let tunnel_base = server.tunnel_addr().map(|a| format!("http://{a}"));
     // only the Admin calls the API with a token; alice and dormant come in through OIDC
     let admin = support::api_tokens_without_sign_in(state.path(), &[]).admin;
     Harness {
@@ -256,6 +265,7 @@ async fn harness(opts: Opts) -> Harness {
         base,
         base_path: opts.base_path,
         admin,
+        tunnel_base,
     }
 }
 
@@ -2074,4 +2084,35 @@ async fn the_callback_is_the_public_url_when_set_and_the_explicit_redirect_still
         q(&h.begin(None).await)["redirect_uri"],
         "https://proxy.example.test/files/api/v1/oidc/callback"
     );
+}
+
+#[tokio::test]
+async fn the_callback_built_from_the_request_is_https_through_the_tunnel_port() {
+    let h = harness(Opts {
+        tunnel: true,
+        trust_proxy: false,
+        ..Opts::default()
+    })
+    .await;
+    let redirect_uri = |base: String| {
+        let http = h.http.clone();
+        async move {
+            let r = http
+                .get(format!("{base}/api/v1/oidc/login"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 303);
+            let url = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+            url.query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .unwrap()
+                .1
+                .into_owned()
+        }
+    };
+    let tunnel = redirect_uri(h.tunnel_base.clone().unwrap()).await;
+    assert!(tunnel.starts_with("https://127.0.0.1:"), "{tunnel}");
+    let normal = redirect_uri(h.base.clone()).await;
+    assert!(normal.starts_with("http://127.0.0.1:"), "{normal}");
 }

@@ -165,6 +165,16 @@ fn source_of(table: &toml::Table, key: &str, env_name: &str, env: Env) -> crate:
     }
 }
 
+/// What an error names as the origin of a value: the variable when it is set,
+/// else the seed file's key.
+fn setting_origin(rd: &Reader, key: &str, var: &str) -> String {
+    if rd.var(var).is_some() {
+        var.to_string()
+    } else {
+        format!("seed file `{key}`")
+    }
+}
+
 fn parse_bool(entity: &str, text: &str) -> Result<bool, StartError> {
     match text.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -830,6 +840,8 @@ pub fn resolve(
         tls: source_of(&table, "tls", "LOCATE64_TLS", env),
         tls_cert: source_of(&table, "tls_cert", "LOCATE64_TLS_CERT", env),
         tls_key: source_of(&table, "tls_key", "LOCATE64_TLS_KEY", env),
+        tunnel_token: source_of(&table, "tunnel_token", "LOCATE64_TUNNEL_TOKEN", env),
+        tunnel_bind: source_of(&table, "tunnel_bind", "LOCATE64_TUNNEL_BIND", env),
         seed_file: None,
         layers: Vec::new(),
     };
@@ -846,6 +858,17 @@ pub fn resolve(
         &mut table,
         "admin_password",
         "LOCATE64_ADMIN_PASSWORD",
+        &mut rd,
+    )?;
+    let tunnel_token =
+        take_secret_string(&mut table, "tunnel_token", "LOCATE64_TUNNEL_TOKEN", &mut rd)?
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+    let tunnel_bind = take_string(
+        &mut table,
+        "tunnel_bind",
+        "LOCATE64_TUNNEL_BIND",
+        crate::DEFAULT_TUNNEL_BIND,
         &mut rd,
     )?;
     let admin_password_from_env = rd.var("LOCATE64_ADMIN_PASSWORD").is_some();
@@ -1209,17 +1232,29 @@ pub fn resolve(
             )
         })?,
     };
-    let bind_source = if rd.var("LOCATE64_BIND").is_some() {
-        "LOCATE64_BIND"
-    } else {
-        "seed file `bind`"
-    };
+    let bind_source = setting_origin(&rd, "bind", "LOCATE64_BIND");
     let bind = bind.as_deref().unwrap_or(DEFAULT_BIND);
     let bind = bind.parse().map_err(|_| {
         seed_error(
-            bind_source,
+            &bind_source,
             format!("`{bind}` is not a socket address like 127.0.0.1:26464"),
         )
+    })?;
+
+    let tunnel_bind_source = setting_origin(&rd, "tunnel_bind", "LOCATE64_TUNNEL_BIND");
+    let tunnel_bind = tunnel_bind.as_deref().unwrap_or(crate::DEFAULT_TUNNEL_BIND);
+    let tunnel = crate::TunnelSettings {
+        token: tunnel_token,
+        bind: tunnel_bind.parse().map_err(|_| {
+            seed_error(
+                &tunnel_bind_source,
+                format!("`{tunnel_bind}` is not a socket address like 127.0.0.1:26465"),
+            )
+        })?,
+    };
+    tunnel.validate().map_err(|e| match e {
+        StartError::Seed { problem, .. } => seed_error(&tunnel_bind_source, problem),
+        other => other,
     })?;
 
     let users = take_users(&mut table)?;
@@ -1327,6 +1362,7 @@ pub fn resolve(
         data_dir,
         bind,
         tls,
+        tunnel,
         base_path,
         web_app: crate::WebApp::embedded(),
         shutdown_grace,

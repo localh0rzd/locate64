@@ -52,6 +52,16 @@ asks. What the settings mean in practice is in [deployment.md](deployment.md).
 | `LOCATE64_TLS_CERT` | none | PEM certificate file. Set it together with `LOCATE64_TLS_KEY`; without both, a self-signed certificate is used |
 | `LOCATE64_TLS_KEY` | none | PEM private key file |
 
+### Cloudflare Tunnel
+
+Seed file or environment only. Without a token nothing changes: no extra port.
+See [ADR 0018](adr/0018-server-runs-cloudflared-on-its-own-port.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOCATE64_TUNNEL_TOKEN` | none | The tunnel token. Setting it turns the Tunnel on: the Server then also listens on the tunnel port. A secret: never logged, the startup summary says only set or unset. Empty counts as unset |
+| `LOCATE64_TUNNEL_BIND` | `127.0.0.1:26465` | The tunnel port, plain HTTP, serving the same app under the same base path. Loopback addresses only; any other is a start error. Type `http://localhost:26465` as the service URL in Cloudflare's dashboard, and do not change this default once a Tunnel uses it. On this port the client address is `CF-Connecting-IP` (when it holds exactly one valid address, else the peer's), `X-Forwarded-For`, `LOCATE64_TRUSTED_PROXIES` and the trusted header are ignored, and every cookie carries `Secure`. A taken port is logged as an error and the Server keeps running |
+
 ### Databases
 
 `<NAME>` is the Database's name in upper case, with every character that is not

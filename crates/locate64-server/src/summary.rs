@@ -24,6 +24,19 @@ pub(crate) fn log_settings(options: &ServerOptions) {
         options.bind,
         sources.bind.suffix()
     );
+    if options.tunnel.enabled() {
+        tracing::info!(
+            "Tunnel: token set{}, tunnel port {}{}",
+            sources.tunnel_token.suffix(),
+            options.tunnel.bind,
+            sources.tunnel_bind.suffix()
+        );
+    } else {
+        tracing::info!(
+            "Tunnel: token unset{}, no tunnel port",
+            sources.tunnel_token.suffix()
+        );
+    }
     let base_path = match options.base_path.as_str() {
         "" => "none",
         path => path,

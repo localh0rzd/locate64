@@ -32,6 +32,7 @@ mod saved_searches;
 mod startup_summary;
 mod streaming;
 mod thumbnail;
+mod tunnel;
 mod updates;
 mod walking_skeleton;
 mod web_app;
