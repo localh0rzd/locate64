@@ -881,6 +881,21 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect(dialog()).toBeNull();
   });
 
+  it("offers no magnifier and does not open while more than one Hit is selected", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.click(rowOf("beach-c.mp4"), { ctrlKey: true });
+    await waitFor(() => expect(rowOf("beach-c.mp4").classList.contains("focused")).toBe(true));
+    await waitFor(() => expect(document.querySelectorAll(".scroller [role=option].selected")).toHaveLength(2));
+    expect(document.querySelector(".scroller .view-spot")).toBeNull();
+    // a plain click on the focused one's icon selects only it; the next one opens it
+    await fireEvent.click(rowOf("beach-c.mp4").querySelector(".icon")!);
+    await tick();
+    expect(dialog()).toBeNull();
+    await view("beach-c.mp4");
+    await screen.findByRole("dialog", { name: "beach-c.mp4" });
+  });
+
   it("opens a focused tile's picture with a click on it, the first click only focuses it", async () => {
     await searched();
     await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));

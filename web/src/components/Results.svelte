@@ -171,8 +171,9 @@
   });
 
   // The focused Hit, when it is a picture or a video, opens in the Viewer with a click on its picture (on its
-  // icon in a list); a magnifier there says so while the pointer is over the Hit. The first click only focuses it.
-  const viewable = (row: Row) => !!onview && sameHit(row, view.focused_hit) && viewerKind(row) !== null;
+  // icon in a list); a magnifier there says so while the pointer is over the Hit. The first click only focuses it,
+  // and while more than one Hit is selected a click there only selects.
+  const viewable = (row: Row) => !!onview && view.selection.count <= 1 && sameHit(row, view.focused_hit) && viewerKind(row) !== null;
   function click(e: MouseEvent, row: Row) {
     if (longPressed) {
       // the lift of a long press is not a tap
