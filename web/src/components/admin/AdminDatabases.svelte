@@ -58,23 +58,23 @@
       {@const name = db.spec.name}
       <li class="database">
         <div class="database-head">
-          <strong>{name}</strong>
-          <small>{stateText(db)}</small>
-          {#if db.update.line}<small role="status">{m(db.update.line)}</small>{/if}
+          <strong title={name}>{name}</strong>
+          <small title={stateText(db)}>{stateText(db)}</small>
+          {#if db.update.line}<small role="status" title={m(db.update.line)}>{m(db.update.line)}</small>{/if}
         </div>
         {#if db.managed_reason}<small class="muted">{m(db.managed_reason)}</small>{/if}
         {#if db.update_details.length > 0}
           <dl class="update-details">
             {#each db.update_details as field, i (i)}
               <dt>{m(field.label)}</dt>
-              <dd>{m(field.value)}</dd>
+              <dd title={m(field.value)}>{m(field.value)}</dd>
             {/each}
           </dl>
         {/if}
         <ul class="database-roots" aria-label={t("ui-wizard-roots", { name })}>
           {#each db.spec.roots as root, i (i)}
             <li>
-              <code>{root.published_path ?? root.scan_path}</code>
+              <code title={root.published_path ?? root.scan_path}>{root.published_path ?? root.scan_path}</code>
               <button type="button" aria-label={t("ui-wizard-edit-of", { path: root.published_path ?? root.scan_path })} onclick={() => send({ FolderWizardOpened: { server, edit: { database: name, root: i } } })}>{t("ui-wizard-edit")}</button>
             </li>
           {/each}

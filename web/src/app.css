@@ -295,7 +295,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .global-exclusions h4 { margin: 0; }
 .database-roots { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; width: 100%; }
 .database-roots li { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.database-roots code { flex: 1; min-width: 0; }
+.database-roots code { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
 .database-roots button { flex: none; }
 .update-history .admin-list > li { flex-direction: column; align-items: flex-start; gap: 2px; }
 .update-history h4 { margin: 0; }
@@ -319,11 +319,19 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .pill { border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; font-size: 0.85em; }
 .admin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .admin-list > li { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
-.admin-list > li.database { flex-direction: column; align-items: flex-start; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+.admin-list > li.database { flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
 .admin-list > li.editing { background: var(--select); }
-.database-head, .database-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
-.update-details { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
-.update-details dt, .update-details dd { margin: 0; }
+.database-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+/* Name, state and update line on one line whatever their length: an Update's progress must not
+   move the card, so long texts end in an ellipsis and their whole text is the tooltip. */
+.database-head { display: flex; flex-wrap: nowrap; gap: 10px; align-items: baseline; width: 100%; min-width: 0; }
+.database-head > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.database-head > strong { flex: 0 1 auto; max-width: 40%; }
+.database-head > small { flex: 0 1 auto; }
+/* the labels keep their width; only the values give way, ending in an ellipsis (tooltip: all of it) */
+.update-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 0; width: 100%; min-width: 0; }
+.update-details dt, .update-details dd { margin: 0; white-space: nowrap; }
+.update-details dd { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 /* the rule form: what the rule is about on the first line, what it does on the second */
 .rule-form { display: grid; grid-template-columns: minmax(0, 14em) minmax(0, 1fr) auto; gap: 8px; align-items: end; width: 100%; max-width: 640px; }

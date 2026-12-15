@@ -456,9 +456,23 @@ component UpdateControls inherits VerticalLayout {
             }
         }
     }
-    if root.last != "" : Text { text: root.last; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-    if root.last-errors != "" : Text { text: root.last-errors; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-    if root.failure != "" : Text { text: root.failure; font-size: Type.caption; color: Pal.error; wrap: word-wrap; }
+    // Each line on one line: a word-wrapped path cannot break, so it would widen the whole page
+    // past its border (and reflow every wrapped text on it). The full text is the tooltip.
+    if root.last != "" : Text {
+        text: root.last; font-size: Type.caption; color: Pal.muted;
+        wrap: no-wrap; overflow: elide; min-width: 0px;
+        Tooltip { text: @markdown("\{root.last}"); }
+    }
+    if root.last-errors != "" : Text {
+        text: root.last-errors; font-size: Type.caption; color: Pal.warn;
+        wrap: no-wrap; overflow: elide; min-width: 0px;
+        Tooltip { text: @markdown("\{root.last-errors}"); }
+    }
+    if root.failure != "" : Text {
+        text: root.failure; font-size: Type.caption; color: Pal.error;
+        wrap: no-wrap; overflow: elide; min-width: 0px;
+        Tooltip { text: @markdown("\{root.failure}"); }
+    }
 }
 
 // The Global exclusions block, shared by the local list and a Server's.
