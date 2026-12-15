@@ -4385,6 +4385,7 @@ mod focus_rule {
             value: SharedString::new(),
             kind: ChipKind::Unset,
             toggle,
+            placeholder: SharedString::new(),
         }
     }
 

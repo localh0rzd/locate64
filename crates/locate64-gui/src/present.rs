@@ -934,6 +934,7 @@ pub fn render(
                 render::ChipKind::Custom => ChipKind::Custom,
             },
             toggle: c.toggle,
+            placeholder: c.chip.example().into(),
         })
         .collect();
     // updated in place: a new model would rebuild the chips, and with them an open editor and its text

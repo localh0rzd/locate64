@@ -115,6 +115,7 @@ input::-ms-reveal { display: none; }
 .chip.set { background: var(--select); border-color: var(--accent); }
 .chip.custom { border-style: dashed; }
 .chip-editor { display: flex; gap: 4px; padding: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; z-index: 20; }
+.chip-editor input { min-width: 16em; }
 .chip-notice { color: var(--warn); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .toolbar { display: flex; gap: 8px; align-items: center; height: var(--toolbar-h); flex: none; padding: 0 16px; }
 .pane-toggle { flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-height: 36px; }

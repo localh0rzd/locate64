@@ -10,6 +10,17 @@
     send,
   }: { chips: ChipView[]; filterMenu: string[]; notice: Message | null; send: (e: ModelEvent) => void } = $props();
 
+  /** Example values the editor shows while it is empty: the same as `Chip::example` in the core. */
+  const examples: Record<string, string> = {
+    Type: "file | dir | link",
+    Size: ">10M | 1G..4G",
+    Modified: "7d | 2024-03 | >2024-01-15",
+    Created: "7d | 2024-03 | >2024-01-15",
+    Ext: "jpg,png",
+    Path: "/srv/media",
+    Regex: "^IMG_\\d+\\.jpg$",
+  };
+
   let editing = $state<string | null>(null);
   let draft = $state("");
   let menuOpen = $state(false);
@@ -42,7 +53,7 @@
       apply(chip);
     }}
   >
-    <input aria-label={t(`ui-chip-${chip}`)} bind:value={draft} />
+    <input aria-label={t(`ui-chip-${chip}`)} placeholder={examples[chip] ?? ""} bind:value={draft} />
     <button type="submit">{t("ui-ok")}</button>
     <button
       type="button"

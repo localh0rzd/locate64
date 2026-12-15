@@ -126,6 +126,8 @@ export struct ChipData {
     value: string,
     kind: ChipKind,
     toggle: bool,
+    /// Example values the editor shows while it is empty.
+    placeholder: string,
 }
 
 export struct ActionData {
@@ -300,23 +302,36 @@ component Chip inherits Rectangle {
             color: Pal.muted;
             vertical-alignment: center;
         }
-        if root.editing : TextInput {
-            text <=> root.draft;
-            width: 120px;
-            font-size: Type.caption;
-            color: Pal.text;
-            vertical-alignment: center;
-            single-line: true;
-            init => { if root.take-focus { self.focus(); self.select-all(); root.opened(); } }
-            changed has-focus => { root.editor-focus(self.has-focus); }
-            accepted => { root.submitted(self.text); root.ended(); }
-            key-pressed(e) => {
-                if e.text == Key.Escape {
-                    root.cancelled();
-                    root.ended();
-                    return accept;
+        // Custom: a bare TextInput has no placeholder, so the examples sit under it while it is empty.
+        if root.editing : Rectangle {
+            width: max(120px, hint.preferred-width);
+            hint := Text {
+                x: 0;
+                width: self.preferred-width;
+                height: parent.height;
+                visible: root.draft == "";
+                text: root.data.placeholder;
+                font-size: Type.caption;
+                color: Pal.muted;
+                vertical-alignment: center;
+            }
+            TextInput {
+                text <=> root.draft;
+                font-size: Type.caption;
+                color: Pal.text;
+                vertical-alignment: center;
+                single-line: true;
+                init => { if root.take-focus { self.focus(); self.select-all(); root.opened(); } }
+                changed has-focus => { root.editor-focus(self.has-focus); }
+                accepted => { root.submitted(self.text); root.ended(); }
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        root.cancelled();
+                        root.ended();
+                        return accept;
+                    }
+                    return reject;
                 }
-                return reject;
             }
         }
         if root.data.kind != ChipKind.unset && !root.data.toggle && !root.editing : Rectangle {

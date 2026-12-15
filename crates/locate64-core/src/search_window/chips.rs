@@ -52,6 +52,20 @@ impl Chip {
         self.modifier().as_str()
     }
 
+    /// Example values for the chip's editor to show while it is empty, `|`
+    /// between alternatives as in the Query docs; empty for a toggle chip.
+    pub fn example(self) -> &'static str {
+        match self {
+            Chip::Type => "file | dir | link",
+            Chip::Size => ">10M | 1G..4G",
+            Chip::Modified | Chip::Created => "7d | 2024-03 | >2024-01-15",
+            Chip::Ext => "jpg,png",
+            Chip::Path => "/srv/media",
+            Chip::Regex => r"^IMG_\d+\.jpg$",
+            Chip::Case | Chip::Fold => "",
+        }
+    }
+
     fn modifier(self) -> ModifierName {
         match self {
             Chip::Type => ModifierName::Type,
