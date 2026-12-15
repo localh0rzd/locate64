@@ -813,12 +813,14 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     [...document.querySelectorAll<HTMLElement>(".scroller [role=option]")].find((r) => r.querySelector(".name")?.textContent === name)!;
   const names = () => [...document.querySelectorAll<HTMLElement>(".scroller [role=option] .name")].map((n) => n.textContent);
   const dialog = () => screen.queryByRole("dialog");
+  /** A click on the focused Hit's icon, where the magnifier shows while the pointer is over it. */
+  const view = async (name: string) => fireEvent.click(await waitFor(() => rowOf(name).querySelector<HTMLElement>(".view-spot")!));
 
-  it("opens on a double click, shows the picture from the Server's content URL, and closes with Escape", async () => {
+  it("opens on a click on the focused picture's icon, shows the picture from the Server's content URL, and closes with Escape", async () => {
     await searched();
     const row = rowOf("beach-a.png");
     await fireEvent.click(row);
-    await fireEvent.dblClick(row);
+    await view("beach-a.png");
     const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
     expect(viewer.getAttribute("aria-modal")).toBe("true");
     await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
@@ -835,7 +837,7 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
   it("closes with Escape wherever the focus is, and the window takes the keys again", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
-    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await view("beach-a.png");
     await screen.findByRole("dialog", { name: "beach-a.png" });
     // the focus left the dialog (a button that turned disabled under it): the key reaches only the page
     (document.activeElement as HTMLElement | null)?.blur();
@@ -855,19 +857,49 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     await waitFor(() => expect(viewer.querySelector("video[controls]")).not.toBeNull());
   });
 
-  it("does not open on a double click on a file it cannot show", async () => {
+  it("opens only the focused Hit, with a click on its icon, and offers nothing for a file it cannot show", async () => {
     await searched();
-    await fireEvent.click(rowOf("beach-b.txt"));
-    await fireEvent.dblClick(rowOf("beach-b.txt"));
+    // the first click focuses the Hit, even on its icon, and does not open it
+    await fireEvent.click(rowOf("beach-a.png").querySelector(".icon")!);
     await tick();
     expect(dialog()).toBeNull();
+    // a click elsewhere on the focused row keeps it a plain click
+    await waitFor(() => expect(rowOf("beach-a.png").querySelector(".view-spot")).not.toBeNull());
+    await fireEvent.click(rowOf("beach-a.png").querySelector(".name")!);
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await tick();
+    expect(dialog()).toBeNull();
+    // only the focused Hit has the spot
+    expect(rowOf("beach-c.mp4").querySelector(".view-spot")).toBeNull();
+    await fireEvent.click(rowOf("beach-b.txt"));
+    await waitFor(() => expect(rowOf("beach-a.png").querySelector(".view-spot")).toBeNull());
+    expect(rowOf("beach-b.txt").querySelector(".view-spot")).toBeNull();
+    // a click on the focused one's icon with a modifier only selects
+    await fireEvent.click(rowOf("beach-c.mp4"));
+    await fireEvent.click(await waitFor(() => rowOf("beach-c.mp4").querySelector(".view-spot")!), { ctrlKey: true });
+    await tick();
+    expect(dialog()).toBeNull();
+  });
+
+  it("opens a focused tile's picture with a click on it, the first click only focuses it", async () => {
+    await searched();
+    await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+    const tile = () => [...document.querySelectorAll<HTMLElement>(".scroller .thumb")].find((r) => r.querySelector(".name")?.textContent === "beach-a.png")!;
+    await waitFor(() => expect(tile()).toBeTruthy());
+    expect(tile().querySelector(".view-hint")).toBeNull();
+    await fireEvent.click(tile().querySelector(".thumb-image img")!);
+    await tick();
+    expect(dialog()).toBeNull();
+    await waitFor(() => expect(tile().querySelector(".thumb-image.view-spot .view-hint")).not.toBeNull());
+    await fireEvent.click(tile().querySelector(".thumb-image img")!);
+    await screen.findByRole("dialog", { name: "beach-a.png" });
   });
 
   it("goes to the next and previous Hit it can show with the arrow keys and the buttons, past the ones it cannot, and the list's focus follows", async () => {
     await searched();
     const viewable = names().filter((n) => !n!.endsWith(".txt"));
     await fireEvent.click(rowOf(viewable[0]!));
-    await fireEvent.dblClick(rowOf(viewable[0]!));
+    await view(viewable[0]!);
     let viewer = await screen.findByRole("dialog", { name: viewable[0] });
     expect((within(viewer).getByRole("button", { name: "Previous" }) as HTMLButtonElement).disabled).toBe(names()[0] === viewable[0]);
     await fireEvent.keyDown(viewer, { key: "ArrowRight" });
@@ -889,7 +921,7 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
   it("switches a picture between Fit and its own size with a single click", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
-    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await view("beach-a.png");
     const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
     await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
     const img = viewer.querySelector("img")!;
@@ -906,7 +938,7 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
   it("moves a zoomed-in picture larger than the window with the mouse held down, and that drag neither zooms out nor closes", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
-    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await view("beach-a.png");
     const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
     await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
     const img = viewer.querySelector("img")!;
@@ -945,7 +977,7 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
   it("zooms out, and does not close, on a click on a zoomed-in picture the stage took the pointer of", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
-    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await view("beach-a.png");
     const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
     await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
     const img = viewer.querySelector("img")!;
@@ -974,7 +1006,7 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
   it("offers Download of the file shown", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
-    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await view("beach-a.png");
     const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
     const download = within(viewer).getByRole("link", { name: "Download" });
     expect(download.getAttribute("href")).toContain("download=1");

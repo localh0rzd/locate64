@@ -10,6 +10,7 @@
   import type { LocalState } from "../lib/storage";
   import type { ThumbLoader, ThumbTicket } from "../lib/thumb-loader";
   import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
+  import { viewerKind } from "../lib/viewer";
 
   let {
     view,
@@ -26,7 +27,7 @@
     local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
     /** Fetches the tiles' pictures, those in view first; unset: tiles show only their placeholder. */
     thumbnails?: Pick<ThumbLoader, "request">;
-    /** A double click on a Hit: the page opens it in the Viewer when it is a picture or a video. */
+    /** A click on the focused Hit's picture (its icon in a list): the page opens it in the Viewer. */
     onview?: (row: Row) => void;
   } = $props();
 
@@ -169,13 +170,19 @@
     });
   });
 
+  // The focused Hit, when it is a picture or a video, opens in the Viewer with a click on its picture (on its
+  // icon in a list); a magnifier there says so while the pointer is over the Hit. The first click only focuses it.
+  const viewable = (row: Row) => !!onview && sameHit(row, view.focused_hit) && viewerKind(row) !== null;
   function click(e: MouseEvent, row: Row) {
     if (longPressed) {
       // the lift of a long press is not a tap
       longPressed = false;
       return;
     }
+    const plain = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    const opens = plain && viewable(row) && !!(e.target as Element | null)?.closest?.(".view-spot");
     send({ HitClicked: { hit: hitKey(row), modifier: e.shiftKey ? "Range" : e.ctrlKey || e.metaKey ? "Toggle" : "Plain" } });
+    if (opens) onview?.(row);
   }
   function openMenu(row: Row, x: number, y: number) {
     menuAt = { x, y };
@@ -342,8 +349,16 @@
 
 {#snippet globe()}<span class="globe" role="img" aria-label={t("ui-web-link")}>🌐</span>{/snippet}
 
+{#snippet viewHint()}
+  <span class="view-hint" aria-hidden="true">🔍</span>
+{/snippet}
+
 {#snippet nameCell(row: Row)}
-  <span class="icon" aria-hidden="true">{icon(row)}</span>
+  {#if viewable(row)}
+    <span class="icon view-spot" title={t("ui-viewer-open")}><span aria-hidden="true">{icon(row)}</span>{@render viewHint()}</span>
+  {:else}
+    <span class="icon" aria-hidden="true">{icon(row)}</span>
+  {/if}
   <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
   {#if row.hit.matched_via_folded_name}
     <span class="folded" title={t("ui-folded-match", { name: row.hit.folded_name ?? "" })}>≈</span>
@@ -428,12 +443,17 @@
               style:height="{cellH}px"
               title={row.hit.name}
               onclick={(e) => click(e, row)}
-              ondblclick={(e) => !e.shiftKey && !e.ctrlKey && !e.metaKey && onview?.(row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
               use:touchHold={(x, y) => openMenu(row, x, y)}
             >
-              <span class="thumb-image" class:pending={row.hit.type === "file"} style:width="{thumbSize}px" style:height="{thumbSize}px">
+              <span
+                class="thumb-image"
+                class:pending={row.hit.type === "file"}
+                class:view-spot={viewable(row)}
+                style:width="{thumbSize}px"
+                style:height="{thumbSize}px"
+              >
                 <span class="icon" aria-hidden="true">{tileIcon(row)}</span>
                 {#if row.hit.type === "file"}
                   <!-- Hidden until it has loaded: until then (and when there is none) the placeholder shows. -->
@@ -445,6 +465,7 @@
                   />
                 {/if}
                 {#if row.has_web_link}<span class="thumb-badge">{@render globe()}</span>{/if}
+                {#if viewable(row)}{@render viewHint()}{/if}
               </span>
               <span class="name thumb-name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
             </div>
@@ -461,7 +482,6 @@
               style:grid-template-columns={view.view_mode === "details" ? gridColumns : twoLine ? undefined : LIST_COLUMNS}
               style:padding-right={view.view_mode === "details" ? columnsPadding : undefined}
               onclick={(e) => click(e, row)}
-              ondblclick={(e) => !e.shiftKey && !e.ctrlKey && !e.metaKey && onview?.(row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
               use:touchHold={(x, y) => openMenu(row, x, y)}

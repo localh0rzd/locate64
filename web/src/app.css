@@ -191,6 +191,13 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .thumb-image.loaded img { opacity: 1; }
 .thumb-image.loaded .icon { visibility: hidden; }
 .thumb-badge { position: absolute; right: 2px; bottom: 2px; z-index: 1; font-size: 14px; line-height: 1; }
+/* The focused picture or video opens in the Viewer with a click on its picture (its icon in a list): a magnifier says so while the pointer is over it. */
+.view-spot { cursor: zoom-in; }
+.view-hint { display: none; }
+.thumb:hover .view-hint { display: flex; position: absolute; right: 4px; top: 4px; z-index: 1; width: 26px; height: 26px; align-items: center; justify-content: center; border-radius: 50%; background: rgba(0, 0, 0, 0.55); font-size: 14px; line-height: 1; pointer-events: none; }
+.icon.view-spot { position: relative; }
+.row:hover .icon.view-spot > :first-child { visibility: hidden; }
+.row:hover .icon.view-spot .view-hint { display: flex; position: absolute; inset: 0; align-items: center; justify-content: center; font-size: 0.9em; pointer-events: none; }
 @keyframes thumb-pulse { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .thumb-image.pending .icon { animation: none; } }
 /* Two lines at most, broken anywhere (file names rarely have spaces), cut with an ellipsis; the tile's tooltip has the whole name. */

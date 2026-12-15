@@ -66,8 +66,8 @@
 
   const send = (e: Parameters<Host["send"]>[0]) => host.send(e);
 
-  // The Viewer: the focused picture or video, large, in a dialog over the window (Enter or a double click on
-  // the Hit). On the web Enter on a Hit opens nothing else (the model has no Open there), so the page takes it.
+  // The Viewer: the focused picture or video, large, in a dialog over the window (Enter on the Hit, or a click on
+  // its picture once it has the focus). On the web Enter on a Hit opens nothing else (the model has no Open there), so the page takes it.
   // While it is open it is the window's dialog: it has the keys and the focus, the window is inert.
   let viewer = $state(false);
   const blocked = $derived(modal || viewer);
