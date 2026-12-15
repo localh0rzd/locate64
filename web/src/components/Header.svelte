@@ -32,6 +32,7 @@
         <option value={choice.language} selected={choice.selected}>{choice.language.toUpperCase()}</option>
       {/each}
     </select>
+    <span class="caret" aria-hidden="true">▾</span>
   </label>
   <div class="user-menu">
     <button type="button" aria-haspopup="menu" aria-expanded={open} onclick={() => (open = !open)}>
