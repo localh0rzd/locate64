@@ -832,6 +832,17 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(false);
   });
 
+  it("closes with Escape wherever the focus is, and the window takes the keys again", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    await screen.findByRole("dialog", { name: "beach-a.png" });
+    // the focus left the dialog (a button that turned disabled under it): the key reaches only the page
+    (document.activeElement as HTMLElement | null)?.blur();
+    await fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(dialog()).toBeNull());
+  });
+
   it("opens the focused picture or video with Enter, but not a file it cannot show", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-b.txt"));
@@ -890,6 +901,45 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect(stage.classList.contains("actual")).toBe(false);
     // a click on the picture is not a click beside it: the Viewer stays open
     expect(dialog()).not.toBeNull();
+  });
+
+  it("moves a zoomed-in picture larger than the window with the mouse held down, and that drag neither zooms out nor closes", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
+    await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
+    const img = viewer.querySelector("img")!;
+    const stage = viewer.querySelector<HTMLElement>(".viewer-stage")!;
+    // jsdom lays out nothing: the stage holds a picture twice its size
+    Object.defineProperties(stage, {
+      clientWidth: { value: 400, configurable: true },
+      clientHeight: { value: 300, configurable: true },
+      scrollWidth: { value: 800, configurable: true },
+      scrollHeight: { value: 600, configurable: true },
+    });
+    await fireEvent.click(img);
+    await waitFor(() => expect(stage.classList.contains("pannable")).toBe(true));
+    stage.scrollLeft = 100;
+    stage.scrollTop = 100;
+    await fireEvent.pointerDown(img, { pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    await fireEvent.pointerMove(img, { pointerId: 1, pointerType: "mouse", clientX: 150, clientY: 170 });
+    expect([stage.scrollLeft, stage.scrollTop]).toEqual([150, 130]);
+    await fireEvent.pointerUp(img, { pointerId: 1, pointerType: "mouse", clientX: 150, clientY: 170 });
+    await fireEvent.click(img);
+    expect(stage.classList.contains("actual")).toBe(true);
+    // a drag that ends beside the picture does not close the Viewer either
+    await fireEvent.pointerDown(img, { pointerId: 2, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    await fireEvent.pointerMove(stage, { pointerId: 2, pointerType: "mouse", clientX: 100, clientY: 200 });
+    await fireEvent.pointerUp(stage, { pointerId: 2, pointerType: "mouse", clientX: 100, clientY: 200 });
+    expect([stage.scrollLeft, stage.scrollTop]).toEqual([250, 130]);
+    await fireEvent.click(stage);
+    expect(dialog()).not.toBeNull();
+    // a plain click on the picture still zooms out
+    await fireEvent.pointerDown(img, { pointerId: 3, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    await fireEvent.pointerUp(img, { pointerId: 3, pointerType: "mouse", clientX: 200, clientY: 200 });
+    await fireEvent.click(img);
+    expect(stage.classList.contains("actual")).toBe(false);
   });
 
   it("offers Download of the file shown", async () => {

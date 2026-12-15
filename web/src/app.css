@@ -472,6 +472,9 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .viewer-media.shown { opacity: 1; }
 img.viewer-media { cursor: zoom-in; }
 .viewer-stage.actual img.viewer-media { max-width: none; max-height: none; margin: auto; cursor: zoom-out; }
+.viewer-stage.actual { touch-action: auto; }
+.viewer-stage.pannable img.viewer-media { cursor: grab; }
+.viewer-stage.panning, .viewer-stage.panning img.viewer-media { cursor: grabbing; }
 video.viewer-media { width: 100%; height: 100%; background: #000; }
 .viewer-message { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 16px; color: #d1d5db; }
 .viewer-message p { margin: 0; }

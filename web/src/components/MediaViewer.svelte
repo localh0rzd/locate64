@@ -76,17 +76,25 @@
     element?.focus();
   });
 
+  function go(direction: 1 | -1) {
+    onstep(direction);
+    setTimeout(() => {
+      if (element && !element.contains(document.activeElement)) element.focus();
+    }, 0);
+  }
+
   /** A key the Viewer handles itself: those of a video's own controls stay the video's. */
   function keydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.isComposing) return;
     if (e.key === "Tab") return trap(e);
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const onMedia = (e.target as Element | null)?.closest("video, input, select, textarea");
     let handled = true;
     if (e.key === "Escape") onclose();
-    else if (e.key === "ArrowLeft" && !onMedia) canPrevious && onstep(-1);
-    else if (e.key === "ArrowRight" && !onMedia) canNext && onstep(1);
-    else if (e.key === "ArrowUp" || e.key === "PageUp") canPrevious && onstep(-1);
-    else if (e.key === "ArrowDown" || e.key === "PageDown") canNext && onstep(1);
+    else if (e.key === "ArrowLeft" && !onMedia) canPrevious && go(-1);
+    else if (e.key === "ArrowRight" && !onMedia) canNext && go(1);
+    else if (e.key === "ArrowUp" || e.key === "PageUp") canPrevious && go(-1);
+    else if (e.key === "ArrowDown" || e.key === "PageDown") canNext && go(1);
     else handled = false;
     if (handled) {
       e.preventDefault();
@@ -102,7 +110,10 @@
     const first = items[0]!;
     const last = items[items.length - 1]!;
     const active = document.activeElement;
-    if (e.shiftKey && (active === first || active === element)) {
+    if (!element.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && (active === first || active === element)) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && active === last) {
@@ -114,8 +125,8 @@
   // A swipe across the picture goes to the next or previous Hit (on a touch screen; a mouse drags nothing).
   const SWIPE_PX = 48;
   let swipeFrom: { x: number; y: number; id: number } | null = null;
-  // the click that ends a swipe does not zoom
-  let swiped = false;
+  // the click that ends a swipe or a drag neither zooms nor closes
+  let swiped = $state(false);
   // A click on the picture switches between Fit and its own size.
   function zoomClick() {
     if (swiped) {
@@ -124,26 +135,74 @@
     }
     actualSize = !actualSize;
   }
+
+  // At its own size a picture larger than the window moves with the mouse held down on it (a finger scrolls it as it is).
+  const DRAG_PX = 4;
+  let stage: HTMLElement | undefined = $state();
+  let pannable = $state(false);
+  let panFrom: { x: number; y: number; left: number; top: number; id: number } | null = $state(null);
+  function measure() {
+    pannable = !!stage && actualSize && (stage.scrollWidth > stage.clientWidth || stage.scrollHeight > stage.clientHeight);
+  }
+  $effect(() => {
+    void actualSize;
+    void ready;
+    // after the layout of the new size
+    const frame = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(frame);
+  });
+  function panMove(e: PointerEvent) {
+    if (!panFrom || e.pointerId !== panFrom.id || !stage) return;
+    const dx = e.clientX - panFrom.x;
+    const dy = e.clientY - panFrom.y;
+    if (!swiped && Math.hypot(dx, dy) < DRAG_PX) return;
+    swiped = true;
+    stage.scrollLeft = panFrom.left - dx;
+    stage.scrollTop = panFrom.top - dy;
+  }
+  function panEnd(e: PointerEvent) {
+    if (panFrom && e.pointerId === panFrom.id) panFrom = null;
+  }
+
   function pointerdown(e: PointerEvent) {
     swiped = false;
-    if (e.pointerType === "mouse" || actualSize) return;
+    if (e.pointerType === "mouse") {
+      if (e.button !== 0 || !pannable || !stage) return;
+      // no text or picture selection while dragging
+      e.preventDefault();
+      panFrom = { x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop, id: e.pointerId };
+      // the drag goes on when the pointer leaves the window; a pointer the browser no longer tracks just has no capture
+      try {
+        stage.setPointerCapture(e.pointerId);
+      } catch {}
+      return;
+    }
+    if (actualSize) return;
     swipeFrom = { x: e.clientX, y: e.clientY, id: e.pointerId };
   }
   function pointerup(e: PointerEvent) {
+    panEnd(e);
     if (!swipeFrom || e.pointerId !== swipeFrom.id) return;
     const dx = e.clientX - swipeFrom.x;
     const dy = e.clientY - swipeFrom.y;
     swipeFrom = null;
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < 2 * Math.abs(dy)) return;
     swiped = true;
-    if (dx < 0 && canNext) onstep(1);
-    else if (dx > 0 && canPrevious) onstep(-1);
+    if (dx < 0 && canNext) go(1);
+    else if (dx > 0 && canPrevious) go(-1);
   }
   // the stage around the picture, not the picture itself: a click there closes, as on the backdrop
   function stageClick(e: MouseEvent) {
+    if (swiped) {
+      swiped = false;
+      return;
+    }
     if (e.target === e.currentTarget) onclose();
   }
 </script>
+
+<!-- The Viewer is the page's dialog: its keys are taken from the whole window, so Escape closes it wherever the focus went (a button that turned disabled leaves it on the page). -->
+<svelte:window onresize={measure} onkeydown={keydown} />
 
 <div
   class="viewer"
@@ -152,7 +211,6 @@
   aria-labelledby={titleId}
   tabindex="-1"
   bind:this={element}
-  onkeydown={keydown}
 >
   <header class="viewer-bar">
     <div class="viewer-title">
@@ -183,7 +241,21 @@
   </header>
 
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="viewer-stage" class:actual={actualSize} onclick={stageClick} onpointerdown={pointerdown} onpointerup={pointerup} onpointercancel={() => (swipeFrom = null)}>
+  <div
+    class="viewer-stage"
+    class:actual={actualSize}
+    class:pannable
+    class:panning={panFrom !== null && swiped}
+    bind:this={stage}
+    onclick={stageClick}
+    onpointerdown={pointerdown}
+    onpointermove={panMove}
+    onpointerup={pointerup}
+    onpointercancel={(e) => {
+      swipeFrom = null;
+      panEnd(e);
+    }}
+  >
     {#if reason}
       <div class="viewer-message" role="note">
         <p>{reason}</p>
@@ -221,10 +293,10 @@
     {#if loading}<span class="viewer-spinner" role="status" aria-label={t("ui-preview-loading")}></span>{/if}
   </div>
 
-  <button type="button" class="viewer-nav viewer-previous" disabled={!canPrevious} title={t("ui-viewer-previous")} aria-label={t("ui-viewer-previous")} onclick={() => onstep(-1)}
+  <button type="button" class="viewer-nav viewer-previous" disabled={!canPrevious} title={t("ui-viewer-previous")} aria-label={t("ui-viewer-previous")} onclick={() => go(-1)}
     ><span aria-hidden="true">‹</span></button
   >
-  <button type="button" class="viewer-nav viewer-next" disabled={!canNext} title={t("ui-viewer-next")} aria-label={t("ui-viewer-next")} onclick={() => onstep(1)}
+  <button type="button" class="viewer-nav viewer-next" disabled={!canNext} title={t("ui-viewer-next")} aria-label={t("ui-viewer-next")} onclick={() => go(1)}
     ><span aria-hidden="true">›</span></button
   >
 </div>
