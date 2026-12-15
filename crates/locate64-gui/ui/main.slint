@@ -914,7 +914,7 @@ export component MainWindow inherits Window {
         }
         Menu {
             title: "Search";
-            MenuItem { title: "Save search\u{2026}"; enabled: root.can-save; shortcut: @keys(Control + S); activated => { root.open-save-popup(); } }
+            MenuItem { title: "Save search\u{2026}"; enabled: root.can-save; activated => { root.open-save-popup(); } }
             MenuItem { title: "Back to Ranked order"; enabled: !root.ranked; activated => { root.sort-reset(); } }
             MenuItem { title: "Cancel streaming"; enabled: root.streaming; shortcut: @keys(Escape); activated => { root.stream-cancelled(); } }
         }
@@ -1061,7 +1061,7 @@ export component MainWindow inherits Window {
                             icon: @image-url("icons/star.svg");
                             width: parent.width;
                             enabled: root.can-save;
-                            tooltip: "Save search (Ctrl+S)";
+                            tooltip: "Save search\u{2026}";
                             clicked => { root.open-save-popup(); }
                         }
                         // The targets' menu is opened from the form's button: a menu cannot be declared
