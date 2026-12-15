@@ -57,8 +57,9 @@ proxy settings.)
   so video files get no thumbnail (the Server logs
   `ffmpeg: not found or not working ...` once at start-up). The `-ffmpeg` tag
   (see [Container images](#container-images)) is the same image plus ffmpeg at
-  `/usr/local/bin/ffmpeg` (277 MB against 46 MB for the plain image on amd64, as `docker image ls`
-  reports). It turns video thumbnails on, and start-up logs
+  `/usr/local/bin/ffmpeg` (about 317 MB against about 86 MB for the plain image on amd64;
+  estimated: the previous sizes plus the 40 MB cloudflared binary, to be
+  measured again at the next image build). It turns video thumbnails on, and start-up logs
   `ffmpeg: <path>`; the Server behaves the same otherwise. Build it from the
   Dockerfile with `--target ffmpeg`. Its base is `distroless/cc-debian12` (glibc,
   still no shell) rather than `distroless/static`, because this ffmpeg links
@@ -75,14 +76,23 @@ proxy settings.)
   carries the licence text and the source reference in `/usr/share/doc/ffmpeg/`
   (`LICENSE.txt`, `SOURCE`; the archive has no other licence files). The Server
   only runs it as a separate process.
+- **cloudflared is in both images.** `/usr/local/bin/cloudflared` (release
+  2026.12.0, Apache-2.0, pinned by SHA-256 per architecture in the Dockerfile;
+  the licence text and source reference are in `/usr/share/doc/cloudflared/`)
+  is what the Server starts when `LOCATE64_TUNNEL_TOKEN` is set; it is on the
+  Server's `PATH`, so no setting is needed. The image does not expose any port for it:
+  it only connects out, and the Server listens for it on loopback inside the
+  container. Without a token it is never started.
 - **Stop timeout of at least 30 seconds.** On `docker stop` the Server stops
   accepting connections, lets in-progress requests and Updates finish for
   `LOCATE64_SHUTDOWN_GRACE_SECONDS` (default 10) and exits. The stop timeout is
   the ceiling after which Docker kills the container, and its own default is 10
   seconds, which leaves no room for the grace. Use `docker stop -t 30`, or
   `stop_grace_period: 30s` in compose (as the examples do), and keep the grace
-  below it. Indexes are replaced atomically, so even a kill leaves a consistent
-  Index, but the running Update is lost.
+  below it. The Server is PID 1 and gets SIGTERM; it passes SIGTERM on to
+  cloudflared and waits for it within the same grace. Indexes are replaced
+  atomically, so even a kill leaves a consistent Index, but the running Update
+  is lost.
 - **Without a proxy, narrow the trusted proxies.** The image default
   `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12` covers every Docker bridge,
   including the gateway that clients of a published port appear to come from.
@@ -575,6 +585,14 @@ whether the certificate is pinned, synced Databases) without contacting them.
 ## Releases
 
 Whoever tags a release copies the `## Unreleased` entries of `CHANGELOG.md` into that release's notes and moves them under the new version.
+
+Before tagging, raise the pinned cloudflared release in the `Dockerfile`: change
+`CLOUDFLARED_VERSION` (the URLs and the `SOURCE` lines follow it), the two
+binary SHA-256 values (amd64 and arm64, from the release notes at
+<https://github.com/cloudflare/cloudflared/releases>) and the licence SHA-256
+(of `LICENSE` at the new tag), and run the image smoke test.
+Cloudflare supports a cloudflared version for one year only, and the images
+carry it, so an image with an old pin stops getting fixes.
 
 Every `v*` tag publishes a GitHub Release (`.github/workflows/release.yml`)
 with `locate64` archives for Windows (x86-64, `.zip`, C runtime linked

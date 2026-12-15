@@ -9,7 +9,9 @@
 # give the container a stop timeout of at least 30 seconds so that a shutdown
 # can finish in-progress requests and Updates (`docker stop -t 30`,
 # `stop_grace_period: 30s` in compose). LOCATE64_SHUTDOWN_GRACE_SECONDS (default
-# 10) must stay below that timeout.
+# 10) must stay below that timeout. The Server is PID 1 and gets the default stop
+# signal (SIGTERM, no STOPSIGNAL); it stops cloudflared with SIGTERM and waits for
+# it within that same grace, so the one stop timeout covers both.
 #
 # Two variants share one build. The default (last) target is the plain image;
 #   docker buildx build --target ffmpeg .
@@ -31,6 +33,8 @@
 # https://ffmpeg.org/legal.html; the licence text is copied into the image.
 
 ARG TARGETARCH
+# The pinned cloudflared release (see the cloudflared fetch stages below).
+ARG CLOUDFLARED_VERSION=2026.12.0
 
 # The web app (web/): Svelte + Vite, with the search-window model compiled to
 # WebAssembly. It needs Node (copied from the node image, which keeps the apt
@@ -182,6 +186,42 @@ RUN mkdir /out && tar -xJf /tmp/ffmpeg.tar.xz -C /out --strip-components=1 --wil
 
 FROM ffmpeg-fetch-${TARGETARCH} AS ffmpeg-fetch
 
+# cloudflared for the Tunnel (both variants): one stage per architecture, because a
+# checksum is per file; the one for TARGETARCH is chosen below. The Server finds it
+# on PATH (/usr/local/bin) and runs it as a child; it needs no listening port of its
+# own in the image (it only connects out), so nothing but 26464 is EXPOSEd. The
+# release is pinned by SHA-256 from its release notes
+# (https://github.com/cloudflare/cloudflared/releases); the licence file is pinned
+# too. Cloudflare supports a release for one year, so raise the pin with each
+# locate64 release (docs/deployment.md, Releases). To update, change exactly
+# CLOUDFLARED_VERSION (top of this file), the two binary checksums and the licence
+# checksum below; the URLs and the SOURCE lines follow the variable.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS cloudflared-fetch-amd64
+ARG CLOUDFLARED_VERSION
+ADD --checksum=sha256:55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef --chmod=0755 \
+    https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64 /out/cloudflared
+ADD --checksum=sha256:58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd --chmod=0644 \
+    https://raw.githubusercontent.com/cloudflare/cloudflared/${CLOUDFLARED_VERSION}/LICENSE /out/LICENSE
+RUN printf '%s\n' \
+    "cloudflared: Cloudflare release $CLOUDFLARED_VERSION (linux-amd64)" \
+    "build:  https://github.com/cloudflare/cloudflared/releases/tag/$CLOUDFLARED_VERSION" \
+    "source: https://github.com/cloudflare/cloudflared/tree/$CLOUDFLARED_VERSION (tag $CLOUDFLARED_VERSION)" \
+    'licence: Apache-2.0, see LICENSE' > /out/SOURCE
+
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS cloudflared-fetch-arm64
+ARG CLOUDFLARED_VERSION
+ADD --checksum=sha256:113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373 --chmod=0755 \
+    https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-arm64 /out/cloudflared
+ADD --checksum=sha256:58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd --chmod=0644 \
+    https://raw.githubusercontent.com/cloudflare/cloudflared/${CLOUDFLARED_VERSION}/LICENSE /out/LICENSE
+RUN printf '%s\n' \
+    "cloudflared: Cloudflare release $CLOUDFLARED_VERSION (linux-arm64)" \
+    "build:  https://github.com/cloudflare/cloudflared/releases/tag/$CLOUDFLARED_VERSION" \
+    "source: https://github.com/cloudflare/cloudflared/tree/$CLOUDFLARED_VERSION (tag $CLOUDFLARED_VERSION)" \
+    'licence: Apache-2.0, see LICENSE' > /out/SOURCE
+
+FROM cloudflared-fetch-${TARGETARCH} AS cloudflared-fetch
+
 # Keep in sync with the ffmpeg stage below (same settings, different base).
 FROM gcr.io/distroless/static:nonroot AS runtime
 COPY --from=build /out/locate64 /usr/local/bin/locate64
@@ -212,6 +252,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/locate64", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/locate64"]
 CMD ["serve"]
+COPY --from=cloudflared-fetch /out/cloudflared /usr/local/bin/cloudflared
+COPY --from=cloudflared-fetch /out/LICENSE /out/SOURCE /usr/share/doc/cloudflared/
 
 # The -ffmpeg variant: the same as the runtime stage above (keep them in sync) on
 # distroless/cc-debian12 (glibc, which ffmpeg needs), plus ffmpeg.
@@ -244,6 +286,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/locate64", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/locate64"]
 CMD ["serve"]
+COPY --from=cloudflared-fetch /out/cloudflared /usr/local/bin/cloudflared
+COPY --from=cloudflared-fetch /out/LICENSE /out/SOURCE /usr/share/doc/cloudflared/
 COPY --from=ffmpeg-fetch /out/bin/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg-fetch /out/LICENSE.txt /out/SOURCE /usr/share/doc/ffmpeg/
 
