@@ -6,7 +6,7 @@ members = ["crates/locate64-core", "crates/locate64-client", "crates/locate64-cl
 edition = "2024"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
-rust-version = "1.88"
+rust-version = "1.96"
 
 # Keep debug builds small: dozens of test binaries each link the whole
 # dependency tree, so full debug info costs tens of GB of disk writes per

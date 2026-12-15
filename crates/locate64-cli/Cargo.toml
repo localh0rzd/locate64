@@ -12,18 +12,18 @@ name = "locate64"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4.6.8", features = ["derive"] }
-hyper = "1.12.0"
-jiff = "1.0.3"
+clap = { version = "4.6.10", features = ["derive"] }
+hyper = "1.13.1"
+jiff = "1.1.1"
 locate64-client = { path = "../locate64-client" }
 locate64-core = { path = "../locate64-core" }
 locate64-server = { path = "../locate64-server" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "net", "time"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "signal", "net", "time"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "std"] }
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
@@ -33,11 +33,11 @@ libc = "0.2.191"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_EventLog", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
-fs4 = "1.1.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+fs4 = "1.1.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["io-util", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "sync", "time"] }
 
 [[test]]
 name = "integration"

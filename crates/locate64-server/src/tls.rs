@@ -5,6 +5,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::{ServerConfig, crypto::ring};
 
@@ -49,7 +50,11 @@ pub fn acceptor(tls: &Tls, data_dir: &Path) -> Result<Option<TlsAcceptor>, Start
         "TLS certificate SHA-256 fingerprint: {}",
         locate64_core::Fingerprint::of_der(&certs[0])
     );
-    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
+    // crypto provider is chosen again.
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| fail(format!("TLS setup: {e}")))?
         .with_no_client_auth()
@@ -124,7 +129,7 @@ fn sync_dir(dir: &Path) -> Result<(), StartError> {
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, StartError> {
     let file = std::fs::File::open(path)
         .map_err(|e| fail(format!("cannot read certificate {}: {e}", path.display())))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(file))
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(BufReader::new(file))
         .collect::<Result<_, _>>()
         .map_err(|e| fail(format!("bad certificate file {}: {e}", path.display())))?;
     if certs.is_empty() {
@@ -136,7 +141,8 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, StartError> {
 fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, StartError> {
     let file = std::fs::File::open(path)
         .map_err(|e| fail(format!("cannot read key {}: {e}", path.display())))?;
-    rustls_pemfile::private_key(&mut BufReader::new(file))
-        .map_err(|e| fail(format!("bad key file {}: {e}", path.display())))?
-        .ok_or_else(|| fail(format!("no private key in {}", path.display())))
+    PrivateKeyDer::from_pem_reader(BufReader::new(file)).map_err(|e| match e {
+        pem::Error::NoItemsFound => fail(format!("no private key in {}", path.display())),
+        e => fail(format!("bad key file {}: {e}", path.display())),
+    })
 }

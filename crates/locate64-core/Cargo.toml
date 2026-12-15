@@ -30,15 +30,15 @@ content = [
 [dependencies]
 caseless = "0.2.2"
 dirs = { version = "7.0.0", optional = true }
-fs4 = { version = "1.1.0", optional = true }
-globset = "0.4.21"
+fs4 = { version = "1.1.1", optional = true }
+globset = "0.4.22"
 # ICU4X transliterator behind the Transform trait (ADR-0008). Pinned exactly:
 # its API is unstable. `icu_locale_core` must stay on the version it uses.
 icu_experimental = "=0.7.0"
 icu_locale_core = "=2.4.0"
 # Query time zone (ADR 0013): IANA rules, bundled where the OS has none (Windows, wasm32).
-jiff = "1.0.3"
-memchr = "2.8.3"
+jiff = "1.1.1"
+memchr = "2.8.4"
 memmap2 = { version = "0.9.12", optional = true }
 rayon = { version = "1.12.0", optional = true }
 # Chunk hashing and compression (export-sync), pure Rust (blake3 `pure`: no C, no SIMD), wasm32. The frame checksum is only
@@ -47,31 +47,31 @@ blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 regex = "1.13.2"
 regex-syntax = "0.8.12"
-sha2 = "0.11.1"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
-toml = "1.2.1"
-toml_edit = "0.25.19"
+sha2 = "0.11.3"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+toml_edit = "0.25.21"
 unicode-normalization = "0.1.26"
-zip = { version = "9.7.3", default-features = false, optional = true }
-tar = { version = "0.4.46", optional = true }
+zip = { version = "9.9.0", default-features = false, optional = true }
+tar = { version = "0.4.47", optional = true }
 flate2 = { version = "1.1.11", optional = true }
 bzip2 = { version = "0.6.1", optional = true }
-lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "xz", "optimization"], optional = true }
-sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["aes256", "bzip2"], optional = true }
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "optimization"], optional = true }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2"], optional = true }
 
 # Pure-Rust decoders only; thumbnails are JPEG, or lossless WebP with alpha.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 
 # SVG rasterizer (tiny-skia). No text, fonts, raster images or svgz: a thumbnail needs shapes only, and each of
 # those is more hostile input (system font loading, more decoders, decompression bombs).
-resvg = { version = "0.49.0", default-features = false, optional = true }
+resvg = { version = "0.51.0", default-features = false, optional = true }
 
 [dev-dependencies]
 # archive fixtures are built in tests
-sevenz-rust2 = { version = "0.20.2", features = ["compress", "aes256"] }
-zip = { version = "9.7.3", default-features = false }
-lzma-rust2 = { version = "0.25.0" }
+sevenz-rust2 = { version = "0.28.0", features = ["compress", "aes256"] }
+zip = { version = "9.9.0", default-features = false }
+lzma-rust2 = { version = "0.26.1" }
 tempfile = "3.27.0"
 criterion = { version = "=0.8.2", default-features = false }
 

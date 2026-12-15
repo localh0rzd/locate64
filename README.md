@@ -227,7 +227,7 @@ The full grammar is in [docs/design.md §4](docs/design.md#4-query-language).
 
 ## Building from source
 
-You need Rust 1.88 or later. The web app also needs Node and `wasm-bindgen`.
+You need Rust 1.96 or later. The web app also needs Node and `wasm-bindgen`.
 
 ```sh
 cargo build --release -p locate64-cli     # the locate64 binary (CLI + Server)

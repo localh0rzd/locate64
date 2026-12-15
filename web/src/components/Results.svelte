@@ -85,7 +85,10 @@
     if (e.button !== 0 || drag) return;
     const grip = e.currentTarget as HTMLElement;
     drag = { key, pointerId: e.pointerId, from: e.clientX, width: grip.parentElement!.getBoundingClientRect().width, moved: false, grip };
-    grip.setPointerCapture?.(e.pointerId);
+    // the drag works without capture too; capture throws NotFoundError for a pointer that is no longer active
+    try {
+      grip.setPointerCapture?.(e.pointerId);
+    } catch {}
   }
   function gripMove(e: PointerEvent) {
     if (!drag || e.pointerId !== drag.pointerId) return;
@@ -101,8 +104,11 @@
     if (!drag) return;
     const { moved, grip, pointerId } = drag;
     drag = null;
-    if (grip.isConnected) grip.releasePointerCapture?.(pointerId);
     if (moved) local?.saveColumnWidths(dragged);
+    // throws NotFoundError when the pointer is no longer active (a touch that ended, a page going away)
+    try {
+      if (grip.isConnected) grip.releasePointerCapture?.(pointerId);
+    } catch {}
   }
   function gripEnd(e: PointerEvent) {
     if (drag && e.pointerId === drag.pointerId) endDrag();

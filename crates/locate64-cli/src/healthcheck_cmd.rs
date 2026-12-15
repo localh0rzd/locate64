@@ -117,6 +117,9 @@ fn check(url: &HealthUrl, timeout: Duration) -> Result<(), String> {
     tcp.set_read_timeout(Some(timeout)).ok();
     tcp.set_write_timeout(Some(timeout)).ok();
     let head = if url.tls {
+        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
+        // crypto provider is chosen again.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

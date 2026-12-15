@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
 use url::Url;
 
@@ -40,7 +41,7 @@ impl Outbound {
         if let Some(path) = ca_file {
             let file = std::fs::File::open(path)
                 .map_err(|e| format!("cannot read the CA file {}: {e}", path.display()))?;
-            let certs: Vec<_> = rustls_pemfile::certs(&mut std::io::BufReader::new(file))
+            let certs: Vec<_> = CertificateDer::pem_reader_iter(std::io::BufReader::new(file))
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("the CA file {} is not PEM: {e}", path.display()))?;
             if certs.is_empty() {
@@ -55,7 +56,11 @@ impl Outbound {
                     .map_err(|e| format!("a certificate in {} is unusable: {e}", path.display()))?;
             }
         }
-        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
+        // crypto provider is chosen again.
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("the ring provider supports the default protocol versions")
             .with_root_certificates(roots)

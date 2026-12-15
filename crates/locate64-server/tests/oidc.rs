@@ -30,14 +30,15 @@ fn self_signed() -> (String, String) {
 }
 
 async fn serve_tls(listener: tokio::net::TcpListener, app: Router, (cert, key): (String, String)) {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use tokio_rustls::rustls::{ServerConfig, crypto::ring};
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert.as_bytes())
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert.as_bytes())
         .collect::<Result<_, _>>()
         .unwrap();
-    let key = rustls_pemfile::private_key(&mut key.as_bytes())
-        .unwrap()
-        .unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

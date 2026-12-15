@@ -178,14 +178,14 @@ pub fn svg_thumbnail<R: Read>(
     if data.len() as u64 > limits.max_source_bytes {
         return Err(ThumbnailError::TooLarge);
     }
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
         },
-        ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_data(&data, &options).map_err(|_| ThumbnailError::Corrupt)?;
+    let tree = usvg::Tree::from_data(&data, &usvg::Options::default(), &resolvers)
+        .map_err(|_| ThumbnailError::Corrupt)?;
     let size = tree.size();
     let (w, h) = (f64::from(size.width()), f64::from(size.height()));
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
@@ -297,7 +297,8 @@ impl Cost {
     }
 
     fn group(&mut self, group: &resvg::usvg::Group) {
-        use resvg::usvg::{BlendMode, filter::Kind};
+        use resvg::usvg::BlendMode;
+        use resvg::usvg::filtra_types::Primitive as Kind;
         self.node_cost();
         if self.over() {
             return;
@@ -308,25 +309,23 @@ impl Cost {
         for filter in group.filters() {
             let rect = filter.rect();
             let region = self.pixels(rect.width(), rect.height(), transform);
-            for primitive in filter.primitives() {
-                let weight = match primitive.kind() {
-                    Kind::Turbulence(t) => 16.0 * f64::from(t.num_octaves().max(1)),
+            for node in filter.nodes() {
+                let weight = match &node.primitive {
+                    Kind::Turbulence(t) => 16.0 * f64::from(t.num_octaves.max(1)),
                     Kind::GaussianBlur(_) | Kind::DropShadow(_) => 9.0,
                     Kind::Morphology(m) => {
-                        0.5 * taps(f64::from(m.radius_x().get()))
-                            * taps(f64::from(m.radius_y().get()))
+                        0.5 * taps(f64::from(m.radius_x.max(0.0)))
+                            * taps(f64::from(m.radius_y.max(0.0)))
                     }
-                    Kind::ConvolveMatrix(c) => {
-                        1.5 * f64::from(c.matrix().columns()) * f64::from(c.matrix().rows())
-                    }
+                    Kind::ConvolveMatrix(c) => 1.5 * f64::from(c.order_x) * f64::from(c.order_y),
                     Kind::DiffuseLighting(_)
                     | Kind::SpecularLighting(_)
                     | Kind::DisplacementMap(_) => 8.0,
                     _ => 1.0,
                 };
                 self.total += region * weight;
-                if let Kind::Image(image) = primitive.kind() {
-                    self.group(image.root());
+                if let Kind::Image(root) = &node.primitive {
+                    self.group(root);
                 }
                 if self.over() {
                     return;
@@ -338,8 +337,7 @@ impl Cost {
             || group.opacity().get() < 1.0
             || group.blend_mode() != BlendMode::Normal
             || group.isolate();
-        if layered {
-            let b = group.abs_layer_bounding_box();
+        if layered && let Some(b) = group.abs_layer_bounding_box() {
             self.total += 2.0 * self.absolute(b.width(), b.height());
         }
         if let Some(clip) = group.clip_path() {
@@ -368,7 +366,9 @@ impl Cost {
                     path.abs_bounding_box()
                 };
                 let complexity = 1.0 + path.data().len() as f64 / 16.0;
-                self.total += self.absolute(b.width(), b.height()) * complexity;
+                if let Some(b) = b {
+                    self.total += self.absolute(b.width(), b.height()) * complexity;
+                }
                 let paints = [
                     path.fill().map(|f| f.paint()),
                     path.stroke().map(|s| s.paint()),
@@ -743,8 +743,12 @@ mod tests {
         };
         let plain = red.display().to_string();
         // control: a rasterizer with its default resolver does load the file
-        let tree =
-            resvg::usvg::Tree::from_str(&doc(&plain), &resvg::usvg::Options::default()).unwrap();
+        let tree = resvg::usvg::Tree::from_str(
+            &doc(&plain),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .unwrap();
         let mut pixmap = resvg::tiny_skia::Pixmap::new(50, 50).unwrap();
         resvg::render(
             &tree,

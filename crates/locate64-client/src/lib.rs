@@ -91,7 +91,11 @@ fn failed(e: impl fmt::Display) -> ClientError {
 pub fn install_default_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
+        // crypto provider is chosen again.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     });
 }
 
@@ -496,6 +500,9 @@ impl Tls {
         trust: Trust,
         extra_roots: &[CertificateDer<'static>],
     ) -> Result<Tls, ClientError> {
+        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
+        // crypto provider is chosen again.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -629,14 +636,14 @@ mod tests {
 
     /// Serves `HTTP 200` over TLS with the certificate of `pki`; returns the port.
     fn serve(rt: &tokio::runtime::Runtime, pki: &Pki) -> u16 {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
-        .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
+            .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = rt
             .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
