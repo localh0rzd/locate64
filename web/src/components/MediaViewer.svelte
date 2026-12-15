@@ -114,7 +114,18 @@
   // A swipe across the picture goes to the next or previous Hit (on a touch screen; a mouse drags nothing).
   const SWIPE_PX = 48;
   let swipeFrom: { x: number; y: number; id: number } | null = null;
+  // the click that ends a swipe does not zoom
+  let swiped = false;
+  // A click on the picture switches between Fit and its own size.
+  function zoomClick() {
+    if (swiped) {
+      swiped = false;
+      return;
+    }
+    actualSize = !actualSize;
+  }
   function pointerdown(e: PointerEvent) {
+    swiped = false;
     if (e.pointerType === "mouse" || actualSize) return;
     swipeFrom = { x: e.clientX, y: e.clientY, id: e.pointerId };
   }
@@ -124,6 +135,7 @@
     const dy = e.clientY - swipeFrom.y;
     swipeFrom = null;
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < 2 * Math.abs(dy)) return;
+    swiped = true;
     if (dx < 0 && canNext) onstep(1);
     else if (dx > 0 && canPrevious) onstep(-1);
   }
@@ -188,7 +200,7 @@
           draggable="false"
           onload={() => (ready = true)}
           onerror={() => (failed = true)}
-          ondblclick={() => (actualSize = !actualSize)}
+          onclick={zoomClick}
         />
       {/key}
     {:else if contentUrl && kind === "video"}

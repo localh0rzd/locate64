@@ -875,6 +875,23 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect(rowOf(viewable[0]!).classList.contains("focused")).toBe(true);
   });
 
+  it("switches a picture between Fit and its own size with a single click", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
+    await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
+    const img = viewer.querySelector("img")!;
+    const stage = viewer.querySelector(".viewer-stage")!;
+    await fireEvent.click(img);
+    expect(stage.classList.contains("actual")).toBe(true);
+    expect(within(viewer).getByRole("button", { name: "Fit to window" }).getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(img);
+    expect(stage.classList.contains("actual")).toBe(false);
+    // a click on the picture is not a click beside it: the Viewer stays open
+    expect(dialog()).not.toBeNull();
+  });
+
   it("offers Download of the file shown", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
