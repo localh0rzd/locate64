@@ -1231,6 +1231,14 @@ pub fn message_text(message: &Message) -> String {
             "Without \"stay on one filesystem\", mounted filesystems such as /proc are indexed too."
                 .into()
         }
+        "settings-databases-schedule-help" => {
+            "Leave it empty to update only by hand. Write every 30m, every 6h or every 1d, or a cron expression of five fields in UTC: 30 3 * * * is every day at 03:30 UTC, 0 */4 * * 1-5 every 4 hours on weekdays."
+                .into()
+        }
+        "settings-databases-exclude-help" => {
+            "Patterns as in .gitignore: node_modules skips that name at any depth, /build only at the top of the Root, and a trailing / matches folders only."
+                .into()
+        }
         "settings-databases-published-path-help" => {
             "The path shown to users. Leave it as the Scan path unless the files are mounted elsewhere for users, for example in a container or on a NAS."
                 .into()

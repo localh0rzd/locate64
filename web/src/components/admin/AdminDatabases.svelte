@@ -127,7 +127,7 @@
     <form class="inline-form" onsubmit={addPattern}>
       <label>
         {t("ui-admin-global-add")}
-        <input value={global.block.add_text} disabled={global.read_only || global.saving} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
+        <input value={global.block.add_text} placeholder="node_modules/" disabled={global.read_only || global.saving} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
       </label>
       <button type="submit" disabled={global.read_only || global.saving}>{t("ui-admin-global-add-button")}</button>
     </form>

@@ -2262,6 +2262,7 @@ export component SettingsWindow inherits Window {
                             Text { text: "Schedule"; vertical-alignment: center; min-width: 80px; }
                             SyncedEdit { enabled: line.enabled; placeholder-text: "every 6h, or a cron expression (empty: none)"; value: line.text; edited(t) => { root.admin-edited(i, t); } }
                         }
+                        Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                         if line.reason != "" : Text { text: line.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
                         if line.error != "" : Text { text: line.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
                     }
@@ -2278,7 +2279,7 @@ export component SettingsWindow inherits Window {
                             }
                             if line.custom-id-shown : SyncedEdit {
                                 enabled: line.enabled;
-                                placeholder-text: "Transform ID";
+                                placeholder-text: "Transform ID, e.g. und-t-und-latn-d0-ascii";
                                 value: line.text;
                                 edited(t) => { root.admin-edited(i, t); }
                             }
@@ -2296,7 +2297,7 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.m;
                             Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
-                            SyncedEdit { enabled: line.enabled; placeholder-text: "a path on the Server"; value: line.text; edited(t) => { root.admin-edited(i, t); } }
+                            SyncedEdit { enabled: line.enabled; placeholder-text: "a path on the Server, e.g. /srv/files"; value: line.text; edited(t) => { root.admin-edited(i, t); } }
                             Button { text: "Remove Root"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
                         }
                         if line.error != "" : Text { text: line.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
@@ -2340,6 +2341,7 @@ export component SettingsWindow inherits Window {
                                 clicked => { root.admin-press(i, AdminAct.add, line.text); }
                             }
                         }
+                        Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                         if line.error != "" : Text { text: line.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
                     }
                     if line.kind == AdminKind.form-tools : VerticalLayout {

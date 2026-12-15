@@ -166,7 +166,7 @@
       {:else}
         <label>
           {t("ui-wizard-path")}
-          <input value={link.prefix} oninput={(e) => send({ FolderWizardWebLinkPrefixEdited: { prefix: e.currentTarget.value } })} />
+          <input value={link.prefix} placeholder="/path/prefix" oninput={(e) => send({ FolderWizardWebLinkPrefixEdited: { prefix: e.currentTarget.value } })} />
         </label>
         {#if link.prefix_error}<p class="query-error" role="alert">{m(link.prefix_error)}</p>{/if}
         <label>

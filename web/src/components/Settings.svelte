@@ -186,8 +186,8 @@
             {/each}
           </ol>
           <form class="remap-add" onsubmit={addRule}>
-            <label>{t("ui-settings-remap-from")} <input value={remap.new_from} oninput={(e) => send({ RemapNewRuleEdited: { server, from: e.currentTarget.value, to: remap.new_to } })} /></label>
-            <label>{t("ui-settings-remap-to")} <input value={remap.new_to} oninput={(e) => send({ RemapNewRuleEdited: { server, from: remap.new_from, to: e.currentTarget.value } })} /></label>
+            <label>{t("ui-settings-remap-from")} <input value={remap.new_from} placeholder="/srv/files" oninput={(e) => send({ RemapNewRuleEdited: { server, from: e.currentTarget.value, to: remap.new_to } })} /></label>
+            <label>{t("ui-settings-remap-to")} <input value={remap.new_to} placeholder="/mnt/files" oninput={(e) => send({ RemapNewRuleEdited: { server, from: remap.new_from, to: e.currentTarget.value } })} /></label>
             <button type="submit">{t("ui-settings-remap-add")}</button>
           </form>
           <!-- the room stays whether or not there is a line: an error that comes when a rule field loses the focus moves no button -->
@@ -216,7 +216,7 @@
           </div>
           <label class="remap-test">
             {t("ui-settings-remap-test")}
-            <input value={remap.test_path} oninput={(e) => send({ RemapTestPathEdited: { server, path: e.currentTarget.value } })} />
+            <input value={remap.test_path} placeholder="/srv/files/report.pdf" oninput={(e) => send({ RemapTestPathEdited: { server, path: e.currentTarget.value } })} />
           </label>
           {#if remap.test}
             <p role="status">{remap.test.matched === null ? t("ui-settings-remap-no-match") : `#${remap.test.matched + 1}`}: <code>{remap.test.result}</code></p>

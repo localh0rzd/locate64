@@ -117,8 +117,9 @@
   {#if problem("name")}<p class="query-error" role="alert">{problem("name")}</p>{/if}
   <label>
     {t("ui-admin-db-schedule")}
-    <input value={schedule} disabled={scheduleLocked} oninput={(e) => (schedule = e.currentTarget.value)} />
+    <input value={schedule} placeholder="every 6h" disabled={scheduleLocked} oninput={(e) => (schedule = e.currentTarget.value)} />
   </label>
+  <small class="muted">{t("settings-databases-schedule-help")}</small>
   {#if scheduleLocked && editing?.schedule_managed_reason}<small class="muted">{m(editing.schedule_managed_reason)}</small>{/if}
   {#if problem("schedule")}<p class="query-error" role="alert">{problem("schedule")}</p>{/if}
   <label>
@@ -132,7 +133,7 @@
   {#if choice === "Custom"}
     <label>
       {t("ui-admin-db-transform-id")}
-      <input value={custom} disabled={locked} oninput={(e) => (custom = e.currentTarget.value)} />
+      <input value={custom} placeholder="und-t-und-latn-d0-ascii" disabled={locked} oninput={(e) => (custom = e.currentTarget.value)} />
     </label>
   {/if}
   {#if problem("transform")}<p class="query-error" role="alert">{problem("transform")}</p>{/if}
@@ -145,7 +146,7 @@
       <legend>{t("ui-admin-db-root", { number: r + 1 })}</legend>
       <label>
         {t("ui-admin-db-scan-path")}
-        <input value={root.scan_path} disabled={locked} oninput={(e) => (root.scan_path = e.currentTarget.value)} />
+        <input value={root.scan_path} placeholder="/srv/files" disabled={locked} oninput={(e) => (root.scan_path = e.currentTarget.value)} />
       </label>
       {#if problem(`roots[${r}].scan_path`)}<p class="query-error" role="alert">{problem(`roots[${r}].scan_path`)}</p>{/if}
       <label>
@@ -170,6 +171,7 @@
         {t("ui-admin-db-add-exclude")}
         <input
           value={root.add_text}
+          placeholder="node_modules/"
           disabled={locked}
           oninput={(e) => (root.add_text = e.currentTarget.value)}
           onkeydown={(e) => {
@@ -181,6 +183,7 @@
         />
       </label>
       <button type="button" disabled={locked} onclick={() => addGlob(root)}>{t("ui-admin-db-add-exclude-button")}</button>
+      <small class="muted">{t("settings-databases-exclude-help")}</small>
       {#if problem(`roots[${r}].exclude`)}<p class="query-error" role="alert">{problem(`roots[${r}].exclude`)}</p>{/if}
       <button type="button" disabled={locked} onclick={() => roots.splice(r, 1)}>{t("ui-admin-db-remove-root")}</button>
     </fieldset>

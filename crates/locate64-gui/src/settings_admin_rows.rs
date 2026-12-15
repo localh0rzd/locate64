@@ -1048,6 +1048,7 @@ fn form_lines(
         AdminLine {
             text: draft.schedule.clone(),
             error: problem_text(errors, "schedule"),
+            note: message_text(&Message::plain("settings-databases-schedule-help")),
             reason: draft.schedule_reason.clone(),
             enabled: !draft.schedule_locked,
             ..line(AdminKind::FormSchedule)
@@ -1116,6 +1117,7 @@ fn form_lines(
             AdminLine {
                 text: root.add_text.clone(),
                 error: problem_text(errors, &format!("roots[{r}].exclude")),
+                note: message_text(&Message::plain("settings-databases-exclude-help")),
                 enabled: free,
                 ..line(AdminKind::FormRootTools)
             },

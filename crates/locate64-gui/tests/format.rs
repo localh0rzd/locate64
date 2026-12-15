@@ -309,6 +309,8 @@ fn every_databases_and_roots_message_has_english_text() {
         "settings-error-published-path-duplicate",
         "settings-databases-warning-one-filesystem-off",
         "settings-databases-published-path-help",
+        "settings-databases-schedule-help",
+        "settings-databases-exclude-help",
         "settings-global-exclusions-hint",
         "settings-databases-managed-seed",
         "settings-databases-managed-env",
