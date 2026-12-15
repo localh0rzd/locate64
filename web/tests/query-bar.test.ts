@@ -59,6 +59,31 @@ describe("moving the caret", () => {
   });
 });
 
+describe("a view that does not change the Query", () => {
+  it("leaves a selection the User made before its key came up (Ctrl+A while results stream in)", async () => {
+    const view = { query: "tone", cursor: 4, suggestions: [], history: null, save_targets: [] } as unknown as ViewState;
+    const bar = render(QueryBar, { view, send: () => {} });
+    const input = screen.getByRole("combobox") as HTMLInputElement;
+    input.focus();
+    await bar.rerender({ view: { ...view }, send: () => {} }); // the view of the focus, which places the caret
+    await tick();
+    input.setSelectionRange(0, 4); // Ctrl+A goes down; the model still has the caret at the end
+    await bar.rerender({ view: { ...view, searching: false } as ViewState, send: () => {} });
+    await tick();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 4]);
+  });
+
+  it("still moves the caret when the model moves its cursor", async () => {
+    const view = { query: "tone", cursor: 4, suggestions: [], history: null, save_targets: [] } as unknown as ViewState;
+    const bar = render(QueryBar, { view, send: () => {} });
+    const input = screen.getByRole("combobox") as HTMLInputElement;
+    input.focus();
+    await bar.rerender({ view: { ...view, cursor: 1 } as ViewState, send: () => {} });
+    await tick();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1]);
+  });
+});
+
 describe("a Query error and a Saved-search notice", () => {
   it("share one overlay column, so neither covers the other", () => {
     const view = { query: "a", cursor: 1, suggestions: [], history: null, save_targets: [], query_error: { id: "x", args: {} }, saved_search_notice: { id: "y", args: {} } } as unknown as ViewState;

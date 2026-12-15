@@ -8,16 +8,27 @@
   let saveOpen = $state(false);
 
   // The model owns the text and the cursor: chip edits and suggestions
-  // rewrite them, so the field follows the view.
+  // rewrite them, so the field follows the view, but only when the model
+  // itself changed them. A view that comes for anything else (a stream batch,
+  // the end of a search) must not undo what the User did to the field since:
+  // a selection (Ctrl+A) before its key comes up, say.
+  let shown: { query: string; cursor: number } | null = null;
   $effect(() => {
     if (!input) return;
-    if (input.value !== view.query) input.value = view.query;
+    const { query, cursor } = view;
+    if (shown?.query === query && shown.cursor === cursor) return;
+    if (input.value !== query) input.value = query;
+    // the caret is placed in the focused field only: an unfocused one takes it from a later view
+    if (document.activeElement !== input) return;
+    shown = { query, cursor };
     // the model counts characters, the field UTF-16 units
-    const at = unitsAt(view.query, view.cursor);
-    if (document.activeElement === input && input.selectionStart !== at) {
-      input.setSelectionRange(at, at);
-    }
+    const at = unitsAt(query, cursor);
+    if (input.selectionStart !== at || input.selectionEnd !== at) input.setSelectionRange(at, at);
   });
+  /** The field itself produced `query` and `cursor`, which the model is told: nothing to write back. */
+  function adopt(query: string, cursor: number) {
+    shown = { query, cursor };
+  }
   export function focus() {
     input?.focus();
   }
@@ -40,7 +51,9 @@
     // a selection (Tab into the field selects all) is not the User placing the caret: Autocomplete,
     // closed by the blur, stays closed
     const selecting = input.selectionStart !== input.selectionEnd;
-    send(selecting ? { CursorSynced: caretChars(input) } : { CursorMoved: caretChars(input) });
+    const at = caretChars(input);
+    adopt(input.value, at);
+    send(selecting ? { CursorSynced: at } : { CursorMoved: at });
   }
 
   /** The × empties the Query, as Escape does through the model's `Cancel`; the focus stays in the field. */
@@ -55,6 +68,7 @@
   function edited() {
     if (!input) return;
     const at = caretChars(input); // before the model hears of the edit: its reply moves the caret
+    adopt(input.value, at);
     send({ QueryChanged: input.value });
     send({ CursorMoved: at });
   }
