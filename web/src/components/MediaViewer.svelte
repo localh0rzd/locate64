@@ -164,8 +164,12 @@
     if (panFrom && e.pointerId === panFrom.id) panFrom = null;
   }
 
+  // where the press began: with the pointer captured by the stage while a zoomed-in picture may be dragged, the
+  // browser sends the click that ends a press on the picture to the stage, which must zoom and not close
+  let pressedOn: EventTarget | null = null;
   function pointerdown(e: PointerEvent) {
     swiped = false;
+    pressedOn = e.target;
     if (e.pointerType === "mouse") {
       if (e.button !== 0 || !pannable || !stage) return;
       // no text or picture selection while dragging
@@ -193,11 +197,15 @@
   }
   // the stage around the picture, not the picture itself: a click there closes, as on the backdrop
   function stageClick(e: MouseEvent) {
+    const pressed = pressedOn;
+    pressedOn = null;
     if (swiped) {
       swiped = false;
       return;
     }
-    if (e.target === e.currentTarget) onclose();
+    if (e.target !== e.currentTarget) return;
+    if (pressed instanceof HTMLImageElement && stage?.contains(pressed)) actualSize = !actualSize;
+    else onclose();
   }
 </script>
 

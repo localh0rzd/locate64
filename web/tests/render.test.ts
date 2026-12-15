@@ -942,6 +942,35 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect(stage.classList.contains("actual")).toBe(false);
   });
 
+  it("zooms out, and does not close, on a click on a zoomed-in picture the stage took the pointer of", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
+    await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
+    const img = viewer.querySelector("img")!;
+    const stage = viewer.querySelector<HTMLElement>(".viewer-stage")!;
+    Object.defineProperties(stage, {
+      clientWidth: { value: 400, configurable: true },
+      clientHeight: { value: 300, configurable: true },
+      scrollWidth: { value: 800, configurable: true },
+      scrollHeight: { value: 600, configurable: true },
+    });
+    await fireEvent.click(img);
+    await waitFor(() => expect(stage.classList.contains("pannable")).toBe(true));
+    // the stage captured the pointer on the press, so a browser sends the press's release and click to it
+    await fireEvent.pointerDown(img, { pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    await fireEvent.pointerUp(stage, { pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    await fireEvent.click(stage);
+    expect(dialog()).not.toBeNull();
+    expect(stage.classList.contains("actual")).toBe(false);
+    // a click beside the picture still closes
+    await fireEvent.pointerDown(stage, { pointerId: 2, pointerType: "mouse", button: 0, clientX: 5, clientY: 5 });
+    await fireEvent.pointerUp(stage, { pointerId: 2, pointerType: "mouse", button: 0, clientX: 5, clientY: 5 });
+    await fireEvent.click(stage);
+    await waitFor(() => expect(dialog()).toBeNull());
+  });
+
   it("offers Download of the file shown", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));
