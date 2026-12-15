@@ -8,7 +8,7 @@
   const server = $derived(view.server);
 </script>
 
-<section aria-labelledby={`update-history-title-${server}`}>
+<section class="update-history" aria-labelledby={`update-history-title-${server}`}>
   <h3 id={`update-history-title-${server}`}>{t("ui-admin-update-history")}</h3>
   <ul class="admin-list">
     {#each view.databases.databases as db (db.spec.name)}

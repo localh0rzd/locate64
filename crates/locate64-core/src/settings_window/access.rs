@@ -587,6 +587,11 @@ impl AccessState {
         }
     }
 
+    /// The Server's Databases, as the Admin's Database list has them.
+    pub(super) fn set_databases(&mut self, names: Vec<String>) {
+        self.databases = names;
+    }
+
     /// The Databases of the picker again, once they were listed.
     pub(super) fn list_databases(&self) -> Option<AccessAction> {
         (!self.databases.is_empty()).then_some(AccessAction::ListDatabases)

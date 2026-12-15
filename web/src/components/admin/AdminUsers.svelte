@@ -48,10 +48,13 @@
   {#if view.loading}<p class="muted" role="status">{t("ui-loading")}</p>{/if}
   <ul class="admin-list">
     {#each view.users as user (user.name)}
-      <li>
-        <strong>{user.name}</strong>
-        {#if user.is_admin}<small>{t("ui-admin-user-admin")}</small>{/if}
-        {#if user.disabled}<small>{t("ui-admin-user-disabled")}</small>{/if}
+      <li class="card-row">
+        <div class="row-head">
+          <strong>{user.name}</strong>
+          {#if user.is_admin}<span class="pill">{t("ui-admin-user-admin")}</span>{/if}
+          {#if user.disabled}<span class="pill">{t("ui-admin-user-disabled")}</span>{/if}
+        </div>
+        <div class="button-row">
         <button type="button" onclick={() => send({ AdminCredentialsRequested: { server, user: user.name } })}>{t("ui-admin-credentials-open")}</button>
         <button type="button" disabled={user.is_admin} onclick={() => send({ AdminSignInLinkRequested: { server, user: user.name } })}>{t("ui-admin-sign-in-link")}</button>
         <button type="button" disabled={!user.can_disable} onclick={() => send({ AdminUserDisabledSet: { server, name: user.name, disabled: !user.disabled } })}>
@@ -59,6 +62,7 @@
         </button>
         <button type="button" disabled={!user.can_reset_password} onclick={() => { resetting = user.name; resetPassword = ""; }}>{t("ui-admin-user-reset")}</button>
         <button type="button" disabled={!user.can_delete} onclick={() => send({ AdminUserDeleteRequested: { server, name: user.name } })}>{t("ui-admin-user-delete")}</button>
+        </div>
         {#each [user.disabled_managed_reason, user.password_managed_reason, user.delete_managed_reason] as reason}
           {#if reason}<small class="muted">{m(reason)}</small>{/if}
         {/each}
@@ -82,5 +86,5 @@
     <label>{t("ui-admin-password")} <input type="password" autocomplete="new-password" value={password} oninput={(e) => (password = e.currentTarget.value)} /></label>
     <button type="submit">{t("ui-admin-user-add")}</button>
   </form>
-  <button type="button" onclick={() => send({ AdminUsersRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>
+  <button type="button" class="start" onclick={() => send({ AdminUsersRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>
 </section>

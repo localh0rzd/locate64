@@ -26,6 +26,24 @@
   const editingWho = $derived(current !== "");
   const formDatabase = $derived(database ?? access.databases[0] ?? "");
 
+  /** The Published paths of a Database's folders (its Roots), from the Admin's Database list. */
+  const foldersOf = (name: string) => view.databases.databases.find((d) => d.spec.name === name)?.spec.roots.map((r) => r.published_path) ?? [];
+  const samePath = (a: string, b: string) => a.replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+  /** The Subtree is one of the chosen Database's folders. */
+  const folderPicked = $derived(path.trim() !== "" && foldersOf(formDatabase).some((f) => samePath(f, path)));
+
+  function pick(value: string) {
+    const at = value.indexOf("\u0000");
+    if (at < 0) {
+      // the whole Database: a folder picked before is let go, a typed Subtree stays
+      if (folderPicked) path = "";
+      database = value;
+      return;
+    }
+    database = value.slice(0, at);
+    path = value.slice(at + 1);
+  }
+
   function clearForm() {
     path = "";
     editing = null;
@@ -133,9 +151,20 @@
     <form class="rule-form" aria-label={editing === null ? t("ui-admin-rule-new") : t("ui-admin-rule-edit")} onsubmit={submit}>
       <label>
         {t("ui-admin-rule-database")}
-        <select disabled={readOnly} onchange={(e) => (database = e.currentTarget.value)}>
+        <!-- a Database, or one of its folders (Roots): picking a folder fills the Subtree with its Published path -->
+        <select disabled={readOnly} onchange={(e) => pick(e.currentTarget.value)}>
           {#each access.databases as name (name)}
-            <option value={name} selected={name === formDatabase}>{name}</option>
+            {@const folders = foldersOf(name)}
+            {#if folders.length === 0}
+              <option value={name} selected={name === formDatabase && !folderPicked}>{name}</option>
+            {:else}
+              <optgroup label={name}>
+                <option value={name} selected={name === formDatabase && !folderPicked}>{t("ui-admin-rule-whole", { database: name })}</option>
+                {#each folders as folder (folder)}
+                  <option value={`${name}\u0000${folder}`} selected={name === formDatabase && folderPicked && samePath(folder, path)}>{folder}</option>
+                {/each}
+              </optgroup>
+            {/if}
           {/each}
         </select>
       </label>

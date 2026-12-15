@@ -47,35 +47,11 @@
   }
 </script>
 
-<section aria-labelledby={`databases-title-${server}`}>
+<section class="admin-databases" aria-labelledby={`databases-title-${server}`}>
   <h3 id={`databases-title-${server}`}>{t("ui-admin-databases")}</h3>
   {#if databases.error}<p class="query-error" role="alert">{m(databases.error)}</p>{/if}
   {#if databases.loading}<p class="muted" role="status">{t("ui-loading")}</p>{/if}
 
-  <div class="global-exclusions" role="group" aria-label={t("ui-admin-global")}>
-    <h4>{t("ui-admin-global")}</h4>
-    <small class="muted">{m(global.block.hint)}</small>
-    {#if global.managed_reason}<small class="muted">{m(global.managed_reason)}</small>{/if}
-    <ul class="admin-list" aria-label={t("ui-admin-global-patterns")}>
-      {#each global.block.patterns as pattern, i (pattern)}
-        <li>
-          <code>{pattern}</code>
-          <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
-          {#if global.pattern_errors[i]}<small class="query-error">{global.pattern_errors[i]}</small>{/if}
-        </li>
-      {/each}
-    </ul>
-    <form class="inline-form" onsubmit={addPattern}>
-      <label>
-        {t("ui-admin-global-add")}
-        <input value={global.block.add_text} disabled={global.read_only || global.saving} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
-      </label>
-      <button type="submit" disabled={global.read_only || global.saving}>{t("ui-admin-global-add-button")}</button>
-    </form>
-    {#if global.block.error}<p class="query-error" role="alert">{m(global.block.error)}</p>{/if}
-    <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludePresetAdded: { server } })}>{t("ui-admin-global-preset")}</button>
-    <button type="button" disabled={!global.block.update_all_enabled} onclick={() => send({ ServerGlobalExcludeUpdateAllRequested: { server } })}>{t("ui-admin-global-update-all")}</button>
-  </div>
 
   <ul class="admin-list" aria-label={t("ui-admin-databases")}>
     {#each databases.databases as db (db.spec.name)}
@@ -125,7 +101,7 @@
     {/each}
   </ul>
   {#each databases.remap_errors as problem, i (i)}<p class="query-error" role="alert">{problem.field === "" ? problem.problem : `${problem.field}: ${problem.problem}`}</p>{/each}
-  <div>
+  <div class="button-row">
     <button type="button" disabled={form !== null} onclick={() => (form = "")}>{t("ui-admin-db-new")}</button>
     <button type="button" onclick={() => send({ ServerDatabasesRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>
   </div>
@@ -134,4 +110,31 @@
       <DatabaseForm {server} {databases} {editing} {send} presets={transformPresets} onclose={() => (form = null)} />
     {/key}
   {/if}
+
+  <div class="global-exclusions" role="group" aria-label={t("ui-admin-global")}>
+    <h4>{t("ui-admin-global")}</h4>
+    <small class="muted">{m(global.block.hint)}</small>
+    {#if global.managed_reason}<small class="muted">{m(global.managed_reason)}</small>{/if}
+    <ul class="admin-list" aria-label={t("ui-admin-global-patterns")}>
+      {#each global.block.patterns as pattern, i (pattern)}
+        <li>
+          <code>{pattern}</code>
+          <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
+          {#if global.pattern_errors[i]}<small class="query-error">{global.pattern_errors[i]}</small>{/if}
+        </li>
+      {/each}
+    </ul>
+    <form class="inline-form" onsubmit={addPattern}>
+      <label>
+        {t("ui-admin-global-add")}
+        <input value={global.block.add_text} disabled={global.read_only || global.saving} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
+      </label>
+      <button type="submit" disabled={global.read_only || global.saving}>{t("ui-admin-global-add-button")}</button>
+    </form>
+    {#if global.block.error}<p class="query-error" role="alert">{m(global.block.error)}</p>{/if}
+    <div class="button-row">
+    <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludePresetAdded: { server } })}>{t("ui-admin-global-preset")}</button>
+    <button type="button" disabled={!global.block.update_all_enabled} onclick={() => send({ ServerGlobalExcludeUpdateAllRequested: { server } })}>{t("ui-admin-global-update-all")}</button>
+    </div>
+  </div>
 </section>

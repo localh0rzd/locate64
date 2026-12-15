@@ -975,6 +975,14 @@ impl AdminSection {
             return Vec::new();
         };
         if let AdminCall::Databases(action) = call {
+            // the rule form offers what the Admin's list holds: a Database
+            // added since the form listed them (none, on a fresh Server) is
+            // there without waiting for the Server's `config_changed` event
+            if let Ok(AdminOutcome::ServerDatabases(list)) = &result {
+                // (in the Server's order, as `GET /api/v1/databases` lists them)
+                let names = list.iter().map(|d| d.spec.name.clone()).collect();
+                state.access.set_databases(names);
+            }
             return state
                 .databases
                 .responded(action, result, by_wizard)

@@ -19,3 +19,14 @@ it("anchors the toast and the page's notice above the Action bar, whatever its h
   expect(css).toMatch(/\.source-main\s*\{[^}]*min-height:/);
   expect(css).toMatch(/@media \(max-width: 640px\)\s*\{\s*:root\s*\{[^}]*--actions-h:[^;]*safe-area-inset-bottom/);
 });
+
+it("hangs the User menu from its button and keeps the dialogs' checkboxes their own size", () => {
+  const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+  // opening the Account menu moves nothing in the fixed-height header
+  expect(css).toMatch(/\.user-menu > \.menu\s*\{[^}]*position:\s*absolute/);
+  // a full-width rule for a dialog's fields leaves checkboxes out (they lay over their labels)
+  expect(css).not.toMatch(/\.modal input\s*\{[^}]*width:\s*100%/);
+  expect(css).toMatch(/\.modal input:not\(\[type="checkbox"\]\)[^{]*\{[^}]*width:\s*100%/);
+  // every wizard step is as tall as the others: its buttons stay put
+  expect(css).toMatch(/\.wizard-body\s*\{[^}]*[^-]height:[^}]*overflow:\s*auto/);
+});

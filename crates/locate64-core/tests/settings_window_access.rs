@@ -985,3 +985,46 @@ fn a_unc_rule_path_is_sent_to_the_server() {
         }]
     );
 }
+
+/// A Database created after the rule form listed none (the first folder of a
+/// fresh Server) is offered by the form as soon as the Admin's Database list
+/// has it, whether or not the Server's `config_changed` event arrives.
+#[test]
+fn a_database_added_after_an_empty_listing_is_offered_by_the_rule_form() {
+    use locate64_core::settings_window::{
+        ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
+    };
+    let mut w = window();
+    w.send(Ev::AccessGuestSelected { server: SRV.into() });
+    w.drain_commands();
+    respond(
+        &mut w,
+        AccessAction::ListDatabases,
+        Ok(AdminOutcome::Databases(vec![])),
+    );
+    assert!(access(&w).databases.is_empty());
+    let listed = |name: &str| ServerDatabase {
+        spec: ServerDatabaseSpec {
+            name: name.into(),
+            transform: None,
+            one_filesystem: true,
+            schedule: None,
+            roots: vec![],
+        },
+        managed_by: None,
+        schedule_managed_by: None,
+        remap_suggestions: vec![],
+    };
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::Databases(ServerDatabaseAction::List),
+        result: Ok(AdminOutcome::ServerDatabases(vec![
+            listed("music"),
+            listed("array"),
+        ])),
+    });
+    assert_eq!(
+        access(&w).databases,
+        vec!["music".to_string(), "array".to_string()]
+    );
+}

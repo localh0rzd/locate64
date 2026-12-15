@@ -187,7 +187,7 @@
   {/each}
   <button type="button" disabled={locked} onclick={() => roots.push(emptyRoot())}>{t("ui-admin-db-add-root")}</button>
   {#if rest.length > 0}<p class="query-error" role="alert">{rest.join("\n")}</p>{/if}
-  <div>
+  <div class="button-row">
     <button type="submit" disabled={saving}>{t("ui-admin-db-save")}</button>
     <button type="button" onclick={onclose}>{t("ui-cancel")}</button>
   </div>
