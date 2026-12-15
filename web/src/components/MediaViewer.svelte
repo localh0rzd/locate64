@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { databasePath } from "../lib/base";
   import type { PreviewDescriptor } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
@@ -44,17 +44,22 @@
   // Fit (the whole picture in the window) or the picture's own size, scrolled
   let actualSize = $state(false);
 
+  // While the results come in, every view brings the same Hit as a new row (and the page's `load` anew): only
+  // another Hit starts over, or the picture would go blank and load again with each one.
   const key = $derived(row ? `${row.source}\u0000${row.hit.path}` : null);
   $effect(() => {
-    descriptor = null;
-    ready = false;
-    failed = false;
-    actualSize = false;
-    const target = key === null ? null : row;
-    if (!target || !viewerKind(target)) return;
-    const controller = new AbortController();
-    load(target, controller.signal).then((d) => !controller.signal.aborted && (descriptor = d));
-    return () => controller.abort();
+    void key;
+    return untrack(() => {
+      descriptor = null;
+      ready = false;
+      failed = false;
+      actualSize = false;
+      const target = row;
+      if (!target || !viewerKind(target)) return;
+      const controller = new AbortController();
+      load(target, controller.signal).then((d) => !controller.signal.aborted && (descriptor = d));
+      return () => controller.abort();
+    });
   });
 
   const contentUrl = $derived(descriptor?.content_url && descriptor.kind === kind ? resolve(descriptor.content_url) : null);

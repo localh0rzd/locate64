@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { cleanup, render, waitFor } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import MediaViewer from "../src/components/MediaViewer.svelte";
 import type { Row, ViewState } from "../src/lib/types";
 import { focusedRow, neighbour, viewerKind } from "../src/lib/viewer";
 
@@ -46,5 +48,25 @@ describe("neighbour", () => {
     expect(focusedRow(view(12, 10, 40))).toBe(rows[2]);
     expect(focusedRow(view(3, 10, 40))).toBeNull();
     expect(focusedRow(view(null))).toBeNull();
+  });
+});
+
+describe("the Viewer", () => {
+  afterEach(cleanup);
+
+  it("keeps the picture while the results coming in bring the same Hit as a new row, and loads another Hit's", async () => {
+    const load = vi.fn(async (r: Row) => ({ kind: "image", content_url: `/content${r.hit.path}` }) as any);
+    const props = { position: 1, total: 1, canPrevious: false, canNext: false, onstep: () => {}, onclose: () => {}, load, resolve: (u: string) => u };
+    const { container, rerender } = render(MediaViewer, { ...props, row: row("a.png") });
+    await waitFor(() => expect(container.querySelector("img")).not.toBeNull());
+    const img = container.querySelector("img")!;
+    img.dispatchEvent(new Event("load"));
+    await waitFor(() => expect(img.classList.contains("shown")).toBe(true));
+    for (let i = 0; i < 3; i++) await rerender({ ...props, row: row("a.png"), total: 2 + i });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("img")).toBe(img);
+    expect(img.classList.contains("shown")).toBe(true);
+    await rerender({ ...props, row: row("b.png") });
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });

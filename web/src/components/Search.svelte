@@ -17,7 +17,7 @@
   import StatusBar from "./StatusBar.svelte";
   import Toolbar from "./Toolbar.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { hitKey } from "../lib/ids";
+  import { hitKey, sameHit } from "../lib/ids";
   import type { Row } from "../lib/types";
   import { focusedRow, neighbour, viewerKind } from "../lib/viewer";
 
@@ -71,7 +71,15 @@
   // While it is open it is the window's dialog: it has the keys and the focus, the window is inert.
   let viewer = $state(false);
   const blocked = $derived(modal || viewer);
-  const viewed: Row | null = $derived(viewer ? focusedRow(view) : null);
+  // While the results come in the focused Hit may move out of the rows the view holds for a moment: the Viewer
+  // keeps showing it rather than go blank.
+  let lastViewed: Row | null = null;
+  const viewed: Row | null = $derived.by(() => {
+    if (!viewer) return (lastViewed = null);
+    const row = focusedRow(view);
+    if (row) return (lastViewed = row);
+    return lastViewed && sameHit(lastViewed, view.focused_hit) ? lastViewed : null;
+  });
   const previous = $derived(viewer ? neighbour(view, -1) : null);
   const next = $derived(viewer ? neighbour(view, 1) : null);
   // the direction the Viewer goes past Hits it cannot show, while the focus moves one by one beyond the rows the view holds
