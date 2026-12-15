@@ -117,6 +117,11 @@ old `oidc_external_url` is still read as an alias) to the address people open,
 so copied links and single sign-on use it. See
 [Public URL](docs/deployment.md#public-url).
 
+To reach the Server from outside without opening a port, give it a Cloudflare
+Tunnel token (`LOCATE64_TUNNEL_TOKEN`). See
+[Reach it from outside with a Cloudflare Tunnel](docs/deployment.md#reach-it-from-outside-with-a-cloudflare-tunnel)
+and [examples/cloudflare-tunnel](examples/cloudflare-tunnel/compose.yaml).
+
 From the command line:
 
 ```sh

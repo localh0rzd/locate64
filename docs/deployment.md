@@ -22,6 +22,7 @@ file, see [Run as a Service](#run-as-a-service).
 - [Guest access](#guest-access)
 - [Public URL](#public-url)
 - [OIDC sign-in](#oidc-sign-in)
+- [Reach it from outside with a Cloudflare Tunnel](#reach-it-from-outside-with-a-cloudflare-tunnel)
 - [The self-signed certificate](#the-self-signed-certificate)
 - [Releases](#releases)
 - [Run as a Service](#run-as-a-service) (Linux and Windows, and the hand-written systemd unit)
@@ -540,6 +541,232 @@ Caveats:
 - Do not share the Server's cookie domain with untrusted subdomains. The OIDC
   binding cookie cannot use the `__Host-` prefix (its path is the callback
   route), so a sibling subdomain could set it.
+
+## Reach it from outside with a Cloudflare Tunnel
+
+A Cloudflare Tunnel makes the web UI reachable from the internet without
+opening a port in your firewall or router. The Server starts `cloudflared`,
+Cloudflare's connector, which connects **outward** to Cloudflare and carries
+requests for your address back to the Server. You need a Cloudflare account
+and a domain whose DNS Cloudflare serves. The Server needs no public address;
+`cloudflared` needs outgoing connections to Cloudflare (port 7844, TCP and
+UDP; see Cloudflare's firewall page) and to `https://<team>/cdn-cgi/access/certs` if you use
+Cloudflare Access.
+
+**Status: untested against Cloudflare itself.** The Tunnel is tested with a
+stand-in `cloudflared` and with signed test tokens. A hand check with a real
+tunnel and a real Cloudflare Access application is still to be done (ticket
+cloudflare-tunnel/09). Until then, read this section as what the code does,
+and expect small differences in Cloudflare's dashboard. The menu paths and
+names below ("Zero Trust, Networks, Tunnels", type "Cloudflared", "public
+hostname", "Application Audience (AUD) Tag") are names as of December 2026;
+Cloudflare's dashboard changes.
+
+What becomes public: the whole web UI and API at the Public URL, as if you had
+published the Server's port. Cloudflare ends TLS for your address, so it can
+see the traffic, including passwords and file names. Protect it with a strong
+Admin password and, better, Cloudflare Access (below).
+
+Only **named** tunnels work (the ones with a token). Quick tunnels
+(`trycloudflare.com`) are not supported: their address changes at every start
+and event streams do not work through them.
+
+### 1. Create the tunnel
+
+1. In the Cloudflare dashboard open Zero Trust, Networks, Tunnels, and create
+   a tunnel of type **Cloudflared**. Name it.
+2. On the page that shows install commands, copy the **token**: the long
+   string after `--token` (or `service install`). Do not run those commands;
+   the Server runs `cloudflared` itself. The token is a secret: whoever has it
+   can run your tunnel.
+3. Add a **public hostname** (an application route): the hostname you want,
+   such as `files.example.com`, and as its service the type **HTTP** with URL
+   `http://localhost:26465` (the **Service URL**). That is the Server's tunnel
+   port, `LOCATE64_TUNNEL_BIND`, default `127.0.0.1:26465`. The Server and
+   `cloudflared` run on the same machine (or in the same container), so
+   `localhost` is right. Do not change the Server's default tunnel port once a
+   Tunnel uses it: the address is typed into Cloudflare's dashboard, not into
+   the Server. It takes loopback addresses only; any other is a start error.
+4. Turn **Always Use HTTPS** on for the domain (SSL/TLS, Edge Certificates).
+   The Tunnel marks every cookie `Secure`, so a page opened over plain HTTP
+   cannot sign in.
+5. Turn off Cloudflare features that add scripts to pages: Rocket Loader,
+   Email Address Obfuscation, Web Analytics (the automatic beacon), and
+   similar. The web UI's Content-Security-Policy allows only its own scripts
+   and blocks them, so they only fill the browser console with errors, and
+   Rocket Loader can break the page.
+
+### 2. Give the Server the token and the Public URL
+
+Set these where the Server reads its settings (Docker: environment; Service:
+the seed file, whose key is the variable's name without the prefix, in lower
+case; see [environment.md](environment.md)). None can be changed in the web UI, and
+a change needs a restart.
+
+| Variable | Seed key | Meaning |
+|---|---|---|
+| `LOCATE64_TUNNEL_TOKEN` | `tunnel_token` | The token. Setting it turns the Tunnel on. A secret, shown only as set or unset |
+| `LOCATE64_TUNNEL_BIND` | `tunnel_bind` | The tunnel port, default `127.0.0.1:26465` |
+| `LOCATE64_CLOUDFLARED_PATH` | `cloudflared_path` | The program, default `cloudflared` (looked up on `PATH`) |
+
+Then set the [Public URL](#public-url) to the address from step 3, for
+example `LOCATE64_PUBLIC_URL=https://files.example.com`, or in Settings,
+Server. Without it, the links people copy would use whatever address their
+browser had; start-up logs a warning, and Settings, Server shows it, while
+the Tunnel is on and the Public URL is not set.
+
+The Server starts `cloudflared` only when the Admin has a password and the
+tunnel port is listening. Until the Admin has a password, the log says that
+the Tunnel waits for it, and the one-time setup is never on the internet. Set
+the password (`LOCATE64_ADMIN_PASSWORD`, or the setup page on the local
+address) and the Tunnel starts at once. Setting the password on the setup
+page needs no restart; a new or changed Tunnel variable does.
+
+- **Docker.** Both images contain `cloudflared`, and no port is published:
+  see [examples/cloudflare-tunnel/compose.yaml](../examples/cloudflare-tunnel/compose.yaml)
+  and [the Docker notes](#docker). Use a stop timeout of 30 s.
+- **Linux and Windows.** Install `cloudflared` from Cloudflare's downloads so
+  that the Service finds it, or set `cloudflared_path`; put `tunnel_token` in
+  the seed file. [The Tunnel in a Service](#the-tunnel-in-a-service) covers the
+  Service's `PATH`, the hardened unit and the Job Object, and is not repeated
+  here. To try it by hand: `LOCATE64_TUNNEL_TOKEN=... locate64 serve`.
+
+### See that it works
+
+Settings, Server shows the Tunnel's state read-only, as the Admin. The same
+is `GET /api/v1/admin/tunnel` (Admin only):
+
+```json
+{"state": "connected", "error": null, "retry_at": null, "cloudflare_access": false}
+```
+
+`state` is one of `off` (no token), `waiting_for_admin_password`,
+`connecting`, `connected` and `failed`. With `failed`, `error` says what went
+wrong last and `retry_at` is the Unix time (seconds) of the next try.
+`cloudflare_access` says whether Cloudflare Access is configured and the
+Tunnel is on. It stays
+`true` while the Server cannot fetch Cloudflare's keys: then every request of
+the Tunnel is refused, and the state still reads `connected`. "Connected"
+comes from `cloudflared`'s own readiness: at least one connection to
+Cloudflare is up.
+
+A Tunnel that fails never stops the Server: the normal port goes on serving.
+
+### Client addresses
+
+On the tunnel port the client's address is the one in `CF-Connecting-IP`, when
+that header holds exactly one valid address (else the address of
+`cloudflared`, loopback). Rate limits and audit records show it. `X-Forwarded-For`
+and `LOCATE64_TRUSTED_PROXIES` play no part there, and the
+[trusted auth header](#trusted-proxies-and-the-trusted-auth-header) is
+ignored on the tunnel port, always, so a header sent through a Tunnel never
+names a User. The normal port ignores all Cloudflare headers.
+
+### Cloudflare Access (optional)
+
+Cloudflare Access puts Cloudflare's own sign-in in front of the address and
+tells the Server who signed in, so Users do not sign in twice. The Server
+checks Cloudflare's signed token itself, so a mistake in the dashboard does
+not expose it. Cloudflare Access is Cloudflare's sign-in; it is not a
+locate64 Access rule (what a User may see).
+
+1. In Zero Trust, Access, Applications, add a **self-hosted** application for
+   the hostname from section 1, step 3, and a policy that lets in the people you want.
+2. Note the **team domain** (`<team name>.cloudflareaccess.com`, shown in
+   Cloudflare's Zero Trust settings) and the
+   application's **Application Audience (AUD) Tag**.
+3. Set `LOCATE64_CLOUDFLARE_ACCESS_TEAM` (`cloudflare_access_team`) and
+   `LOCATE64_CLOUDFLARE_ACCESS_AUD` (`cloudflare_access_aud`). Both are
+   needed, else the Server does not start. The team is a host name only: no
+   `https://`, port or path. Without a tunnel token they do nothing, and the
+   Server logs a warning.
+4. Optionally `LOCATE64_CLOUDFLARE_ACCESS_AUTO_CREATE=true` (default
+   `false`): a User is created on first sign-in instead of the person being
+   unknown.
+
+With it on, every request on the tunnel port, static files and `/healthz`
+included, needs a valid `Cf-Access-Jwt-Assertion` token; otherwise the answer
+is 403 `cloudflare_access_required`. The Server fetches the keys from
+`https://<team>/cdn-cgi/access/certs` and keeps them for an hour. When it
+cannot get any, the tunnel port refuses everything and the normal port is
+unaffected. A `CF_Authorization` cookie is not read.
+
+Who the request is, once it is past the gate, in this order:
+
+1. A bearer token (API token), as anywhere (a bad one is 401).
+2. A valid locate64 session. That is how the **Admin** gets in: sign in with
+   the password, whatever Cloudflare Access calls you.
+3. The User whose name equals the token's `email` claim, matched like the
+   OIDC claim (see [OIDC sign-in](#oidc-sign-in)). It is never the Admin and
+   never a disabled User. An unknown email is a User created when auto-create
+   is on, else 401. The email is only as trustworthy as the identity provider
+   of your Cloudflare Access policy: do not let an identity provider that
+   anybody can register an address with into the policy. A User signed in
+   this way sends the `X-Locate64-Csrf` header on unsafe requests, as with a
+   session cookie.
+4. The **Guest**, when [guest access](#guest-access) is on and the token has
+   no `email` claim and no session cookie was sent; else 401, which shows the sign-in page.
+
+Guest access through the Tunnel works as everywhere: the Guest is anybody
+without credentials, and only what its Access rules grant is visible. With
+Cloudflare Access on, the Guest has passed Cloudflare Access first. Without
+it, **anybody on the internet** who knows the address is the Guest while
+guest access is on.
+
+**Sign out and switching users.** Under a session, "Sign out" ends it and the
+page comes back as whoever Cloudflare Access names. Signed in by Cloudflare
+Access, "Sign out" removes this browser's local data and goes to
+`/cdn-cgi/access/logout` on the same host, which ends the Cloudflare Access
+session. "Sign in as another user" in the account menu opens the normal
+sign-in page, for the Admin and for Users with a password. The item appears
+only while you are signed in by Cloudflare Access.
+
+### Limits
+
+- **Event streams and the 125 s limit.** Cloudflare answers 524 after 125 s
+  without a byte. Event streams send a keepalive every 15 s, so they stay
+  open; a streaming search sends nothing while it has found nothing, so a
+  query that finds nothing for two minutes may end in a 524. Whether
+  `text/event-stream` and `application/x-ndjson` are sent on at once by
+  `cloudflared` was read in its source, not tested (ticket 09).
+- **Desktop app and CLI.** Without Cloudflare Access they can use the Public
+  URL like any other address. Behind Cloudflare Access they cannot sign in
+  (that needs service tokens, which are not supported).
+- Only HTTP routes of the Server. TCP, SSH and WARP routes, creating the
+  tunnel through Cloudflare's API, and other tunnel providers are not
+  supported.
+- `cloudflared` is kept at a release Cloudflare still supports (a year);
+  the Docker images carry a pinned one, see [Releases](#releases).
+
+### Troubleshooting
+
+All lines are in the Server's log (Docker: `docker logs`).
+
+- `the Tunnel waits for the Admin password: ...`: set the Admin password; the
+  Tunnel starts at once.
+- `cloudflared not found: ...` or `cannot start cloudflared (...)`: the
+  program is not on the Server's `PATH` or cannot run. Install it, or set
+  `cloudflared_path` (`LOCATE64_CLOUDFLARED_PATH`). Except on Windows, the
+  message says where it looked. The Server keeps serving and tries again on its own after 1 s,
+  doubling up to 5 min; the delay starts over after 10 min of running.
+- `cloudflared exited (...)`: the reason follows when `cloudflared` printed
+  one. A wrong token shows here, and as `failed` in the status. Warnings and
+  errors of `cloudflared` itself are in the log as `cloudflared: ...`; the
+  token never is.
+- The tunnel port is taken (another program on 26465): an error in the log,
+  and the Server keeps running without the Tunnel and tries the port again
+  with the same growing delays. Free the port.
+- Cloudflare shows a 502 for the address: the Service URL in the dashboard is
+  wrong (not `http://localhost:26465`), or the tunnel port is not listening.
+- Cloudflare shows its "tunnel not connected" error page: the Server or
+  `cloudflared` is not running. Check the Tunnel state in Settings.
+- 403 `cloudflare_access_required` on every page, although you signed in at
+  Cloudflare: the audience tag or team is wrong, the clock is off by over a
+  minute, or the Server cannot fetch the keys (see the log at `-v`;
+  Docker: `LOCATE64_LOG=debug`).
+- `cloudflared did not stop within the shutdown grace ...; killing it` (not on
+  Windows, where it is ended at once): normal after a stuck connection;
+  raise `LOCATE64_SHUTDOWN_GRACE_SECONDS` if requests are cut off.
 
 ## The self-signed certificate
 

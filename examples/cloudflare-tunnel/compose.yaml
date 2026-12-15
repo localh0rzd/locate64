@@ -1,0 +1,37 @@
+# locate64 reachable from outside through a Cloudflare Tunnel.
+#
+#   LOCATE64_ADMIN_PASSWORD=change-me \
+#   LOCATE64_TUNNEL_TOKEN=... \
+#   LOCATE64_PUBLIC_URL=https://files.example.com \
+#   docker compose up -d
+#
+# The image carries cloudflared; the Server starts it when the token is set.
+# It connects outward, so no port is published and the router needs no change.
+# In Cloudflare's dashboard, set the tunnel's Service URL to
+# http://localhost:26465 (the Server's tunnel port, inside the container).
+# Instead of the shell, the variables can come from a `.env` file next to this
+# file or from `docker compose --env-file FILE up -d`; keep that file readable
+# by you only, since the token is a secret. The Server reads the token from its
+# environment or seed file only, so a Docker secret is not used here.
+name: locate64-cloudflare-tunnel
+
+services:
+  locate64:
+    image: ${LOCATE64_IMAGE:-locate64:latest}
+    stop_grace_period: 30s
+    environment:
+      LOCATE64_ADMIN_PASSWORD: ${LOCATE64_ADMIN_PASSWORD:?set LOCATE64_ADMIN_PASSWORD}
+      LOCATE64_TUNNEL_TOKEN: ${LOCATE64_TUNNEL_TOKEN:?set LOCATE64_TUNNEL_TOKEN}
+      LOCATE64_PUBLIC_URL: ${LOCATE64_PUBLIC_URL:?set LOCATE64_PUBLIC_URL}
+      # Optional Cloudflare Access: the Server then refuses every request of the
+      # Tunnel that Cloudflare Access did not let through, and signs Users in.
+      # LOCATE64_CLOUDFLARE_ACCESS_TEAM: example.cloudflareaccess.com
+      # LOCATE64_CLOUDFLARE_ACCESS_AUD: <the application's audience tag>
+      # LOCATE64_CLOUDFLARE_ACCESS_AUTO_CREATE: "true"
+    volumes:
+      - config:/config
+      # - /srv/photos:/data/photos:ro
+    restart: unless-stopped
+
+volumes:
+  config:

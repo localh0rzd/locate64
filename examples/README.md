@@ -14,6 +14,12 @@ tested by `scripts/proxy-tests.sh` (see below), so they do what they say.
 | Caddy | `caddy/compose.yaml`, `caddy/Caddyfile` | on in the Server; Caddy clears the header until you enable the `forward_auth` block |
 | nginx | `nginx/compose.yaml`, `nginx/locate64.conf` | on in the Server; nginx clears the header until you enable the `auth_request` block |
 
+`cloudflare-tunnel/compose.yaml` is not a proxy: it reaches the Server from
+outside through a Cloudflare Tunnel, with no published port (see
+[Reach it from outside with a Cloudflare Tunnel](../docs/deployment.md#reach-it-from-outside-with-a-cloudflare-tunnel)).
+Set `LOCATE64_TUNNEL_TOKEN` and `LOCATE64_PUBLIC_URL` as well as the password.
+It is not covered by `scripts/proxy-tests.sh`.
+
 Run one with `docker compose -f examples/<proxy>/compose.yaml up -d`. Set
 `LOCATE64_IMAGE` to the image to run, `LOCATE64_PROXY_PORT` for the port the
 proxy publishes (default 8080), and `LOCATE64_ADMIN_PASSWORD`. Mount your
