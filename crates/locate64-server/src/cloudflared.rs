@@ -93,21 +93,28 @@ impl TunnelStatus {
         self.0.lock().unwrap().clone()
     }
 
-    pub(crate) fn set(&self, state: TunnelState) {
-        *self.0.lock().unwrap() = state;
+    /// Returns whether the state changed.
+    pub(crate) fn set(&self, state: TunnelState) -> bool {
+        let mut now = self.0.lock().unwrap();
+        let changed = *now != state;
+        *now = state;
+        changed
     }
 
     /// Sets `connected` or `connecting` while the child runs, unless the
     /// state is something else by now.
-    fn set_if_running(&self, connected: bool) {
+    /// Returns whether the state changed.
+    pub(crate) fn set_if_running(&self, connected: bool) -> bool {
         let mut state = self.0.lock().unwrap();
-        if matches!(*state, TunnelState::Connecting | TunnelState::Connected) {
-            *state = if connected {
-                TunnelState::Connected
-            } else {
-                TunnelState::Connecting
-            };
+        if !matches!(*state, TunnelState::Connecting | TunnelState::Connected) {
+            return false;
         }
+        let next = if connected {
+            TunnelState::Connected
+        } else {
+            TunnelState::Connecting
+        };
+        std::mem::replace(&mut *state, next.clone()) != next
     }
 }
 
@@ -210,7 +217,7 @@ impl Supervisor {
         let mut next_delay = FIRST_DELAY;
         loop {
             let started = self.app.clock.now();
-            self.app.tunnel_status.set(TunnelState::Connecting);
+            self.app.set_tunnel_state(TunnelState::Connecting);
             let last_error = Arc::new(Mutex::new(LastLines::default()));
             let failure = match self.run_once(&last_error).await {
                 Ok(Ended::Stopped) => return,
@@ -227,7 +234,7 @@ impl Supervisor {
             let delay = next_delay;
             next_delay = (next_delay * 2).min(LONGEST_DELAY);
             tracing::error!("{failure}; trying again in {delay} s");
-            self.app.tunnel_status.set(TunnelState::Failed {
+            self.app.set_tunnel_state(TunnelState::Failed {
                 error: failure,
                 retry_at: Some(now + delay),
             });
@@ -250,8 +257,7 @@ impl Supervisor {
                 return true;
             }
             self.app
-                .tunnel_status
-                .set(TunnelState::WaitingForAdminPassword);
+                .set_tunnel_state(TunnelState::WaitingForAdminPassword);
             if !std::mem::replace(&mut said, true) {
                 tracing::warn!(
                     "the Tunnel waits for the Admin password: cloudflared starts as soon as it is set, so that the first-run setup is never on the internet",
@@ -364,7 +370,7 @@ impl Supervisor {
                     });
                 }
                 _ = tick.tick() => {
-                    self.app.tunnel_status.set_if_running(is_ready(port).await);
+                    self.app.set_tunnel_running(is_ready(port).await);
                 }
                 () = stop_requested(&mut self.stopped) => {
                     stop_child(&mut child, self.grace).await;

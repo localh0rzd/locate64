@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, setContext, tick } from "svelte";
   import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
+  import type { TunnelWatch } from "../lib/tunnel.svelte";
   import { formatDate } from "../lib/format";
   import AdminFolders from "./admin/AdminFolders.svelte";
   import AdminServer from "./admin/AdminServer.svelte";
@@ -21,6 +22,7 @@
     responses = new AdminResponses(),
     transformPresets = [],
     search = null,
+    tunnel = null,
   }: {
     view: SettingsViewState;
     /** The Server whose Remap rules the dialog edits (the web app's own). */
@@ -35,6 +37,8 @@
     transformPresets?: TransformPresetChoice[];
     /** The search window's model, for the "Search locally" section: its view and the way to send it events (the sidebar's own). */
     search?: { view: ViewState; send: (e: ModelEvent) => void } | null;
+    /** The Tunnel's state, for the Admin's Server category. */
+    tunnel?: TunnelWatch | null;
   } = $props();
   setContext(ADMIN_RESPONSES, { subscribe: (listener: Parameters<AdminResponses["subscribe"]>[0]) => responses.subscribe(listener) });
 
@@ -317,7 +321,7 @@
     {/if}
 
     {#if has("Admin") && view.admin}
-      <AdminServer admin={view.admin} {send} />
+      <AdminServer admin={view.admin} {send} {tunnel} />
     {/if}
 
     {#if has("ServerDatabases") && view.admin}

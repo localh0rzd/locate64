@@ -65,6 +65,7 @@ pub(crate) fn log_stored(
     cloudflare_access: &Option<crate::CloudflareAccessSettings>,
     header_auth: &crate::HeaderAuth,
     trusted_proxies: &crate::TrustedProxies,
+    tunnel_on: bool,
     store: &crate::store::Store,
 ) -> Result<(), crate::StartError> {
     let store_error = |e: crate::store::StoreError| crate::StartError::Store(e.0);
@@ -120,6 +121,11 @@ pub(crate) fn log_stored(
         "Authentication: Guest access {}",
         if guest { "on" } else { "off" }
     );
+    if tunnel_on && store.public_url().map_err(store_error)?.is_none() {
+        tracing::warn!(
+            "warning: the Tunnel is on but the Public URL is not set, so links copied from the web UI would not work from outside; set LOCATE64_PUBLIC_URL or the Public URL in Settings",
+        );
+    }
     for db in &databases {
         tracing::info!(
             "Update schedule for {}: {}",

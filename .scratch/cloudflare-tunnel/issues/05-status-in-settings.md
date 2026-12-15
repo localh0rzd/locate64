@@ -4,9 +4,9 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The endpoint gives the state, the last error, the next retry and whether Cloudflare Access is on; never the token; 403 for other Users and 401 for the Guest
-- [ ] Settings shows each state in plain words, in English and German, and follows changes without a reload
-- [ ] With the Tunnel off it says how to turn it on, with a pointer to the docs
-- [ ] With the Tunnel on and no Public URL, Settings and the start-up log warn, since copied links would not work from outside
+- [x] The endpoint gives the state, the last error, the next retry and whether Cloudflare Access is on; never the token; 403 for other Users and 401 for the Guest
+- [x] Settings shows each state in plain words, in English and German, and follows changes without a reload
+- [x] With the Tunnel off it says how to turn it on, with a pointer to the docs
+- [x] With the Tunnel on and no Public URL, Settings and the start-up log warn, since copied links would not work from outside

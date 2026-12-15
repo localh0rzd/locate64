@@ -7,6 +7,7 @@ import Settings from "../src/components/Settings.svelte";
 import { AdminResponses } from "../src/lib/admin-responses";
 import type { TransformPresetChoice } from "../src/lib/types";
 import { setLanguage } from "../src/lib/i18n.svelte";
+import type { TunnelWatch } from "../src/lib/tunnel.svelte";
 import { buildSettingsPlatform } from "../src/lib/platform";
 import { SettingsHost } from "../src/lib/settings-host";
 import { LocalState } from "../src/lib/storage";
@@ -64,6 +65,8 @@ export interface OpenOptions {
   route?: Route;
   /** The category to open on (the model's own `SettingsOpened`); the first one by default. */
   category?: SettingsCategory;
+  /** What the Admin's Tunnel part shows (the app's own `TunnelWatch`). */
+  tunnel?: TunnelWatch;
   /** Timers for the progress polling; the default is the browser's. */
   timers?: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (h: unknown) => void };
 }
@@ -116,7 +119,7 @@ export async function openSettings(options: OpenOptions) {
   if (options.category) host.send({ SettingsOpened: { category: options.category } });
   const back = vi.fn();
   const transformPresets: TransformPresetChoice[] = JSON.parse(wasm.transformPresets());
-  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets });
+  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets, tunnel: options.tunnel });
   rerender = result.rerender as any;
   stops.push(() => {
     alive = false;

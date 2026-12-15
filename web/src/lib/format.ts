@@ -5,6 +5,11 @@ export function formatDate(language: Language, unixSeconds: number): string {
   return new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(new Date(unixSeconds * 1000));
 }
 
+/** The time of day of a Unix-seconds time, in the browser's own time zone and the page language. */
+export function formatTime(language: Language, unixSeconds: number): string {
+  return new Intl.DateTimeFormat(language, { timeStyle: "medium" }).format(new Date(unixSeconds * 1000));
+}
+
 /** The short date of a phone row. */
 export function formatDay(language: Language, unixSeconds: number): string {
   return new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(new Date(unixSeconds * 1000));

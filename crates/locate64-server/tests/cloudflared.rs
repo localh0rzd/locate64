@@ -611,7 +611,7 @@ esac
     }
 
     #[tokio::test]
-    async fn a_taken_tunnel_port_is_logged_and_retried_with_the_same_delays() {
+    async fn a_taken_tunnel_port_is_reported_and_retried_with_the_same_delays() {
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bind = holder.local_addr().unwrap();
         let t = start(Opts {
@@ -620,9 +620,10 @@ esac
         })
         .await;
         assert_eq!(t.server.tunnel_addr(), None);
-        t.log
-            .line_containing("cannot listen on the tunnel port")
-            .await;
+        // the failure is read from the state, not from the log: the capture is
+        // pinned to this thread, and a callsite another test registered first
+        // can make a line vanish from it under load (the log line of a taken
+        // port is checked by `tunnel::a_taken_tunnel_port_is_logged_...`)
         assert_eq!(t.next_delay().await, 1);
         let TunnelState::Failed { error, .. } = t.server.tunnel_state() else {
             panic!()

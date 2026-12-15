@@ -837,6 +837,7 @@ impl Server {
             &options.cloudflare_access,
             &options.header_auth,
             &options.trusted_proxies,
+            options.tunnel.enabled(),
             &store,
         )?;
         let setup_token = if store
@@ -946,6 +947,7 @@ impl Server {
             // (a failure is logged and tried again by the supervisor)
             let _ = supervisor.listen().await;
             let waiting = !state.store.admin_has_password().unwrap_or(false);
+            // no event: nobody is connected before the Server has started
             state.tunnel_status.set(if waiting {
                 TunnelState::WaitingForAdminPassword
             } else {

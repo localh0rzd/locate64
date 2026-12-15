@@ -734,6 +734,20 @@ impl From<FilterError> for ApiError {
 }
 
 impl AppState {
+    /// Sets what the Tunnel is doing and tells the Admins when it changed.
+    pub(crate) fn set_tunnel_state(&self, state: crate::cloudflared::TunnelState) {
+        if self.tunnel_status.set(state) {
+            self.config_changed(ConfigPart::Tunnel, None, Audience::Admins);
+        }
+    }
+
+    /// `connected` or `connecting` while cloudflared runs (see `TunnelStatus`).
+    pub(crate) fn set_tunnel_running(&self, connected: bool) {
+        if self.tunnel_status.set_if_running(connected) {
+            self.config_changed(ConfigPart::Tunnel, None, Audience::Admins);
+        }
+    }
+
     /// Tells the connected clients that `part` of the state changed.
     pub(crate) fn config_changed(
         &self,
@@ -940,6 +954,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/server-info", get(server_info))
         .route("/api/v1/admin/metrics", get(metrics))
+        .route("/api/v1/admin/tunnel", get(tunnel_status))
         .fallback(web_app_or_not_found)
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
@@ -1957,6 +1972,27 @@ async fn effective_rules_of_viewer(
     .await
     .map_err(|_| ApiError::internal())?
     .map(Json)
+}
+
+/// What the Tunnel is doing (spec "Status"): the state, the last error and
+/// the next try of a failure, and whether Cloudflare Access is on. Never the
+/// token.
+async fn tunnel_status(State(app): Shared, _admin: AdminUser) -> Json<Value> {
+    let state = app.tunnel_status.get();
+    let (error, retry_at) = match &state {
+        crate::cloudflared::TunnelState::Failed { error, retry_at } => {
+            (Value::from(error.as_str()), json!(retry_at))
+        }
+        _ => (Value::Null, Value::Null),
+    };
+    // Cloudflare Access settings without a token do nothing
+    let access = app.cloudflare_access().is_some() && state != crate::cloudflared::TunnelState::Off;
+    Json(json!({
+        "state": state.name(),
+        "error": error,
+        "retry_at": retry_at,
+        "cloudflare_access": access,
+    }))
 }
 
 /// Server counters for the Admin: the Rule-set view cache's and the Export

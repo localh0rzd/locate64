@@ -8,6 +8,7 @@
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
   import { configChangedPart, settingsEventFor } from "./lib/server-events";
+  import { TunnelWatch } from "./lib/tunnel.svelte";
   import { showCopyToast } from "./lib/toast.svelte";
   import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
@@ -50,6 +51,9 @@
   let host = $state.raw<Host | null>(null);
   // The Server's Public URL for the Hit links Copy link copies; read at boot and again when the Server says settings changed.
   const publicUrl = new PublicUrlCache(doFetch, base);
+  /** The Tunnel's state, read for the Admin only; the event stream says when it changed. */
+  const tunnel = new TunnelWatch(doFetch, base);
+  const watchTunnel = (isAdmin: boolean) => (isAdmin ? void tunnel.refresh() : tunnel.clear());
   let settingsHost = $state.raw<SettingsHost | null>(null);
   const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
@@ -208,6 +212,7 @@
     own = local.as(session.viewer);
     transformPresets = presets;
     admin = session.admin;
+    watchTunnel(admin);
     notice = null;
     host = new Host(
       model,
@@ -218,7 +223,10 @@
         contentPermission: platform.content_permission,
         databases: session.sources.map((s) => s.id),
         publicUrl: () => publicUrl.current(),
-        onEventsReopened: () => void publicUrl.refresh(),
+        onEventsReopened() {
+          void publicUrl.refresh();
+          if (admin) void tunnel.refresh();
+        },
         clipboard: { copy: (text) => copyText(text).then((ok) => (showCopyToast(ok), ok)) },
         download(url, filename) {
           const a = document.createElement("a");
@@ -255,6 +263,7 @@
         },
         onAdminChanged(now) {
           admin = now;
+          watchTunnel(now);
           settingsHost?.send({ ServerAdminChanged: { server, admin: now } });
         },
         onSignedOut: signedOut,
@@ -279,6 +288,7 @@
         local: localFor(base, session.username, platform.time_zone, doFetch),
         onServerEvent(name, data, now) {
           if (configChangedPart(name, data) === "settings") void publicUrl.refresh();
+          if (admin) void tunnel.onServerEvent(name, data);
           const event = settingsEventFor(name, data, server, now);
           if (event) settingsHost?.send(event);
         },
@@ -452,6 +462,7 @@
       ondismiss={() => (notice = null)}
       responses={adminResponses}
       {transformPresets}
+      {tunnel}
       search={{ view, send: (e) => host?.send(e) }}
     />
   {/if}

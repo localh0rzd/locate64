@@ -35,6 +35,7 @@ mod startup_summary;
 mod streaming;
 mod thumbnail;
 mod tunnel;
+mod tunnel_status;
 mod updates;
 mod walking_skeleton;
 mod web_app;

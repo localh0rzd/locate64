@@ -272,6 +272,30 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       expect(notices).toContain("admin-lost");
     });
 
+    it("shows the Admin the Tunnel's state in Settings, Server, and follows the event stream without a reload", async () => {
+      let tunnel = "connecting";
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.endsWith("api/v1/user")) return new Response(JSON.stringify({ username: "u", is_admin: true }), { status: 200 });
+        if (url.endsWith("api/v1/admin/tunnel"))
+          return new Response(JSON.stringify({ state: tunnel, error: null, retry_at: null, cloudflare_access: false }), { status: 200 });
+        return api(url);
+      });
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
+      const nav = async () => within(await screen.findByRole("navigation", { name: "Settings categories" }));
+      await waitFor(async () => expect((await nav()).getByRole("button", { name: "Server" })).toBeTruthy());
+      await fireEvent.click((await nav()).getByRole("button", { name: "Server" }));
+      const part = () => screen.getByRole("region", { name: "Tunnel" });
+      await waitFor(() => expect(part().textContent).toContain("Connecting to Cloudflare"));
+      tunnel = "connected";
+      FakeEventSource.all.find((s) => !s.closed)!.listeners.get("config_changed")!({ data: JSON.stringify({ part: "tunnel" }) });
+      await waitFor(() => expect(part().textContent).toContain("Connected. This Server"));
+    });
+
     it("opens Account from the User menu on the Account category", async () => {
       await boot();
       await fireEvent.click(screen.getByRole("button", { name: /Account/ }));

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDate, highlight } from "../src/lib/format";
+import { formatDate, formatTime, highlight } from "../src/lib/format";
 import { catalogs, render, text } from "../src/lib/messages";
 
 describe("messages", () => {
@@ -78,5 +78,13 @@ describe("the model's Update value messages", () => {
     expect(text("en", "update-value-duration", { seconds: 42 })).toBe("42 s");
     expect(text("en", "update-value-duration", { seconds: 185 })).toBe("3 min 05 s");
     expect(text("en", "update-value-approx-duration", { seconds: 3720 })).toBe("≈1 h 02 min");
+  });
+});
+
+describe("formatTime", () => {
+  it("writes the time of day in the page language", () => {
+    const secs = new Date(2026, 11, 15, 14, 3, 5).getTime() / 1000;
+    expect(formatTime("en", secs)).toMatch(/^2:03:05\sPM$/);
+    expect(formatTime("de", secs)).toBe("14:03:05");
   });
 });
