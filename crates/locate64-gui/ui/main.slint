@@ -2075,6 +2075,10 @@ export component MainWindow inherits Window {
                     font-size: Type.caption;
                     color: Pal.muted;
                     vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    if root.status-summary != "" : Tooltip { text: @markdown("\{root.status-summary}"); }
                 }
                 if root.busy : Path {
                     // A spinner: three quarters of a ring, turning once every 800 ms.
@@ -2095,7 +2099,7 @@ export component MainWindow inherits Window {
                         sweep: true;
                     }
                 }
-                if root.streaming : Text { text: root.status-streaming; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
+                if root.streaming : Text { text: root.status-streaming; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; overflow: elide; min-width: 0px; }
                 if root.streaming : Rectangle {
                     width: 64px;
                     KeyButton {

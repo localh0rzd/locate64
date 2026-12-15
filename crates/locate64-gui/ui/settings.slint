@@ -427,7 +427,9 @@ component UpdateControls inherits VerticalLayout {
             font-size: Type.caption;
             color: Pal.muted;
             overflow: elide;
+            min-width: 0px;
             horizontal-stretch: 1;
+            if root.update-line != "" : Tooltip { text: @markdown("\{root.update-line}"); }
         }
     }
     if root.fields.length > 0 : Rectangle {
@@ -441,7 +443,16 @@ component UpdateControls inherits VerticalLayout {
             for f in root.fields : HorizontalLayout {
                 spacing: Spacing.m;
                 Text { text: f.label; min-width: 110px; max-width: 110px; font-size: Type.caption; color: Pal.muted; vertical-alignment: top; }
-                Text { text: f.value; font-size: Type.caption; wrap: word-wrap; horizontal-stretch: 1; }
+                // one line whatever the path, so progress never resizes the window; the full text is the tooltip
+                Text {
+                    text: f.value;
+                    font-size: Type.caption;
+                    overflow: elide;
+                    wrap: no-wrap;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    if f.value != "" : Tooltip { text: @markdown("\{f.value}"); }
+                }
             }
         }
     }
@@ -616,7 +627,7 @@ export component SignInLinkDialog inherits Window {
                 close-button := Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
             }
             // Its own line, always laid out, so Copy and Close never move when it appears.
-            copy-line := Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; }
+            copy-line := Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; overflow: elide; min-width: 0px; }
         }
     }
 }
@@ -711,8 +722,8 @@ export component SessionsDialog inherits Window {
                     for line[i] in root.lines : VerticalLayout {
                         spacing: Spacing.xs;
                         padding-top: line.kind == CredKind.heading ? Spacing.s : 0px;
-                        if line.kind == CredKind.heading : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
-                        if line.kind == CredKind.note : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
+                        if line.kind == CredKind.heading : Text { text: line.text; font-size: Type.caption; color: Pal.muted; overflow: elide; min-width: 0px; }
+                        if line.kind == CredKind.note : Text { text: line.text; font-size: Type.caption; color: Pal.muted; overflow: elide; min-width: 0px; }
                         if line.kind == CredKind.token || line.kind == CredKind.session : ListRow {
                             HorizontalLayout {
                                 spacing: Spacing.s;
@@ -1405,7 +1416,7 @@ export component FolderWizardDialog inherits Window {
                                 Button { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
                             }
                             if root.add-error != "" : Text { text: root.add-error; color: Pal.error; wrap: word-wrap; }
-                            if root.sample-note != "" : Text { text: root.sample-note; font-size: Type.caption; color: Pal.muted; }
+                            if root.sample-note != "" : Text { text: root.sample-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                             for s in root.sample : Text { text: s; font-size: Type.caption; color: Pal.muted; overflow: elide; }
                             if root.skip-server-error != "" : Text { text: root.skip-server-error; color: Pal.error; wrap: word-wrap; }
                         }
@@ -2182,8 +2193,17 @@ export component SettingsWindow inherits Window {
                     if line.kind == AdminKind.database : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;
-                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; }
-                            Text { text: line.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; overflow: elide; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
+                            Text {
+                                text: line.note;
+                                font-size: Type.caption;
+                                color: Pal.muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                min-width: 0px;
+                                if line.note != "" : Tooltip { text: @markdown("\{line.note}"); }
+                            }
                             Button { text: "Edit"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.edit, ""); } }
                             MoreSlot {
                                 MoreButton {
@@ -2245,7 +2265,7 @@ export component SettingsWindow inherits Window {
                         alignment: start;
                         Button { text: "New Database"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.new-database, ""); } }
                     }
-                    if line.kind == AdminKind.form-header : Text { text: line.text; font-weight: Type.strong-weight; }
+                    if line.kind == AdminKind.form-header : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; min-width: 0px; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
                     if line.kind == AdminKind.form-name : VerticalLayout {
                         spacing: Spacing.xs;
                         HorizontalLayout {
@@ -2528,8 +2548,8 @@ export component SettingsWindow inherits Window {
                     if line.kind == AccessKind.preview-node : HorizontalLayout {
                         spacing: Spacing.s;
                         padding-left: Spacing.m + line.depth * Spacing.m;
-                        Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                        Text { text: line.status; font-size: Type.caption; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; }
+                        Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
+                        Text { text: line.status; font-size: Type.caption; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; overflow: elide; if line.status != "" : Tooltip { text: @markdown("\{line.status}"); } }
                     }
                 }
             }
@@ -2635,7 +2655,7 @@ export component SettingsWindow inherits Window {
                     for m in root.mounts : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;
-                            Text { text: m.mount; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            Text { text: m.mount; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; if m.mount != "" : Tooltip { text: @markdown("\{m.mount}"); } }
                             Text { text: m.limit; vertical-alignment: center; }
                             Button { text: "Remove"; clicked => { root.mount-removed(m.mount); } }
                         }
