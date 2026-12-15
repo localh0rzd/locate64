@@ -1160,3 +1160,40 @@ fn each_root_reports_its_start_and_finish_with_entries_and_elapsed_time_on_the_c
     );
     assert_eq!(events.len(), 2);
 }
+
+/// The scan runs on the Update's own threads, never on rayon's global pool:
+/// a scan held up by slow storage must not starve the searches that run on
+/// the global pool meanwhile.
+#[test]
+fn the_scan_runs_on_the_updates_own_threads_not_the_global_pool() {
+    use locate64_core::{RootProgress, UpdateOptions, update_with};
+    use std::sync::Mutex;
+    let s = setup();
+    fs::create_dir(s.tree.path().join("sub")).unwrap();
+    fs::write(s.tree.path().join("sub/a.txt"), "a").unwrap();
+    let config = Config::parse(&toml_for(s.tree.path(), None, &[], true)).unwrap();
+    let names = Mutex::new(Vec::new());
+    let sink = |p: RootProgress<'_>| {
+        if let RootProgress::Started { .. } = p {
+            names
+                .lock()
+                .unwrap()
+                .push(std::thread::current().name().map(str::to_string));
+        }
+    };
+    update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().roots(&sink),
+    )
+    .unwrap();
+    let names = names.into_inner().unwrap();
+    assert!(!names.is_empty());
+    for name in names {
+        assert!(
+            name.as_deref()
+                .is_some_and(|n| n.starts_with("locate64-update")),
+            "scanned on {name:?}"
+        );
+    }
+}

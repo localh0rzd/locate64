@@ -321,7 +321,7 @@ pub fn update_with(
     if let Some(hook) = options.locked {
         hook();
     }
-    let result = update_locked(db, data_dir, options);
+    let result = on_own_threads(|| update_locked(db, data_dir, options));
     if let Some(hook) = options.finished {
         hook();
     }
@@ -333,6 +333,22 @@ const LOCK_RETRIES: u32 = 10;
 
 /// The pause between two tries of a busy lock.
 const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Runs `work` (the scan and the Index build) on a thread pool of this Update
+/// alone, not on rayon's global pool. The scan queues a task per directory and
+/// its threads can sit in slow I/O for minutes; on the global pool they would
+/// keep every worker busy, and a search (which runs its chunks there) would
+/// wait for the scan to end before it even starts, deaf to its cancellation.
+/// Falls back to the current pool if no thread can be started.
+fn on_own_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("locate64-update-{i}"))
+        .build()
+    {
+        Ok(pool) => pool.install(work),
+        Err(_) => work(),
+    }
+}
 
 /// The body of an Update, with the Database lock held by the caller.
 fn update_locked(
