@@ -179,8 +179,10 @@ web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]
 
 A Hit at `/media/Holiday pics/beach #1.jpg` then carries the `web_link`
 `https://files.example.net/media/Holiday%20pics/beach%20%231.jpg`. Each
-segment after the prefix is percent-encoded. (The Server's test suite loads
-exactly this line and checks that address.)
+segment after the prefix is percent-encoded. The same Hit also carries the
+`web_folder_link`
+`https://files.example.net/media/Holiday%20pics/`, the address of its folder.
+(The Server's test suite loads exactly this line and checks both addresses.)
 
 - **The Admin's links** apply to everyone, the Guest included. Set them in
   the seed file (no environment variable; see the note under
@@ -202,6 +204,17 @@ exactly this line and checks that address.)
   or a Synced index): the rules are not exported, only the Server adds links.
 - Changing a link shows in the next search; Hits of an earlier search,
   including its later pages, keep their old address.
+
+### Web folder links
+
+A Hit with a Web link usually also has a **Web folder link**: the address of the folder that holds it, or of the Hit itself when it is a folder. Right after "Open in browser" and "Copy web link", the row menu and the Action bar (in the desktop app and the web app) and the Preview (in the web app) offer:
+
+- **Open web folder in browser** (Ctrl+Shift+O, Cmd+Shift+O on macOS) when exactly one Hit is selected and it has one.
+- **Copy web folder link** (Ctrl+Shift+K, Cmd+Shift+K on macOS) when every selected Hit has one; it copies one line per distinct folder, in list order, so several Hits in one folder give one line.
+
+In the web app the two keys stay the browser's while the action is not offered.
+
+A folder gives its own address; a file or a symlink (even one pointing to a folder) gives the address of the folder it lies in. The address always ends in `/`. A Hit without a Web link has no Web folder link. Neither has the one case left over: a file whose Published path is exactly a link's prefix (a link with the prefix `/media/report.pdf`, say). Its folder, `/media`, lies outside that link, so the file gets a Web folder link only if another link covers `/media`; otherwise `web_folder_link` is absent and the two actions are not offered.
 
 ## Logging
 

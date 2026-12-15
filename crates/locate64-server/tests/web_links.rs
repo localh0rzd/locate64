@@ -182,6 +182,17 @@ impl Harness {
 
     /// The Hits of a search for `query`, paged or streamed, as `(path, web_link)`.
     async fn search(&self, token: Option<&str>, query: &str, stream: bool) -> Vec<(String, Value)> {
+        self.search_field(token, query, stream, "web_link").await
+    }
+
+    /// Like [`Self::search`], reading the Hit field `field`.
+    async fn search_field(
+        &self,
+        token: Option<&str>,
+        query: &str,
+        stream: bool,
+        field: &str,
+    ) -> Vec<(String, Value)> {
         let mut r = self
             .http
             .post(format!("{}/api/v1/search", self.base))
@@ -209,7 +220,7 @@ impl Harness {
             .map(|h| {
                 (
                     h["path"].as_str().unwrap().to_string(),
-                    h.get("web_link").cloned().unwrap_or(Value::Null),
+                    h.get(field).cloned().unwrap_or(Value::Null),
                 )
             })
             .collect();
@@ -683,6 +694,10 @@ async fn hits_on_a_later_page_carry_their_link() {
             hit["web_link"],
             json!(format!("https://files.example.net/media/{name}"))
         );
+        assert_eq!(
+            hit["web_folder_link"],
+            json!("https://files.example.net/media/")
+        );
     }
 }
 
@@ -823,4 +838,83 @@ async fn the_documented_copyparty_example_links_a_hit() {
             json!("https://files.example.net/media/Holiday%20pics/beach%20%231.jpg")
         )]
     );
+    // the Web folder link the docs show for the same Hit
+    let folder = "https://files.example.net/media/Holiday%20pics/";
+    for url in [
+        folder,
+        "https://files.example.net/media/Holiday%20pics/beach%20%231.jpg",
+    ] {
+        assert!(
+            docs.contains(&format!("`{url}`")),
+            "docs/deployment.md no longer shows {url}"
+        );
+    }
+    let folders = h
+        .search_field(Some(&h.admin), "beach", false, "web_folder_link")
+        .await;
+    assert_eq!(
+        folders,
+        vec![(
+            "/media/Holiday pics/beach #1.jpg".to_string(),
+            json!(folder)
+        )]
+    );
+}
+
+#[tokio::test]
+async fn hits_carry_their_web_folder_link_in_paged_and_streaming_search() {
+    let links = vec![link("/m", "https://files.example.net/media")];
+    let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for stream in [false, true] {
+        let h = start(
+            state.path(),
+            seed(fixtures.path(), Some(links.clone())),
+            stream,
+        )
+        .await;
+        let hits = h
+            .search_field(Some(&h.admin), "txt", stream, "web_folder_link")
+            .await;
+        assert_eq!(
+            hits,
+            vec![
+                (
+                    "/m/my file #1.txt".to_string(),
+                    json!("https://files.example.net/media/")
+                ),
+                (
+                    "/m/plain.txt".to_string(),
+                    json!("https://files.example.net/media/")
+                ),
+                ("/other/x.txt".to_string(), Value::Null),
+            ],
+            "stream = {stream}"
+        );
+        // a directory at the prefix is its own folder
+        let dirs = h
+            .search_field(Some(&h.admin), "m", stream, "web_folder_link")
+            .await;
+        let at_prefix = dirs.iter().find(|(p, _)| p == "/m").expect("/m is a Hit");
+        assert_eq!(
+            at_prefix.1,
+            json!("https://files.example.net/media/"),
+            "stream = {stream}"
+        );
+        // a User with `metadata` only has it too, and an own rule wins
+        let kid = h
+            .search_field(Some(&h.kid), "plain", stream, "web_folder_link")
+            .await;
+        assert_eq!(kid[0].1, json!("https://files.example.net/media/"));
+        h.put_own(
+            Some(&h.kid),
+            json!([{"prefix": "/m", "url": "https://mine.example/m"}]),
+        )
+        .await;
+        let kid = h
+            .search_field(Some(&h.kid), "plain", stream, "web_folder_link")
+            .await;
+        assert_eq!(kid[0].1, json!("https://mine.example/m/"));
+        h.put_own(Some(&h.kid), json!([])).await;
+        h.server.shutdown().await;
+    }
 }

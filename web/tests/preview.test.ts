@@ -193,4 +193,26 @@ describe("the Preview's actions", () => {
     await waitFor(() => expect(container.querySelector(".preview-web-link")).not.toBeNull());
     expect(screen.queryByRole("button", { name: /Copy web link/ })).toBeNull();
   });
+
+  it("offers the Web folder link buttons as the model's actions, only for a Hit with the field", async () => {
+    const actions = [
+      { action: "OpenWebFolderLink", enabled: true },
+      { action: "CopyWebFolderLink", enabled: true },
+    ];
+    const withFolder = { ...row, has_web_folder_link: true } as unknown as Row;
+    const sent: unknown[] = [];
+    const view = { preview_target: withFolder, preview_lock: null, actions, preview_width: 360, phone: false } as unknown as ViewState;
+    const { container } = render(Preview, { view, send: (e: unknown) => void sent.push(e), load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(container.querySelector(".preview-web-folder-link")).not.toBeNull());
+    screen.getByRole("button", { name: /Open web folder/ }).click();
+    screen.getByRole("button", { name: /Copy web folder link/ }).click();
+    expect(sent).toEqual([{ ActionInvoked: "OpenWebFolderLink" }, { ActionInvoked: "CopyWebFolderLink" }]);
+    cleanup();
+
+    const plain = { preview_target: row, preview_lock: null, actions, preview_width: 360, phone: false } as unknown as ViewState;
+    const again = render(Preview, { view: plain, send: () => {}, load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(again.container.querySelector("a[download]")).not.toBeNull());
+    expect(again.container.querySelector(".preview-web-folder-link")).toBeNull();
+    expect(again.container.querySelector(".preview-copy-web-folder-link")).toBeNull();
+  });
 });

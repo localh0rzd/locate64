@@ -14,4 +14,5 @@ An Admin wants to send people from a Hit to a web file server (copyparty, say) t
 - The Server gains a `web_links` store (owner: the Admin or a User), Admin and own-links endpoints, and resolution in search, paged search and Streaming mode.
 - `HitJson` / `WireHit` gain an optional `web_link`; old clients ignore it, new clients treat a missing one as "none".
 - Local Hits (a local Index, a Synced index) have no Web link: the rules are not exported.
+- The Web folder link (`web_folder_link`, 2026-12-15) follows the same rule: the Server resolves the folder's own Published path rather than letting clients trim the file's address, which would go wrong for a Hit at a rule's prefix.
 - Changing a link changes the next search's Hits; Hits already on screen keep their old address until searched again.

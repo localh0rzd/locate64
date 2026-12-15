@@ -462,6 +462,12 @@ pub enum Action {
     /// Copy the Web links of the selected Hits. Present only when every
     /// selected Hit has one.
     CopyWebLink,
+    /// Open the Web folder link of the one selected Hit (the link to the
+    /// folder holding it). Present only when that Hit has one.
+    OpenWebFolderLink,
+    /// Copy the distinct Web folder links of the selected Hits. Present only
+    /// when every selected Hit has one.
+    CopyWebFolderLink,
     /// "Add a web link for me…" on a folder: a User's own Web link, prefilled
     /// with the folder's Published path. In the context menu only.
     AddWebLink,
@@ -1762,6 +1768,8 @@ pub struct Row {
     pub source_name: Arc<str>,
     /// Whether the Hit has a Web link (the globe marker, the actions).
     pub has_web_link: bool,
+    /// The Hit has a Web folder link.
+    pub has_web_folder_link: bool,
     /// Whether the viewer may see the Hit's content (Preview, Download). False
     /// for a Server Hit when the web viewer holds no `content` Permission, or
     /// when the Server refused this Hit's content (`ContentRefused`); a local
@@ -4024,6 +4032,7 @@ impl SearchWindow {
                 path_ranges,
                 source_name: state.column_name.clone(),
                 has_web_link: hit.web_link().is_some(),
+                has_web_folder_link: hit.web_folder_link().is_some(),
                 content_allowed: self.content_allowed(&state.source, hit),
                 selected: self.is_selected_hit(pos, i),
             },
@@ -4088,6 +4097,21 @@ impl SearchWindow {
                 reachable,
             )
         })
+    }
+
+    /// The distinct Web folder links of the selected Hits that have one, in
+    /// display order.
+    fn web_folder_links_of(&self, picks: &[Pick]) -> Vec<String> {
+        let mut links: Vec<String> = Vec::new();
+        for link in picks
+            .iter()
+            .filter_map(|&p| self.pick(p).1.web_folder_link())
+        {
+            if !links.iter().any(|l| l == link) {
+                links.push(link.to_string());
+            }
+        }
+        links
     }
 
     /// The Web links of the selected Hits that have one, in display order.
@@ -4491,13 +4515,21 @@ impl SearchWindow {
                 .iter()
                 .all(|p| state_of(p).source.kind == SourceKind::Server))
         .then_some(Action::CopyLink);
-        let has_web_link = |p: &Pick| self.pick(*p).1.web_link().is_some();
-        let open_web_link =
-            (picks.len() == 1 && has_web_link(&picks[0])).then_some(Action::OpenWebLink);
-        let copy_web_link = picks
-            .iter()
-            .all(has_web_link)
-            .then_some(Action::CopyWebLink);
+        // Open: exactly one selected Hit has the link; Copy: every one has it.
+        let link_actions = |link: fn(&Hit) -> Option<&str>, open, copy| {
+            let has = |p: &Pick| link(self.pick(*p).1).is_some();
+            (
+                (picks.len() == 1 && has(&picks[0])).then_some(open),
+                picks.iter().all(has).then_some(copy),
+            )
+        };
+        let (open_web_link, copy_web_link) =
+            link_actions(Hit::web_link, Action::OpenWebLink, Action::CopyWebLink);
+        let (open_web_folder_link, copy_web_folder_link) = link_actions(
+            Hit::web_folder_link,
+            Action::OpenWebFolderLink,
+            Action::CopyWebFolderLink,
+        );
         let add_web_link = match picks {
             [p] => {
                 let (state, hit) = self.pick(*p);
@@ -4514,6 +4546,8 @@ impl SearchWindow {
             .chain(copy_hit_link)
             .chain(open_web_link)
             .chain(copy_web_link)
+            .chain(open_web_folder_link)
+            .chain(copy_web_folder_link)
             .chain(add_web_link)
             .chain(shell_menu)
             .map(|action| {
@@ -4662,6 +4696,12 @@ impl SearchWindow {
             },
             Action::CopyWebLink => SearchWindowCommand::CopyToClipboard {
                 text: self.web_links_of(&picks).join("\n"),
+            },
+            Action::OpenWebFolderLink => SearchWindowCommand::OpenUrl {
+                url: self.web_folder_links_of(&picks).remove(0),
+            },
+            Action::CopyWebFolderLink => SearchWindowCommand::CopyToClipboard {
+                text: self.web_folder_links_of(&picks).join("\n"),
             },
             Action::AddWebLink => SearchWindowCommand::AddWebLink {
                 server: targets[0].server.clone().expect("a Server folder"),
@@ -5164,11 +5204,30 @@ impl SearchWindow {
                     'c' | 'a' if results => Some(KeyAction::Shortcut(c)),
                     // Open in browser / Copy web link: only while the selection has one,
                     // so the browser's own Ctrl+O and Ctrl+K stay otherwise.
-                    'o' if results && self.web_link_key_ready(Action::OpenWebLink) => {
-                        Some(KeyAction::Shortcut(c))
+                    'o' if results
+                        && !modifiers.shift
+                        && self.web_link_key_ready(Action::OpenWebLink) =>
+                    {
+                        Some(KeyAction::Invoke(Action::OpenWebLink))
                     }
-                    'k' if results && self.web_link_key_ready(Action::CopyWebLink) => {
-                        Some(KeyAction::Shortcut(c))
+                    'k' if results
+                        && !modifiers.shift
+                        && self.web_link_key_ready(Action::CopyWebLink) =>
+                    {
+                        Some(KeyAction::Invoke(Action::CopyWebLink))
+                    }
+                    // The same keys with Shift: the Web folder link.
+                    'o' if results
+                        && modifiers.shift
+                        && self.web_link_key_ready(Action::OpenWebFolderLink) =>
+                    {
+                        Some(KeyAction::Invoke(Action::OpenWebFolderLink))
+                    }
+                    'k' if results
+                        && modifiers.shift
+                        && self.web_link_key_ready(Action::CopyWebFolderLink) =>
+                    {
+                        Some(KeyAction::Invoke(Action::CopyWebFolderLink))
                     }
                     _ => None,
                 }
@@ -5238,8 +5297,6 @@ impl SearchWindow {
             '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),
             '3' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Thumbnails)),
             'c' => self.invoke(Action::CopyPath),
-            'o' => self.invoke(Action::OpenWebLink),
-            'k' => self.invoke(Action::CopyWebLink),
             'a' => self.handle(SearchWindowEvent::SelectAll),
             _ => {}
         }

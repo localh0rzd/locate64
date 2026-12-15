@@ -373,6 +373,52 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await waitFor(() => expect(copied).toEqual(["/mnt/pics/Beach.jpg"]));
   });
 
+  const folderHit = (name: string, folder: string) => ({
+    database: "media", path: `/pics/${name}`, name, type: "file", flags: {}, size: 2048, mtime: 1_700_000_000,
+    name_match_ranges: [[0, 4]], rank_class: "prefix", web_folder_link: folder,
+  });
+  const folderApi = (hits: unknown[]) => (url: string) =>
+    url.endsWith("api/v1/search")
+      ? new Response(JSON.stringify({ result_id: null, offset: 0, hits, total: hits.length, capped: false }), { status: 200 })
+      : api(url);
+  const rows = () => [...document.querySelectorAll<HTMLElement>(".scroller [role=option]")];
+  async function searchFor(hits: unknown[]) {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", async (url: string) => folderApi(hits)(url));
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fireEvent.input(await screen.findByLabelText("Search files…"), { target: { value: "pic" } });
+    await waitFor(() => expect(rows().length).toBe(hits.length), { timeout: 3000 });
+  }
+
+  it("copies one Web folder link line for two Hits in the same folder, and opens a Web folder link, from the row menu", async () => {
+    const copied: string[] = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => void copied.push(t) } });
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    await searchFor([folderHit("pic1.jpg", "https://files.example/pics/"), folderHit("pic2.jpg", "https://files.example/pics/")]);
+    await fireEvent.click(rows()[0]!);
+    await fireEvent.click(rows()[1]!, { ctrlKey: true });
+    await fireEvent.contextMenu(rows()[1]!);
+    const menu = within(await screen.findByRole("menu"));
+    expect(menu.queryByRole("menuitem", { name: "Open web folder in browser" })).toBeNull(); // Open is for one Hit
+    await fireEvent.click(menu.getByRole("menuitem", { name: "Copy web folder link" }));
+    await waitFor(() => expect(copied).toEqual(["https://files.example/pics/"]));
+    // one Hit: Open web folder in browser
+    await fireEvent.click(rows()[0]!);
+    await fireEvent.contextMenu(rows()[0]!);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Open web folder in browser" }));
+    expect(opened.mock.calls).toEqual([["https://files.example/pics/", "_blank", "noopener"]]);
+  });
+
+  it("leaves Ctrl+Shift+K to the browser with nothing selected, and claims it for a selected Hit with a Web folder link", async () => {
+    await searchFor([folderHit("pic1.jpg", "https://files.example/pics/")]);
+    const ctrlShiftK = { key: "K", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true };
+    // fireEvent returns false when preventDefault was called
+    expect(await fireEvent.keyDown(document.body, ctrlShiftK)).toBe(true);
+    await fireEvent.click(rows()[0]!);
+    expect(await fireEvent.keyDown(rows()[0]!, ctrlShiftK)).toBe(false);
+  });
+
   it("says Couldn't copy when neither navigator.clipboard nor execCommand can copy", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
     vi.stubGlobal("fetch", async (url: string) => searchApi(url));

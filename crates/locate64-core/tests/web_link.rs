@@ -299,3 +299,111 @@ fn the_matching_rule_is_the_one_web_link_uses() {
     assert_eq!(i, 0);
     assert!(matching_web_link_rule("/nowhere", &rules).is_none());
 }
+
+mod folder {
+    use super::{admin, own, wire};
+    use locate64_core::{EntryKind, WireHit, web_folder_link};
+
+    #[test]
+    fn a_file_gives_its_parent_a_folder_itself_a_symlink_its_parent() {
+        let rules = [admin("/media", "https://f.example/m")];
+        let want = |s: &str| Some(s.to_string());
+        assert_eq!(
+            web_folder_link("/media/a/b.txt", EntryKind::File, &rules),
+            want("https://f.example/m/a/")
+        );
+        assert_eq!(
+            web_folder_link("/media/a", EntryKind::Dir, &rules),
+            want("https://f.example/m/a/")
+        );
+        assert_eq!(
+            web_folder_link("/media/a", EntryKind::Link, &rules),
+            want("https://f.example/m/")
+        );
+    }
+
+    #[test]
+    fn one_trailing_slash_never_doubled() {
+        let rules = [admin("/media", "https://f.example/m/")];
+        assert_eq!(
+            web_folder_link("/media/x", EntryKind::File, &rules).as_deref(),
+            Some("https://f.example/m/")
+        );
+        assert_eq!(
+            web_folder_link("/media", EntryKind::Dir, &rules).as_deref(),
+            Some("https://f.example/m/")
+        );
+    }
+
+    #[test]
+    fn a_hit_at_the_prefix_needs_a_rule_covering_its_folder() {
+        let only = [admin("/media", "https://f.example/m")];
+        assert_eq!(web_folder_link("/media", EntryKind::File, &only), None);
+        let both = [
+            admin("/", "https://root.example"),
+            admin("/media", "https://f.example/m"),
+        ];
+        assert_eq!(
+            web_folder_link("/media", EntryKind::File, &both).as_deref(),
+            Some("https://root.example/")
+        );
+    }
+
+    #[test]
+    fn the_folder_of_the_root_is_the_root() {
+        let rules = [admin("/", "https://root.example")];
+        assert_eq!(
+            web_folder_link("/", EntryKind::Dir, &rules).as_deref(),
+            Some("https://root.example/")
+        );
+    }
+
+    #[test]
+    fn encoding_and_own_rules_follow_web_link() {
+        let rules = [
+            admin("/m", "https://a.example"),
+            own("/m", "https://b.example"),
+        ];
+        assert_eq!(
+            web_folder_link("/m/a b/c#.txt", EntryKind::File, &rules).as_deref(),
+            Some("https://b.example/a%20b/")
+        );
+    }
+
+    #[test]
+    fn windows_forms() {
+        let rules = [
+            admin("/C:", "https://c.example"),
+            admin("//host/share", "https://s.example"),
+        ];
+        assert_eq!(
+            web_folder_link("/C:/x", EntryKind::File, &rules).as_deref(),
+            Some("https://c.example/")
+        );
+        assert_eq!(
+            web_folder_link("/C:/x/y", EntryKind::File, &rules).as_deref(),
+            Some("https://c.example/x/")
+        );
+        assert_eq!(
+            web_folder_link("//host/share/x", EntryKind::File, &rules).as_deref(),
+            Some("https://s.example/")
+        );
+        assert_eq!(
+            web_folder_link("//host/share/x/y", EntryKind::Dir, &rules).as_deref(),
+            Some("https://s.example/x/y/")
+        );
+    }
+
+    #[test]
+    fn wire_hit_field() {
+        let h: locate64_core::Hit = serde_json::from_str::<WireHit>(&wire("")).unwrap().into();
+        assert_eq!(h.web_folder_link(), None);
+        let v = serde_json::to_value(h.json_view()).unwrap();
+        assert!(v.get("web_folder_link").is_none());
+        let h = h.with_web_folder_link(Some("https://f.example/".to_string()));
+        let v = serde_json::to_value(h.json_view()).unwrap();
+        assert_eq!(v["web_folder_link"], "https://f.example/");
+        let back: locate64_core::Hit = serde_json::from_value::<WireHit>(v).unwrap().into();
+        assert_eq!(back, h);
+    }
+}

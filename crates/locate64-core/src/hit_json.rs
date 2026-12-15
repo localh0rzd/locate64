@@ -26,6 +26,8 @@ pub struct HitJson<'a> {
     rank_class: RankClass,
     #[serde(skip_serializing_if = "Option::is_none")]
     web_link: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_folder_link: Option<&'a str>,
 }
 
 fn ranges(r: &[Range<usize>]) -> Vec<[usize; 2]> {
@@ -53,6 +55,7 @@ impl Hit {
             folded_name: h.folded_name(),
             rank_class: h.rank_class(),
             web_link: h.web_link(),
+            web_folder_link: h.web_folder_link(),
         }
     }
 }
@@ -81,6 +84,8 @@ pub struct WireHit {
     rank_class: RankClass,
     #[serde(default)]
     web_link: Option<String>,
+    #[serde(default)]
+    web_folder_link: Option<String>,
 }
 
 impl From<WireHit> for Hit {
@@ -118,6 +123,7 @@ impl From<WireHit> for Hit {
             name_ranges,
             path_ranges,
             web_link: w.web_link,
+            web_folder_link: w.web_folder_link,
         };
         Hit::new(entry, folder, extras)
     }

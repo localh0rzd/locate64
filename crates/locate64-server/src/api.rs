@@ -2467,7 +2467,9 @@ impl Prepared {
         hits.into_iter()
             .map(|h| {
                 let link = locate64_core::web_link(h.published_path(), &self.web_rules);
-                h.with_web_link(link)
+                let folder =
+                    locate64_core::web_folder_link(h.published_path(), h.kind(), &self.web_rules);
+                h.with_web_link(link).with_web_folder_link(folder)
             })
             .collect()
     }

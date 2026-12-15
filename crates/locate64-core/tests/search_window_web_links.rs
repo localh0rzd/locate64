@@ -1,5 +1,7 @@
 //! Web links in the search window (web-links/04): the row's `has_web_link`,
-//! "Open in browser", "Copy link" and "Add a web link for me…".
+//! "Open in browser", "Copy link" and "Add a web link for me…"; and Web folder
+//! links (web-folder-links/02): `has_web_folder_link`, "Open web folder in
+//! browser", "Copy web folder link" and their keys.
 use crate::common;
 use common::*;
 use locate64_core::search_window::{
@@ -18,7 +20,8 @@ fn tree() -> Index {
 }
 
 /// A window whose Server Source returns the tree; `/data/a.txt` and
-/// `/data/docs.txt` carry Web links, `/data/b.txt` does not. The local Source
+/// `/data/docs.txt` carry Web links, `/data/b.txt` does not; a.txt and b.txt
+/// carry the same Web folder link, docs.txt none. The local Source
 /// returns the same Hits without links.
 fn window_with(source: Source, platform: Platform) -> SearchWindow {
     let id = SourceId::new("m@a");
@@ -35,7 +38,12 @@ fn window_with(source: Source, platform: Platform) -> SearchWindow {
                 "/data/docs.txt" => Some("https://files.test/data/docs.txt".to_string()),
                 _ => None,
             };
-            h.with_web_link(link)
+            // a.txt and b.txt share a folder; docs.txt has none
+            let folder = match h.published_path() {
+                "/data/a.txt" | "/data/b.txt" => Some("https://files.test/data/".to_string()),
+                _ => None,
+            };
+            h.with_web_link(link).with_web_folder_link(folder)
         })
         .collect();
     let total = hits.len() as u64;
@@ -252,13 +260,7 @@ const CTRL: locate64_core::search_window::Modifiers = locate64_core::search_wind
 };
 
 fn press(w: &mut SearchWindow, c: char) {
-    w.send(Ev::FocusChanged(
-        locate64_core::search_window::Focus::Results,
-    ));
-    w.send(Ev::KeyPressed {
-        key: locate64_core::search_window::Key::Char(c),
-        modifiers: CTRL,
-    });
+    press_with(w, c, CTRL);
 }
 
 #[test]
@@ -299,4 +301,190 @@ fn the_web_link_keys_are_not_claimed_without_a_link() {
     click(&mut w, "m@a", "/data/a.txt");
     assert!(w.claims_key(Key::Char('o'), CTRL));
     assert!(w.claims_key(Key::Char('k'), CTRL));
+}
+
+const CTRL_SHIFT: locate64_core::search_window::Modifiers =
+    locate64_core::search_window::Modifiers {
+        shift: true,
+        ..CTRL
+    };
+
+fn press_with(w: &mut SearchWindow, c: char, modifiers: locate64_core::search_window::Modifiers) {
+    w.send(Ev::FocusChanged(
+        locate64_core::search_window::Focus::Results,
+    ));
+    w.send(Ev::KeyPressed {
+        key: locate64_core::search_window::Key::Char(c),
+        modifiers,
+    });
+}
+
+fn toggle(w: &mut SearchWindow, path: &str) {
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(SourceId::new("m@a"), path),
+        modifier: ClickModifier::Toggle,
+    });
+}
+
+#[test]
+fn a_row_says_whether_its_hit_has_a_web_folder_link() {
+    let w = window();
+    let flag = |source: &str, path: &str| {
+        w.view()
+            .rows
+            .iter()
+            .find(|r| r.source.as_str() == source && r.hit.published_path() == path)
+            .unwrap()
+            .has_web_folder_link
+    };
+    assert!(flag("m@a", "/data/a.txt"));
+    assert!(!flag("m@a", "/data/docs.txt"));
+    assert!(!flag("home", "/data/a.txt"));
+}
+
+#[test]
+fn the_web_folder_actions_follow_the_web_link_ones_and_need_a_folder_link() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/docs.txt");
+    assert!(!actions(&w).contains(&Action::OpenWebFolderLink));
+    assert!(!actions(&w).contains(&Action::CopyWebFolderLink));
+    click(&mut w, "m@a", "/data/a.txt");
+    let v = w.view();
+    for list in [&v.actions, &v.context_menu] {
+        let a: Vec<_> = list.iter().map(|i| i.action).collect();
+        let at = a.iter().position(|x| *x == Action::CopyWebLink).unwrap();
+        assert_eq!(a[at + 1], Action::OpenWebFolderLink);
+        assert_eq!(a[at + 2], Action::CopyWebFolderLink);
+    }
+    click(&mut w, "home", "/data/a.txt");
+    assert!(!actions(&w).contains(&Action::OpenWebFolderLink));
+}
+
+#[test]
+fn several_hits_copy_the_distinct_folder_links_but_open_none() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/b.txt");
+    toggle(&mut w, "/data/a.txt");
+    assert!(!actions(&w).contains(&Action::OpenWebFolderLink));
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::OpenWebFolderLink));
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::ActionInvoked(Action::CopyWebFolderLink));
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyToClipboard {
+            text: "https://files.test/data/".into()
+        }]
+    );
+    // one without a folder link in the selection: no Copy either
+    toggle(&mut w, "/data/docs.txt");
+    assert!(!actions(&w).contains(&Action::CopyWebFolderLink));
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyWebFolderLink));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn open_web_folder_emits_open_url_with_the_folder_link() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt");
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::OpenWebFolderLink));
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::OpenUrl {
+            url: "https://files.test/data/".into()
+        }]
+    );
+}
+
+#[test]
+fn copied_folder_links_follow_the_order_of_the_selected_rows() {
+    // distinct folder links, in the order the selected rows are shown (as Copy web link)
+    let mut w = window();
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 0,
+        hits: tree()
+            .search(&Query::parse("txt").unwrap())
+            .into_iter()
+            .map(|h| {
+                let f = format!("https://files.test{}/", h.published_path());
+                h.with_web_folder_link(Some(f))
+            })
+            .collect(),
+        total: 3,
+        capped: false,
+    });
+    click(&mut w, "m@a", "/data/docs.txt");
+    toggle(&mut w, "/data/a.txt");
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyWebFolderLink));
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyToClipboard {
+            text: "https://files.test/data/a.txt/\nhttps://files.test/data/docs.txt/".into()
+        }]
+    );
+}
+
+#[test]
+fn ctrl_shift_o_and_k_open_and_copy_the_web_folder_link() {
+    use locate64_core::search_window::Key;
+    let mut w = window();
+    click(&mut w, "m@a", "/data/docs.txt");
+    w.send(Ev::FocusChanged(
+        locate64_core::search_window::Focus::Results,
+    ));
+    assert!(!w.claims_key(Key::Char('O'), CTRL_SHIFT));
+    assert!(!w.claims_key(Key::Char('k'), CTRL_SHIFT));
+    w.drain_commands();
+    press_with(&mut w, 'o', CTRL_SHIFT);
+    press_with(&mut w, 'k', CTRL_SHIFT);
+    assert!(w.drain_commands().is_empty());
+    click(&mut w, "m@a", "/data/a.txt");
+    assert!(w.claims_key(Key::Char('o'), CTRL_SHIFT));
+    assert!(w.claims_key(Key::Char('K'), CTRL_SHIFT));
+    w.drain_commands();
+    press_with(&mut w, 'O', CTRL_SHIFT);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::OpenUrl {
+            url: "https://files.test/data/".into()
+        }]
+    );
+    press_with(&mut w, 'k', CTRL_SHIFT);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyToClipboard {
+            text: "https://files.test/data/".into()
+        }]
+    );
+}
+
+#[test]
+fn with_shift_held_ctrl_o_and_k_no_longer_do_the_web_link() {
+    use locate64_core::search_window::Key;
+    // docs.txt has a Web link but no folder link: Ctrl+Shift+O/K do nothing
+    let mut w = window();
+    click(&mut w, "m@a", "/data/docs.txt");
+    w.send(Ev::FocusChanged(
+        locate64_core::search_window::Focus::Results,
+    ));
+    assert!(w.claims_key(Key::Char('o'), CTRL));
+    assert!(!w.claims_key(Key::Char('o'), CTRL_SHIFT));
+    w.drain_commands();
+    press_with(&mut w, 'k', CTRL_SHIFT);
+    assert!(w.drain_commands().is_empty());
+    // a.txt has both: Ctrl+Shift+K copies the folder link, not the file's
+    click(&mut w, "m@a", "/data/a.txt");
+    w.drain_commands();
+    press_with(&mut w, 'k', CTRL_SHIFT);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyToClipboard {
+            text: "https://files.test/data/".into()
+        }]
+    );
 }

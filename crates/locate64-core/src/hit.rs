@@ -38,6 +38,8 @@ pub(crate) struct HitExtras {
     pub(crate) path_ranges: Vec<Range<usize>>,
     /// The viewer's Web link (ADR-0016), set by the Server.
     pub(crate) web_link: Option<String>,
+    /// The Web link of the Hit's folder, set by the Server.
+    pub(crate) web_folder_link: Option<String>,
 }
 
 /// An Entry that matches a Query: the public view every client renders.
@@ -76,6 +78,18 @@ impl Hit {
     /// This Hit with its Web link set (or cleared).
     pub fn with_web_link(mut self, web_link: Option<String>) -> Hit {
         self.extras.web_link = web_link;
+        self
+    }
+
+    /// The Web link of the folder that holds this Hit (the Hit itself for a
+    /// directory), always ending in `/`. Only a Server's Hits have one.
+    pub fn web_folder_link(&self) -> Option<&str> {
+        self.extras.web_folder_link.as_deref()
+    }
+
+    /// This Hit with its Web folder link set (or cleared).
+    pub fn with_web_folder_link(mut self, link: Option<String>) -> Hit {
+        self.extras.web_folder_link = link;
         self
     }
 

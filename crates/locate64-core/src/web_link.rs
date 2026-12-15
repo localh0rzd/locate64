@@ -1,7 +1,7 @@
 //! Web links (ADR-0016): rules from a Published path prefix to a URL, resolved
 //! per Hit by the Server so that no client computes an address itself.
 
-use crate::index::published_subtree_holds;
+use crate::index::{EntryKind, parent_path, published_subtree_holds};
 use crate::link::encode_except;
 use crate::rules::RulePath;
 
@@ -113,4 +113,20 @@ pub fn web_link(published: &str, rules: &[WebLinkRule]) -> Option<String> {
         out.push_str(&encode_except(s, b"-_.!~*'()")); // encodeURIComponent
     }
     Some(out)
+}
+
+/// The Web link of the folder that holds a Hit, ending in `/`: the Hit itself
+/// when `kind` is a directory, otherwise its parent Published path (a symlink
+/// counts as a file). `None` when no rule covers that folder.
+pub fn web_folder_link(published: &str, kind: EntryKind, rules: &[WebLinkRule]) -> Option<String> {
+    let folder = if kind == EntryKind::Dir {
+        published
+    } else {
+        parent_path(published).unwrap_or(published)
+    };
+    let mut link = web_link(folder, rules)?;
+    if !link.ends_with('/') {
+        link.push('/');
+    }
+    Some(link)
 }

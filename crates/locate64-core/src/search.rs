@@ -454,6 +454,7 @@ impl Index {
             name_ranges,
             path_ranges,
             web_link: None,
+            web_folder_link: None,
         };
         Hit::new(self.entry_with_path(i, path), self.folder_totals(i), extras)
     }

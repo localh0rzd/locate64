@@ -77,6 +77,8 @@ export interface Row {
   source_name: string;
   /** The Hit has a Web link (the globe, Open in browser, Copy web link). */
   has_web_link: boolean;
+  /** The Hit has a Web folder link (Open web folder in browser, Copy web folder link). */
+  has_web_folder_link: boolean;
   /** The viewer may see the Hit's content (Preview, Download); false locks its Preview. */
   content_allowed: boolean;
   selected: boolean;

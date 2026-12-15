@@ -176,6 +176,18 @@ mod window {
         .unwrap()
     }
 
+    fn wire_with_links(path: &str, web_link: &str, web_folder_link: Option<&str>) -> WireHit {
+        serde_json::from_value(json!({
+            "database": "media", "path": path, "type": "file",
+            "flags": {"hidden": false, "system": false, "readonly": false, "symlink": false},
+            "size": 1, "folder_size": null, "entry_count": null, "mtime": 0, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [],
+            "folded_name": null, "rank_class": "substring",
+            "web_link": web_link, "web_folder_link": web_folder_link
+        }))
+        .unwrap()
+    }
+
     fn server_window(hits: Vec<WireHit>, query: &str) -> SearchWindow {
         let mut w = SearchWindow::new(
             vec![Source::server("media@srv", SERVER, "media")],
@@ -296,15 +308,7 @@ mod window {
 
     #[test]
     fn a_row_shows_the_globe_only_when_its_hit_has_a_web_link() {
-        let linked: WireHit = serde_json::from_value(json!({
-            "database": "media", "path": "/x/a.txt", "type": "file",
-            "flags": {"hidden": false, "system": false, "readonly": false, "symlink": false},
-            "size": 1, "folder_size": null, "entry_count": null, "mtime": 0, "btime": null,
-            "name_match_ranges": [], "path_match_ranges": [],
-            "folded_name": null, "rank_class": "substring",
-            "web_link": "https://files.example/a.txt"
-        }))
-        .unwrap();
+        let linked = wire_with_links("/x/a.txt", "https://files.example/a.txt", None);
         let w = server_window(vec![linked, wire("/x/b.txt", 1, &[], None)], "a");
         let v = view_of(&w);
         assert!(row_view(&v.rows[0], &v.columns).has_web_link);
@@ -433,6 +437,33 @@ mod window {
         let with = cells.iter().find(|c| c.action == Action::OpenWith).unwrap();
         assert_eq!(with.label, "Open with \u{25b8}");
         assert!(!with.enabled);
+    }
+
+    #[test]
+    fn the_web_folder_actions_are_drawn_after_the_web_link_ones_for_a_hit_with_a_folder_link() {
+        let linked = wire_with_links(
+            "/x/a.txt",
+            "https://files.example/x/a.txt",
+            Some("https://files.example/x/"),
+        );
+        let mut w = server_window(vec![linked], "a");
+        let key = view_of(&w).rows[0].key();
+        w.send(Ev::HitClicked {
+            hit: key,
+            modifier: ClickModifier::Plain,
+        });
+        w.send(Ev::ContextMenuRequested {
+            hit: view_of(&w).rows[0].key(),
+        });
+        let v = view_of(&w);
+        for items in [&v.actions, &v.context_menu] {
+            let labels: Vec<_> = action_cells(items).iter().map(|c| c.label).collect();
+            let at = labels.iter().position(|l| *l == "Copy web link").unwrap();
+            assert_eq!(
+                labels[at + 1..at + 3],
+                ["Open web folder in browser", "Copy web folder link"]
+            );
+        }
     }
 
     #[test]

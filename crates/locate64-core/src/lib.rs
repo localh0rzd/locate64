@@ -140,5 +140,5 @@ pub use update_runtime::{
     running_updates, stop_path, update_published, wait_until_idle,
 };
 pub use viewer::Viewer;
-pub use web_link::{WebLinkError, WebLinkRule, matching_web_link_rule, web_link};
+pub use web_link::{WebLinkError, WebLinkRule, matching_web_link_rule, web_folder_link, web_link};
 pub use zone::QueryZone;

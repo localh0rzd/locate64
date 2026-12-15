@@ -638,6 +638,8 @@ pub fn action_cells(items: &[ActionItem]) -> Vec<ActionCell> {
                 Action::CopyLink => "Copy link",
                 Action::OpenWebLink => "Open in browser",
                 Action::CopyWebLink => "Copy web link",
+                Action::OpenWebFolderLink => "Open web folder in browser",
+                Action::CopyWebFolderLink => "Copy web folder link",
                 Action::AddWebLink => "Add a web link for me\u{2026}",
             },
             enabled: item.enabled,
