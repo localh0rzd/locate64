@@ -30,7 +30,7 @@ use crate::audit::{Actor, Outcome, Requester};
 use crate::auth::{SESSION_LIFETIME, SameSite, checked_name, cookie_value, random_token};
 use crate::error::ApiError;
 use crate::events::{Audience, ConfigPart};
-use crate::jwt::{self, Expect, Jwk, JwtError};
+use crate::jwt::{self, Expect, JwtError};
 use crate::outbound::Outbound;
 use crate::store::{ADMIN, hash_secret};
 use axum::Json;
@@ -61,10 +61,6 @@ const MAX_PENDING_PER_CLIENT: usize = 10;
 const DISCOVERY_RETRY: u64 = 5;
 /// How long the provider's discovery document is reused.
 const DISCOVERY_TTL: u64 = 3600;
-/// The provider's key set is fetched again for an unknown key at most this
-/// often, and in any case after [`JWKS_TTL`].
-const JWKS_MIN_REFETCH: u64 = 30;
-const JWKS_TTL: u64 = 3600;
 /// A handoff code may be redeemed this long after the callback.
 const HANDOFF_TTL: u64 = 60;
 /// The most handoff codes outstanding; past it the earliest to expire goes.
@@ -264,7 +260,7 @@ pub struct Oidc {
     handoffs: Mutex<HashMap<String, Handoff>>,
     next_seq: std::sync::atomic::AtomicU64,
     discovery: tokio::sync::Mutex<Option<Discovered>>,
-    jwks: tokio::sync::Mutex<Option<(Vec<Jwk>, u64)>>,
+    jwks: crate::keys::KeyCache,
 }
 
 /// Why a sign-in failed (boxed: failures are the cold path); the reason goes to the log, the browser gets only
@@ -340,7 +336,7 @@ impl Oidc {
             handoffs: Mutex::default(),
             next_seq: Default::default(),
             discovery: tokio::sync::Mutex::new(None),
-            jwks: tokio::sync::Mutex::new(None),
+            jwks: Default::default(),
         })
     }
 
@@ -410,18 +406,11 @@ impl Oidc {
         discovery: &Discovery,
         now: u64,
         force: bool,
-    ) -> Result<Vec<Jwk>, Failure> {
-        let mut cached = self.jwks.lock().await;
-        if let Some((keys, at)) = cached.as_ref() {
-            let stale = now >= at + JWKS_TTL || (force && now >= at + JWKS_MIN_REFETCH);
-            if !stale {
-                return Ok(keys.clone());
-            }
-        }
-        let body = expect_json(self.outbound.get(&discovery.jwks_uri).await, "the key set")?;
-        let keys = jwt::parse_jwks(&body).map_err(provider_down)?;
-        *cached = Some((keys.clone(), now));
-        Ok(keys)
+    ) -> Result<crate::keys::Keys, Failure> {
+        self.jwks
+            .get(&self.outbound, &discovery.jwks_uri, now, force)
+            .await
+            .map_err(provider_down)
     }
 
     /// The callback address for a login that begins now: the settings'
@@ -1025,11 +1014,15 @@ async fn identify(
         nonce: &pending.nonce,
         now,
     };
-    let mut keys = oidc.keys(&discovery, now, false).await?;
-    let mut verified = jwt::verify_id_token(&token, &keys, &expect);
+    let keys = oidc.keys(&discovery, now, false).await?;
+    let mut verified = jwt::verify_id_token(&token, &keys.keys, &expect);
     if verified == Err(JwtError::UnknownKey) {
-        keys = oidc.keys(&discovery, now, true).await?;
-        verified = jwt::verify_id_token(&token, &keys, &expect);
+        let keys = oidc.keys(&discovery, now, true).await?;
+        verified = jwt::verify_id_token(&token, &keys.keys, &expect);
+        // the fetch failed, so the key may be one the Server could not see
+        if let (Err(JwtError::UnknownKey), Some(reason)) = (&verified, keys.fetch_failed) {
+            return Err(provider_down(reason));
+        }
     }
     let claims = verified.map_err(|e| {
         let reason = match e {
@@ -1125,6 +1118,7 @@ async fn redeem(
     let requester = Requester {
         actor: Actor::Oidc(handoff.username.clone()),
         client_ip: Some(app.client_ip(via, peer.ip(), &headers)),
+        via: None,
     };
     let (info, secret) = mint_api_token(&app, &requester, &handoff.username, &body.token_name)?;
     Ok((

@@ -7,8 +7,8 @@
 //! exactly one valid address, else the peer's; `X-Forwarded-For`,
 //! `X-Forwarded-Proto`, the trusted auth header and `LOCATE64_TRUSTED_PROXIES`
 //! play no part; every cookie carries `Secure`.
-use crate::api::AppState;
 use crate::StartError;
+use crate::api::AppState;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -129,5 +129,50 @@ pub(crate) async fn mark(
             .insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
     }
     request.extensions_mut().insert(TunnelRequest);
+    if let Some(access) = app.cloudflare_access() {
+        match access.check(request.headers(), app.clock.now()).await {
+            Ok(identity) => {
+                request.extensions_mut().insert(identity);
+            }
+            Err(reason) => return refuse(&app, request.extensions(), &reason),
+        }
+    }
     next.run(request).await
+}
+
+/// The answer to a request of the tunnel port that did not pass Cloudflare
+/// Access: a bare 403, the reason only in the log and in one audit record
+/// per client and minute (anybody can produce these without signing in).
+fn refuse(app: &AppState, extensions: &axum::http::Extensions, reason: &str) -> Response {
+    use crate::audit::{Actor, Kind, Outcome};
+    use axum::response::IntoResponse;
+    let client = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
+    tracing::debug!("Cloudflare Access refused a request: {reason}");
+    let key = client.map_or_else(String::new, |ip| {
+        format!("ip:{}", crate::ratelimit::key_of(ip))
+    });
+    if app.should_audit(Kind::CloudflareAccessRefused, &[key], 60) {
+        app.audit_record(
+            app.new_record(
+                Actor::Anonymous,
+                "sign_in",
+                "cloudflare_access",
+                Outcome::Failure,
+            )
+            .maybe_client_ip(client)
+            .detail(reason.to_string()),
+        );
+    }
+    let mut response = crate::error::ApiError::new(
+        axum::http::StatusCode::FORBIDDEN,
+        "cloudflare_access_required",
+    )
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }

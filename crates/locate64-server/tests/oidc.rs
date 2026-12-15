@@ -451,7 +451,7 @@ async fn a_full_sign_in_yields_a_working_session() {
         .unwrap();
     assert_eq!(
         me,
-        json!({"username": "alice", "is_admin": false, "guest": false})
+        json!({"username": "alice", "is_admin": false, "guest": false, "sign_in": "session"})
     );
 
     // the CSRF rule applies to this session like any other
@@ -842,7 +842,7 @@ async fn an_unknown_user_is_refused_unless_auto_creation_is_on() {
         .unwrap();
     assert_eq!(
         me,
-        json!({"username": "sub-newcomer", "is_admin": false, "guest": false})
+        json!({"username": "sub-newcomer", "is_admin": false, "guest": false, "sign_in": "session"})
     );
     assert!(h.users().await.contains("sub-newcomer"));
 }

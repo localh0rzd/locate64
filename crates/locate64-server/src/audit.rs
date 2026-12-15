@@ -45,6 +45,8 @@ pub enum Actor {
     TrustedHeader(String),
     /// A User created or signed in through OIDC.
     Oidc(String),
+    /// A User created or signed in by Cloudflare Access.
+    CloudflareAccess(String),
     /// The Guest: a request without credentials on a guest-accessible
     /// Server.
     Guest,
@@ -59,6 +61,7 @@ pub enum ActorKind {
     Anonymous,
     TrustedHeader,
     Oidc,
+    CloudflareAccess,
     Guest,
 }
 
@@ -71,6 +74,7 @@ impl ActorKind {
             ActorKind::Anonymous => "anonymous",
             ActorKind::TrustedHeader => "trusted_header",
             ActorKind::Oidc => "oidc",
+            ActorKind::CloudflareAccess => "cloudflare_access",
             ActorKind::Guest => "guest",
         }
     }
@@ -85,6 +89,7 @@ impl Actor {
             Actor::Anonymous => (ActorKind::Anonymous, String::new()),
             Actor::TrustedHeader(n) => (ActorKind::TrustedHeader, n),
             Actor::Oidc(n) => (ActorKind::Oidc, n),
+            Actor::CloudflareAccess(n) => (ActorKind::CloudflareAccess, n),
             Actor::Guest => (ActorKind::Guest, String::new()),
         }
     }
@@ -113,6 +118,9 @@ pub struct AuditRecord {
     /// `target` is something of the Guest (its Access rules), not a User
     /// of that name.
     pub target_guest: bool,
+    /// The outside sign-in the actor used, when it was one:
+    /// `trusted_header` or `cloudflare_access`.
+    pub via: Option<&'static str>,
 }
 
 impl AuditRecord {
@@ -134,6 +142,7 @@ impl AuditRecord {
             client_ip: None,
             detail: None,
             target_guest: false,
+            via: None,
         }
     }
 
@@ -148,6 +157,12 @@ impl AuditRecord {
             Some(ip) => self.client_ip(ip),
             None => self,
         }
+    }
+
+    /// Says the actor was signed in by an outside party.
+    pub fn via(mut self, via: Option<&'static str>) -> AuditRecord {
+        self.via = via;
+        self
     }
 
     /// Marks the target as the Guest's own.
@@ -187,6 +202,9 @@ impl AuditRecord {
         if self.target_guest {
             o.insert("target_guest".into(), true.into());
         }
+        if let Some(via) = self.via {
+            o.insert("via".into(), via.into());
+        }
         if let Some(d) = &self.detail {
             o.insert("detail".into(), d.clone().into());
         }
@@ -208,6 +226,9 @@ pub struct Requester {
     pub actor: Actor,
     /// The client's address, when the action came from a request.
     pub client_ip: Option<IpAddr>,
+    /// How the User was signed in when not by password, token or session:
+    /// `trusted_header` or `cloudflare_access`.
+    pub via: Option<&'static str>,
 }
 
 /// Keeps floods of one kind of record down: a record is written only when
@@ -265,6 +286,10 @@ pub enum Kind {
     SetupFailure,
     /// Trusted-header sign-ins naming nobody who may sign in.
     HeaderSignIn,
+    /// Cloudflare Access sign-ins naming nobody who may sign in.
+    CloudflareAccessSignIn,
+    /// Requests the Cloudflare Access gate of the tunnel port refused.
+    CloudflareAccessRefused,
     /// Sign-in links that were unknown, expired or spent.
     LinkSignIn,
     /// Content, preview and thumbnail requests refused for lack of the
@@ -279,6 +304,8 @@ pub struct Throttles {
     forbidden: Throttle,
     setup_failure: Throttle,
     header_sign_in: Throttle,
+    cloudflare_access_sign_in: Throttle,
+    cloudflare_access_refused: Throttle,
     link_sign_in: Throttle,
     content_refused: Throttle,
 }
@@ -291,6 +318,8 @@ impl Throttles {
             Kind::Forbidden => &self.forbidden,
             Kind::SetupFailure => &self.setup_failure,
             Kind::HeaderSignIn => &self.header_sign_in,
+            Kind::CloudflareAccessSignIn => &self.cloudflare_access_sign_in,
+            Kind::CloudflareAccessRefused => &self.cloudflare_access_refused,
             Kind::LinkSignIn => &self.link_sign_in,
             Kind::ContentRefused => &self.content_refused,
         }

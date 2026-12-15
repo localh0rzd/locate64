@@ -828,6 +828,24 @@ async fn a_user_created_by_the_trusted_header_is_audited_once() {
     assert_eq!(created[0].actor_kind, ActorKind::TrustedHeader);
     assert_eq!(created[0].target, "newbie");
     assert_eq!(created[0].client_ip.as_deref(), Some("127.0.0.1"));
+    // an action of that User says how they were signed in
+    let r = h
+        .http
+        .post(format!("{}/api/v1/tokens", h.base))
+        .header("x-remote-user", "newbie")
+        .header("x-locate64-csrf", "1")
+        .json(&json!({"name": "mine"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let made = h.records("token.create");
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(
+        made[0]
+            .to_json_line()
+            .contains("\"via\":\"trusted_header\"")
+    );
 }
 
 #[tokio::test]

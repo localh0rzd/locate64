@@ -16,6 +16,7 @@ mod admin_credentials;
 mod audit;
 mod auth;
 mod browse;
+mod cloudflare_access;
 mod content;
 mod databases;
 mod deployment;

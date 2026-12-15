@@ -427,6 +427,7 @@ impl AppState {
             let requester = || Requester {
                 actor: Actor::System("scheduler"),
                 client_ip: None,
+                via: None,
             };
             match self.trigger_update(&name, Trigger::Schedule, requester()) {
                 // only the short window of a recorded Update is waited

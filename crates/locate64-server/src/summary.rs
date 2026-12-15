@@ -62,6 +62,7 @@ pub(crate) fn log_settings(options: &ServerOptions) {
 /// store, so they include what an Admin changed and the seed left alone.
 pub(crate) fn log_stored(
     oidc: &Option<crate::OidcSettings>,
+    cloudflare_access: &Option<crate::CloudflareAccessSettings>,
     header_auth: &crate::HeaderAuth,
     trusted_proxies: &crate::TrustedProxies,
     store: &crate::store::Store,
@@ -93,6 +94,14 @@ pub(crate) fn log_stored(
             }
         ),
         None => tracing::info!("Authentication: OIDC off"),
+    }
+    match cloudflare_access {
+        Some(access) => tracing::info!(
+            "Authentication: Cloudflare Access team {}, audience tag set, auto-create {}",
+            access.team,
+            if access.auto_create { "on" } else { "off" }
+        ),
+        None => tracing::info!("Authentication: Cloudflare Access off"),
     }
     tracing::info!(
         "Authentication: trusted header {}",

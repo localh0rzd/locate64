@@ -47,6 +47,8 @@ pub(crate) enum Seen {
     Access(String),
     /// A User's first sign-in through the trusted header.
     Header(String),
+    /// A User's first sign-in through Cloudflare Access.
+    CloudflareAccessSignIn(String),
     /// A Guest visitor, by the key the limits use for them.
     Guest(String),
 }
@@ -272,6 +274,7 @@ pub struct Deployment {
     pub header_auth: crate::HeaderAuth,
     pub trusted_proxies: crate::TrustedProxies,
     pub oidc: Option<crate::oidc::Oidc>,
+    pub cloudflare_access: Option<crate::cf_access::CloudflareAccess>,
     /// The configured Server name; `None` means the request's host.
     pub server_name: Option<String>,
     /// The ffmpeg found at start-up, if any.
@@ -366,6 +369,7 @@ impl AppState {
     ) -> AuditRecord {
         self.new_record(by.actor.clone(), action, target, Outcome::Success)
             .maybe_client_ip(by.client_ip)
+            .via(by.via)
     }
 
     pub(crate) fn audit_record(&self, record: AuditRecord) {
@@ -567,7 +571,7 @@ impl AppState {
         let found = match &user.credential {
             Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
             Credential::Session(secret) => self.store.session_user(&hash_secret(secret), now),
-            Credential::Header(name) => self
+            Credential::Header(name) | Credential::CloudflareAccess(name) => self
                 .store
                 .external_user(name, false)
                 .map(|u| u.map(|u| u.name)),
@@ -578,6 +582,10 @@ impl AppState {
 
     pub(crate) fn header_auth(&self) -> &crate::HeaderAuth {
         &self.deployment.header_auth
+    }
+
+    pub(crate) fn cloudflare_access(&self) -> Option<&crate::cf_access::CloudflareAccess> {
+        self.deployment.cloudflare_access.as_ref()
     }
 
     pub(crate) fn oidc(&self) -> Option<&crate::oidc::Oidc> {
@@ -1194,8 +1202,10 @@ async fn current_user(State(app): Shared, user: Viewer) -> Result<Json<Value>, A
         return Ok(Json(json!({"guest": true})));
     };
     let is_admin = app.store.is_admin(&username)?;
+    // how the User is signed in: a session (or token), or Cloudflare Access
+    let sign_in = user.credential.sign_in_kind();
     Ok(Json(
-        json!({"username": username, "is_admin": is_admin, "guest": false}),
+        json!({"username": username, "is_admin": is_admin, "guest": false, "sign_in": sign_in}),
     ))
 }
 
@@ -2525,6 +2535,7 @@ mod tests {
                 content: crate::ContentSettings::default(),
                 header_auth: crate::HeaderAuth::default(),
                 oidc: None,
+                cloudflare_access: None,
                 server_name: None,
                 ffmpeg: None,
                 svg_renderer: None,

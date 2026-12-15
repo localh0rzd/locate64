@@ -618,6 +618,67 @@ fn take_oidc(
     Ok(Some(settings))
 }
 
+/// The Cloudflare Access settings: `cloudflare_access_team` switches it on
+/// and needs `cloudflare_access_aud`, and the reverse. `None` when neither
+/// is set.
+fn take_cloudflare_access(
+    table: &mut toml::Table,
+    rd: &mut Reader,
+) -> Result<Option<crate::CloudflareAccessSettings>, StartError> {
+    let team = trimmed(
+        table,
+        "cloudflare_access_team",
+        "LOCATE64_CLOUDFLARE_ACCESS_TEAM",
+        "none",
+        rd,
+    )?;
+    let audience = trimmed(
+        table,
+        "cloudflare_access_aud",
+        "LOCATE64_CLOUDFLARE_ACCESS_AUD",
+        "none",
+        rd,
+    )?;
+    let auto_create = take_bool(
+        table,
+        "cloudflare_access_auto_create",
+        "LOCATE64_CLOUDFLARE_ACCESS_AUTO_CREATE",
+        false,
+        rd,
+    )?;
+    let (team, audience) = match (team, audience) {
+        (Some(team), Some(audience)) => (team, audience),
+        (None, None) => {
+            if auto_create.is_some() {
+                tracing::warn!(
+                    "warning: `cloudflare_access_auto_create` is set but Cloudflare Access is off (no team and audience), so it does nothing",
+                );
+            }
+            return Ok(None);
+        }
+        (None, Some(_)) => {
+            return Err(seed_error(
+                "cloudflare_access_aud",
+                "`cloudflare_access_aud` is set but `cloudflare_access_team` is not; they are set together",
+            ));
+        }
+        (_, None) => {
+            return Err(seed_error(
+                "cloudflare_access_aud",
+                "`cloudflare_access_team` is set but `cloudflare_access_aud` is not; they are set together",
+            ));
+        }
+    };
+    let settings = crate::CloudflareAccessSettings {
+        team,
+        audience,
+        auto_create: auto_create.unwrap_or(false),
+        certs_url: None,
+    };
+    // the team is checked and lower-cased when the Server starts
+    Ok(Some(settings))
+}
+
 /// The TLS setting: `off` serves plain HTTP; `tls_cert` and `tls_key` name
 /// the PEM files to use; with neither, a self-signed certificate is kept in
 /// the data directory.
@@ -1172,6 +1233,7 @@ pub fn resolve(
         &mut rd,
     )?;
     let oidc = take_oidc(&mut table, &mut rd, &base_path)?;
+    let cloudflare_access = take_cloudflare_access(&mut table, &mut rd)?;
     // ADR 0017: the old external URL, plus the base path, is the Public URL
     // when none is stated
     let public_url = match (
@@ -1387,6 +1449,7 @@ pub fn resolve(
         header_auth,
         trusted_proxies,
         oidc,
+        cloudflare_access,
         server_name,
     })
 }

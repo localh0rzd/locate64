@@ -1,4 +1,5 @@
-//! Verification of an OIDC ID token (a JWS compact serialisation).
+//! Verification of an OIDC ID token or a Cloudflare Access token (a JWS
+//! compact serialisation).
 //!
 //! Only `RS256` is accepted, and the algorithm is fixed by this code, never
 //! taken from the token or the key set: `none`, the `HS*` family (which
@@ -71,8 +72,35 @@ fn invalid<T>(why: &'static str) -> Result<T, JwtError> {
     Err(JwtError::Invalid(why))
 }
 
+/// What a Cloudflare Access token must say: an issuer, an audience among
+/// its `aud`, and times in range. It has no nonce and no authorized party.
+pub struct ExpectCloudflareAccess<'a> {
+    pub issuer: &'a str,
+    pub audience: &'a str,
+    pub now: u64,
+}
+
 /// Checks the signature, then the claims, and returns the claims.
 pub fn verify_id_token(token: &str, keys: &[Jwk], expect: &Expect) -> Result<Value, JwtError> {
+    let claims = verify_signature(token, keys)?;
+    check_claims(&claims, expect)?;
+    Ok(claims)
+}
+
+/// Checks the signature, then the claims of a Cloudflare Access token.
+pub fn verify_cloudflare_access_token(
+    token: &str,
+    keys: &[Jwk],
+    expect: &ExpectCloudflareAccess,
+) -> Result<Value, JwtError> {
+    let claims = verify_signature(token, keys)?;
+    check_cloudflare_access_claims(&claims, expect)?;
+    Ok(claims)
+}
+
+/// Checks the header and the RS256 signature and returns the payload, whose
+/// claims the caller still has to check.
+fn verify_signature(token: &str, keys: &[Jwk]) -> Result<Value, JwtError> {
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -117,7 +145,6 @@ pub fn verify_id_token(token: &str, keys: &[Jwk], expect: &Expect) -> Result<Val
     let Some(claims) = decode_json(payload).filter(Value::is_object) else {
         return invalid("the payload is not a JSON object");
     };
-    check_claims(&claims, expect)?;
     Ok(claims)
 }
 
@@ -125,15 +152,60 @@ fn seconds(claims: &Value, name: &str) -> Option<f64> {
     claims.get(name).and_then(Value::as_f64)
 }
 
+fn audiences(claims: &Value) -> Option<Vec<&str>> {
+    match claims.get("aud") {
+        Some(Value::String(a)) => Some(vec![a.as_str()]),
+        Some(Value::Array(list)) => Some(list.iter().filter_map(Value::as_str).collect()),
+        _ => None,
+    }
+}
+
+fn check_cloudflare_access_claims(
+    claims: &Value,
+    expect: &ExpectCloudflareAccess,
+) -> Result<(), JwtError> {
+    if claims.get("iss").and_then(Value::as_str) != Some(expect.issuer) {
+        return invalid("the issuer is not the configured team");
+    }
+    match audiences(claims) {
+        None => return invalid("the token has no audience"),
+        Some(list) if !list.contains(&expect.audience) => {
+            return invalid("the token is not for this application");
+        }
+        Some(_) => {}
+    }
+    check_times(claims, expect.now, false)
+}
+
+/// `exp`, `iat` and `nbf` against `now`, with the [`LEEWAY`]. An ID token
+/// must have an `iat`; a Cloudflare Access token need not.
+fn check_times(claims: &Value, now: u64, iat_required: bool) -> Result<(), JwtError> {
+    let now = now as f64;
+    let leeway = LEEWAY as f64;
+    let Some(exp) = seconds(claims, "exp") else {
+        return invalid("the token has no expiry");
+    };
+    if exp + leeway <= now {
+        return invalid("the token has expired");
+    }
+    match seconds(claims, "iat") {
+        None if iat_required => return invalid("the token has no issue time"),
+        Some(iat) if iat - leeway > now => return invalid("the token was issued in the future"),
+        _ => {}
+    }
+    if seconds(claims, "nbf").is_some_and(|nbf| nbf - leeway > now) {
+        return invalid("the token is not valid yet");
+    }
+    Ok(())
+}
+
 fn check_claims(claims: &Value, expect: &Expect) -> Result<(), JwtError> {
     match claims.get("iss").and_then(Value::as_str) {
         Some(iss) if iss == expect.issuer => {}
         _ => return invalid("the issuer is not the configured provider"),
     }
-    let audiences: Vec<&str> = match claims.get("aud") {
-        Some(Value::String(a)) => vec![a.as_str()],
-        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
-        _ => return invalid("the token has no audience"),
+    let Some(audiences) = audiences(claims) else {
+        return invalid("the token has no audience");
     };
     if !audiences.contains(&expect.client_id) {
         return invalid("the token is not for this client");
@@ -147,23 +219,7 @@ fn check_claims(claims: &Value, expect: &Expect) -> Result<(), JwtError> {
         Some(azp) if azp.as_str() == Some(expect.client_id) => {}
         Some(_) => return invalid("the authorized party is another client"),
     }
-    let now = expect.now as f64;
-    let leeway = LEEWAY as f64;
-    let Some(exp) = seconds(claims, "exp") else {
-        return invalid("the token has no expiry");
-    };
-    if exp + leeway <= now {
-        return invalid("the token has expired");
-    }
-    let Some(iat) = seconds(claims, "iat") else {
-        return invalid("the token has no issue time");
-    };
-    if iat - leeway > now {
-        return invalid("the token was issued in the future");
-    }
-    if seconds(claims, "nbf").is_some_and(|nbf| nbf - leeway > now) {
-        return invalid("the token is not valid yet");
-    }
+    check_times(claims, expect.now, true)?;
     if claims.get("nonce").and_then(Value::as_str) != Some(expect.nonce) {
         return invalid("the nonce does not match");
     }

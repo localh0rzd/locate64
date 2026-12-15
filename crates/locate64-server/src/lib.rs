@@ -6,6 +6,7 @@ mod api;
 mod audit;
 mod auth;
 mod browse_api;
+mod cf_access;
 mod clock;
 mod content;
 mod databases_api;
@@ -16,6 +17,7 @@ mod export_retention;
 mod exports;
 mod guest_limits;
 mod jwt;
+mod keys;
 mod oidc;
 mod outbound;
 mod ratelimit;
@@ -45,6 +47,7 @@ pub use web_app::WebApp;
 
 pub use access::{Effect, Permission};
 pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
+pub use cf_access::CloudflareAccessSettings;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use events::EventSettings;
 pub use exports::ExportHook;
@@ -92,6 +95,9 @@ pub struct ServerOptions {
     pub tls: Tls,
     /// The Tunnel (ADR 0018): with a token, a second plain-HTTP listener.
     pub tunnel: TunnelSettings,
+    /// Cloudflare Access in front of the tunnel port, and a way to sign in
+    /// through it; off unless set. Needs the Tunnel.
+    pub cloudflare_access: Option<CloudflareAccessSettings>,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
     pub base_path: BasePath,
@@ -506,6 +512,7 @@ impl ServerOptions {
                 token: None,
                 bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             },
+            cloudflare_access: None,
             base_path: BasePath::default(),
             web_app: None,
             shutdown_grace: std::time::Duration::from_secs(10),
@@ -778,6 +785,20 @@ impl Server {
         })?;
         seed::validate(&options.seed)?;
         options.tunnel.validate()?;
+        let cloudflare_access = options
+            .cloudflare_access
+            .clone()
+            .map(cf_access::CloudflareAccess::new)
+            .transpose()
+            .map_err(|problem| StartError::Seed {
+                entity: "cloudflare_access".into(),
+                problem,
+            })?;
+        if cloudflare_access.is_some() && !options.tunnel.enabled() {
+            tracing::warn!(
+                "warning: Cloudflare Access is configured but the Tunnel is off (no tunnel token), so it does nothing",
+            );
+        }
         summary::log_settings(&options);
         let store = store::Store::open(&options.data_dir.join("state.sqlite3"))
             .map_err(|e| StartError::Store(e.0))?;
@@ -792,6 +813,7 @@ impl Server {
         store.seed(&options.seed)?;
         summary::log_stored(
             &options.oidc,
+            &options.cloudflare_access,
             &options.header_auth,
             &options.trusted_proxies,
             &store,
@@ -849,6 +871,7 @@ impl Server {
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
                 oidc,
+                cloudflare_access,
                 server_name: options.server_name.clone(),
                 ffmpeg,
                 svg_renderer,
