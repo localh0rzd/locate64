@@ -803,6 +803,8 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `LOCATE64_SVG_RENDERER_PATH` / `svg_renderer_path` (the
 ///   command that rasterizes SVGs, default empty: the Server's own
 ///   executable in its hidden `__svg-render` mode);
+/// - `LOCATE64_CLOUDFLARED_PATH` / `cloudflared_path` (the cloudflared
+///   executable the Tunnel runs, default `cloudflared` from `PATH`);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -932,6 +934,16 @@ pub fn resolve(
         crate::DEFAULT_TUNNEL_BIND,
         &mut rd,
     )?;
+    let mut cloudflared = crate::CloudflaredSettings::default();
+    if let Some(path) = take_string(
+        &mut table,
+        "cloudflared_path",
+        "LOCATE64_CLOUDFLARED_PATH",
+        &cloudflared.path,
+        &mut rd,
+    )? {
+        cloudflared.path = path;
+    }
     let admin_password_from_env = rd.var("LOCATE64_ADMIN_PASSWORD").is_some();
 
     let mut search = crate::SearchSettings::default();
@@ -1425,6 +1437,7 @@ pub fn resolve(
         bind,
         tls,
         tunnel,
+        cloudflared,
         base_path,
         web_app: crate::WebApp::embedded(),
         shutdown_grace,

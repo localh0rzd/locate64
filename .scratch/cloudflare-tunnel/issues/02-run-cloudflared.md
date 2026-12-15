@@ -4,17 +4,17 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The child's command line has no token; its environment has the token and only what it needs to run, none of the Server's other secrets
-- [ ] Self-update is off
-- [ ] Without an Admin password nothing starts and the log says why; setting the password starts it with no restart
-- [ ] A missing program or an exit is logged as an error, the Server goes on serving, and it retries after 1 s doubling to 5 min, reset after 10 min of running
-- [ ] On shutdown the child gets a stop signal, then is killed at the end of the grace; requests in progress through the Tunnel get the grace too
-- [ ] The child does not survive a killed Server on Linux and Windows
-- [ ] cloudflared's warnings and errors reach the Server's log; the token never does
-- [ ] Tests use a stand-in program, with the injectable clock for the delays
-- [ ] The variable is in `docs/environment.md`
+- [x] The child's command line has no token; its environment has the token and only what it needs to run, none of the Server's other secrets
+- [x] Self-update is off
+- [x] Without an Admin password nothing starts and the log says why; setting the password starts it with no restart
+- [x] A missing program or an exit is logged as an error, the Server goes on serving, and it retries after 1 s doubling to 5 min, reset after 10 min of running
+- [x] On shutdown the child gets a stop signal, then is killed at the end of the grace; requests in progress through the Tunnel get the grace too
+- [x] The child does not survive a killed Server on Linux and Windows
+- [x] cloudflared's warnings and errors reach the Server's log; the token never does
+- [x] Tests use a stand-in program, with the injectable clock for the delays
+- [x] The variable is in `docs/environment.md`
 
 ## Comments
 

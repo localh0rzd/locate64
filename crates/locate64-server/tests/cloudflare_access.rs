@@ -126,6 +126,10 @@ async fn harness(opts: Opts) -> Harness {
                 token: Some(TOKEN.into()),
                 bind: "127.0.0.1:0".parse().unwrap(),
             },
+            cloudflared: locate64_server::CloudflaredSettings {
+                path: "/nonexistent/locate64-no-cloudflared".into(),
+                ..Default::default()
+            },
             cloudflare_access: Some(CloudflareAccessSettings {
                 team: TEAM.into(),
                 audience: AUD.into(),
@@ -354,6 +358,10 @@ async fn a_team_with_a_path_a_port_or_a_scheme_is_refused() {
             tunnel: TunnelSettings {
                 token: Some(TOKEN.into()),
                 bind: "127.0.0.1:0".parse().unwrap(),
+            },
+            cloudflared: locate64_server::CloudflaredSettings {
+                path: "/nonexistent/locate64-no-cloudflared".into(),
+                ..Default::default()
             },
             cloudflare_access: o.cloudflare_access,
             ..ServerOptions::new(dir.path().join("state"), Seed::default())

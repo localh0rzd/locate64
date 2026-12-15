@@ -23,6 +23,8 @@ struct Opts {
     tls: Tls,
     /// Every search streams as NDJSON.
     stream: bool,
+    /// The shutdown grace.
+    grace: Duration,
 }
 
 impl Default for Opts {
@@ -34,6 +36,7 @@ impl Default for Opts {
             base_path: "",
             tls: Tls::Off,
             stream: false,
+            grace: Duration::from_secs(10),
         }
     }
 }
@@ -49,6 +52,14 @@ struct Harness {
     admin: String,
     audit: Arc<Mutex<Vec<AuditRecord>>>,
     log: crate::test_log::LogCapture,
+}
+
+/// A cloudflared that cannot start, so a real one on PATH never does.
+fn no_cloudflared() -> locate64_server::CloudflaredSettings {
+    locate64_server::CloudflaredSettings {
+        path: "/nonexistent/locate64-no-cloudflared".into(),
+        ..Default::default()
+    }
 }
 
 fn alice() -> SeedUser {
@@ -76,6 +87,8 @@ fn options(
             token: opts.token.map(str::to_string),
             bind: "127.0.0.1:0".parse().unwrap(),
         },
+        cloudflared: no_cloudflared(),
+        shutdown_grace: opts.grace,
         search: locate64_server::SearchSettings {
             stream_threshold: if opts.stream {
                 Duration::ZERO
@@ -311,6 +324,7 @@ async fn a_taken_tunnel_port_is_logged_and_the_server_keeps_running() {
         token: Some(TOKEN.into()),
         bind: taken.local_addr().unwrap(),
     };
+    o.cloudflared = no_cloudflared();
     let server = Server::start(o).await.unwrap();
     assert!(server.tunnel_addr().is_none());
     let line = log
@@ -610,6 +624,35 @@ async fn both_listeners_stop_within_the_shutdown_grace() {
     assert!(tokio::net::TcpStream::connect(normal).await.is_err());
     let tunnel_addr = tunnel.trim_start_matches("http://");
     assert!(tokio::net::TcpStream::connect(tunnel_addr).await.is_err());
+}
+
+#[tokio::test]
+async fn a_connection_on_the_tunnel_port_is_dropped_when_the_grace_runs_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = harness(Opts {
+        grace: Duration::from_millis(300),
+        ..Opts::default()
+    })
+    .await;
+    let mut open = tokio::net::TcpStream::connect(h.tunnel().trim_start_matches("http://"))
+        .await
+        .unwrap();
+    // a request whose body never ends keeps the connection busy
+    let head = format!(
+        "POST /api/v1/search HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{\"",
+        h.admin
+    );
+    open.write_all(head.as_bytes()).await.unwrap();
+    // the server has the request and waits for the rest of it
+    let mut buf = Vec::new();
+    let early = tokio::time::timeout(Duration::from_millis(200), open.read_buf(&mut buf)).await;
+    assert!(early.is_err(), "answered early: {buf:?}");
+    tokio::time::timeout(Duration::from_secs(20), h.server.shutdown())
+        .await
+        .expect("shutdown returned");
+
+    let read = tokio::time::timeout(Duration::from_secs(5), open.read_to_end(&mut buf)).await;
+    assert!(read.is_ok(), "the connection was left open past the grace");
 }
 
 fn resolve(seed: Option<&str>, vars: &[(&str, &str)]) -> Result<ServerOptions, StartError> {

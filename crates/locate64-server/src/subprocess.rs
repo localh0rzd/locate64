@@ -144,7 +144,7 @@ pub(crate) struct JobLimits {
 
 /// A Job Object that kills what is in it when the last handle closes.
 #[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 impl Drop for Job {
@@ -165,15 +165,7 @@ impl Job {
     /// address space). Both are as decided; the deadline backs them up.
     fn new(limits: &JobLimits) -> Option<Job> {
         use windows_sys::Win32::System::JobObjects::*;
-        // SAFETY: plain calls; the info struct outlives the call and its size
-        // is passed with it.
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                return None;
-            }
-            let job = Job(handle);
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        Job::create(|info| {
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_TIME
                 | JOB_OBJECT_LIMIT_PROCESS_MEMORY
                 | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -184,6 +176,34 @@ impl Job {
                     .unwrap_or(i64::MAX);
             info.BasicLimitInformation.ActiveProcessLimit = 1;
             info.ProcessMemoryLimit = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
+        })
+    }
+
+    /// A job with no limit but this one: what is in it is killed when the
+    /// last handle closes, so when this process dies.
+    pub(crate) fn kill_on_close() -> Option<Job> {
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        Job::create(|info| {
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        })
+    }
+
+    fn create(
+        configure: impl FnOnce(
+            &mut windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        ),
+    ) -> Option<Job> {
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: plain calls; the info struct outlives the call and its size
+        // is passed with it.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            configure(&mut info);
             let set = SetInformationJobObject(
                 job.0,
                 JobObjectExtendedLimitInformation,
@@ -193,11 +213,23 @@ impl Job {
             (set != 0).then_some(job)
         }
     }
+
+    /// Puts the process `handle` names in the job.
+    pub(crate) fn assign(&self, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        // SAFETY: the caller's handle is a valid process handle.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, handle) != 0
+        }
+    }
 }
+
+// SAFETY: a Job Object handle may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for Job {}
 
 /// Resumes the one thread of the process `pid`, which was created suspended.
 #[cfg(windows)]
-fn resume_main_thread(pid: u32) -> bool {
+pub(crate) fn resume_main_thread(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
@@ -245,7 +277,6 @@ pub(crate) fn run_in_job(
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
     command
         .stdout(Stdio::piped())
@@ -262,8 +293,7 @@ pub(crate) fn run_in_job(
         return None;
     };
     let mut child = command.spawn().ok()?;
-    // SAFETY: the child's process handle is valid while `child` lives.
-    let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+    let assigned = job.assign(child.as_raw_handle());
     if !assigned || !resume_main_thread(child.id()) {
         if !assigned {
             job_failed("the process could not be put in the job");

@@ -8,6 +8,7 @@ mod auth;
 mod browse_api;
 mod cf_access;
 mod clock;
+mod cloudflared;
 mod content;
 mod databases_api;
 mod definitions;
@@ -49,6 +50,7 @@ pub use access::{Effect, Permission};
 pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
 pub use cf_access::CloudflareAccessSettings;
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use cloudflared::{CloudflaredSettings, TunnelState};
 pub use events::EventSettings;
 pub use exports::ExportHook;
 pub use oidc::OidcSettings;
@@ -95,6 +97,8 @@ pub struct ServerOptions {
     pub tls: Tls,
     /// The Tunnel (ADR 0018): with a token, a second plain-HTTP listener.
     pub tunnel: TunnelSettings,
+    /// The `cloudflared` program the Tunnel runs.
+    pub cloudflared: CloudflaredSettings,
     /// Cloudflare Access in front of the tunnel port, and a way to sign in
     /// through it; off unless set. Needs the Tunnel.
     pub cloudflare_access: Option<CloudflareAccessSettings>,
@@ -512,6 +516,7 @@ impl ServerOptions {
                 token: None,
                 bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             },
+            cloudflared: CloudflaredSettings::default(),
             cloudflare_access: None,
             base_path: BasePath::default(),
             web_app: None,
@@ -704,9 +709,9 @@ pub struct Server;
 /// A Server serving in this process. Dropping it stops serving.
 pub struct RunningServer {
     addr: SocketAddr,
-    tunnel_addr: Option<SocketAddr>,
+    tunnel_port: Arc<cloudflared::TunnelPort>,
     task: tokio::task::JoinHandle<()>,
-    tunnel_task: Option<tokio::task::JoinHandle<()>>,
+    cloudflared_task: Option<tokio::task::JoinHandle<()>>,
     scheduler: tokio::task::JoinHandle<()>,
     state: Arc<api::AppState>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -719,14 +724,18 @@ impl RunningServer {
     }
 
     fn tunnel_abort(&self) {
-        if let Some(task) = &self.tunnel_task {
-            task.abort();
-        }
+        self.tunnel_port.abort();
+    }
+
+    /// What the Tunnel is doing now.
+    #[doc(hidden)]
+    pub fn tunnel_state(&self) -> TunnelState {
+        self.state.tunnel_status.get()
     }
 
     /// The tunnel port, when the Tunnel is on and the port could be taken.
     pub fn tunnel_addr(&self) -> Option<SocketAddr> {
-        self.tunnel_addr
+        self.tunnel_port.addr()
     }
 
     /// Stops accepting connections, cancels in-flight searches and lets
@@ -739,16 +748,24 @@ impl RunningServer {
         self.state.begin_shutdown();
         self.scheduler.abort();
         let _ = self.stop.send(true);
+        let tunnel_port = self.tunnel_port.clone();
         let both = async {
             let _ = (&mut self.task).await;
-            if let Some(task) = &mut self.tunnel_task {
-                let _ = task.await;
-            }
+            tunnel_port.finished().await;
         };
         if tokio::time::timeout_at(deadline, both).await.is_err() {
             // the grace ran out: drop the connections still open
             self.task.abort();
             self.tunnel_abort();
+        }
+        // cloudflared is stopped within the grace by its own timer and then
+        // killed; this only bounds a supervisor that does not finish
+        if let Some(task) = &mut self.cloudflared_task {
+            let by = deadline + std::time::Duration::from_secs(2);
+            if tokio::time::timeout_at(by, &mut *task).await.is_err() {
+                // dropping the child kills it
+                task.abort();
+            }
         }
         while !self.state.updates_idle() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -760,6 +777,10 @@ impl Drop for RunningServer {
     fn drop(&mut self) {
         self.task.abort();
         self.tunnel_abort();
+        // the supervisor's child dies with it (see `cloudflared`)
+        if let Some(task) = &self.cloudflared_task {
+            task.abort();
+        }
         self.scheduler.abort();
     }
 }
@@ -902,41 +923,46 @@ impl Server {
             })?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let (tunnel_addr, tunnel_task) = if options.tunnel.enabled() {
-            match tokio::net::TcpListener::bind(options.tunnel.bind).await {
-                Ok(tunnel_listener) => {
-                    let tunnel_addr = tunnel_listener.local_addr()?;
-                    let tunnel_app = app.clone().layer(axum::middleware::from_fn_with_state(
-                        state.clone(),
-                        tunnel::mark,
-                    ));
-                    let task = crate::task::spawn(serve::run(
-                        tunnel_listener,
-                        None,
-                        tunnel_app,
-                        stopped.clone(),
-                    ));
-                    (Some(tunnel_addr), Some(task))
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "cannot listen on the tunnel port {}: {e}; the Tunnel is unavailable",
-                        options.tunnel.bind
-                    );
-                    (None, None)
-                }
-            }
+        let tunnel_port = Arc::new(cloudflared::TunnelPort::default());
+        let cloudflared_task = if let (true, Some(token)) =
+            (options.tunnel.enabled(), options.tunnel.token.as_deref())
+        {
+            let tunnel_app = app.clone().layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                tunnel::mark,
+            ));
+            let supervisor = cloudflared::Supervisor {
+                app: state.clone(),
+                token: token.trim().to_string(),
+                settings: options.cloudflared.clone(),
+                grace: options.shutdown_grace,
+                stopped: stopped.clone(),
+                port: tunnel_port.clone(),
+                bind: options.tunnel.bind,
+                tunnel_app,
+            };
+            // the first try is now, so that `tunnel_addr` is known at once;
+            // a taken port is tried again with the delays of cloudflared's
+            // (a failure is logged and tried again by the supervisor)
+            let _ = supervisor.listen().await;
+            let waiting = !state.store.admin_has_password().unwrap_or(false);
+            state.tunnel_status.set(if waiting {
+                TunnelState::WaitingForAdminPassword
+            } else {
+                TunnelState::Connecting
+            });
+            Some(crate::task::spawn(supervisor.run()))
         } else {
-            (None, None)
+            None
         };
         let scheduler = updates::spawn_scheduler(state.clone(), options.updates.scheduler_tick);
         let grace = options.shutdown_grace;
         let task = crate::task::spawn(serve::run(listener, acceptor, app, stopped));
         Ok(RunningServer {
             addr,
-            tunnel_addr,
+            tunnel_port,
             task,
-            tunnel_task,
+            cloudflared_task,
             scheduler,
             state,
             stop,

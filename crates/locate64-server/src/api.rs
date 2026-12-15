@@ -81,6 +81,11 @@ pub struct AppState {
     /// event streams use `event_streams`, like a User's: a tab holds one.)
     guest_limits: Arc<crate::guest_limits::GuestLimits>,
     shutdown: watch::Sender<bool>,
+    /// What the Tunnel is doing (see `cloudflared`).
+    pub(crate) tunnel_status: crate::cloudflared::TunnelStatus,
+    /// Given a permit when the Admin's password is set by the setup step, so
+    /// that a Tunnel waiting for it starts without a restart.
+    pub(crate) admin_password_set: tokio::sync::Notify,
     pub(crate) deployment: Deployment,
     pub(crate) thumbnails: crate::thumbnails::Thumbnails,
     pub(crate) exports: crate::exports::Exports,
@@ -420,6 +425,8 @@ impl AppState {
                 settings.guest_content_bytes_per_minute,
             )),
             shutdown: watch::channel(false).0,
+            tunnel_status: crate::cloudflared::TunnelStatus::default(),
+            admin_password_set: tokio::sync::Notify::new(),
             thumbnails,
             exports: crate::exports::Exports::new(
                 &deployment.data_dir,
@@ -1334,7 +1341,7 @@ async fn set_admin_password(
         return Err(ApiError::internal());
     };
     match app.store.set_admin_password_if_unset(&hash) {
-        Ok(true) => {}
+        Ok(true) => app.admin_password_set.notify_one(),
         Ok(false) => {
             // a valid token, but the Admin already has a password: said as
             // it is, and not throttled (the token is spent by it)
