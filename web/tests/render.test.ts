@@ -46,6 +46,9 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
       requests.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
       if (url.includes("/preview")) {
         if (previewStatus !== 200) return new Response(JSON.stringify({ code: "no_content_permission" }), { status: previewStatus });
+        // a picture or a video: the Server's preview descriptor points at the content
+        const media = /\.(png|mp4)$/.exec(new URL(url).searchParams.get("path") ?? "");
+        if (media) return new Response(JSON.stringify({ kind: media[1] === "png" ? "image" : "video", content_url: url.replace("/preview", "/content") }), { status: 200 });
         return new Response(JSON.stringify({ kind: "text", text: "hello preview" }), { status: 200 });
       }
       if (url.endsWith("api/v1/search")) {
@@ -792,5 +795,93 @@ describe.skipIf(!built)("a Hit whose content is not allowed has a locked Preview
     } finally {
       opened.mockRestore();
     }
+  });
+});
+
+describe.skipIf(!built)("the Viewer shows a picture or a video large, over the window", () => {
+  const hit = (name: string, size: number) => ({ ...HIT, path: `/pics/${name}`, name, size, name_match_ranges: [[0, 5]] });
+  const HITS = [hit("beach-a.png", 3000), hit("beach-b.txt", 2000), hit("beach-c.mp4", 1000)];
+
+  async function searched(hits: object[] = HITS) {
+    const opened = await open(true, false, hits);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await opened.runTimers();
+    await waitFor(() => expect(document.querySelectorAll(".scroller [role=option]")).toHaveLength(hits.length));
+    return opened;
+  }
+  const rowOf = (name: string) =>
+    [...document.querySelectorAll<HTMLElement>(".scroller [role=option]")].find((r) => r.querySelector(".name")?.textContent === name)!;
+  const names = () => [...document.querySelectorAll<HTMLElement>(".scroller [role=option] .name")].map((n) => n.textContent);
+  const dialog = () => screen.queryByRole("dialog");
+
+  it("opens on a double click, shows the picture from the Server's content URL, and closes with Escape", async () => {
+    await searched();
+    const row = rowOf("beach-a.png");
+    await fireEvent.click(row);
+    await fireEvent.dblClick(row);
+    const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
+    expect(viewer.getAttribute("aria-modal")).toBe("true");
+    await waitFor(() => expect(viewer.querySelector("img")).not.toBeNull());
+    expect(viewer.querySelector("img")!.getAttribute("src")).toContain("/content?");
+    expect(viewer.querySelector("img")!.getAttribute("src")).toContain("beach-a.png");
+    expect(within(viewer).getByText(`${names().indexOf("beach-a.png") + 1} of 3`)).toBeTruthy();
+    // the window behind takes no keys and no clicks
+    expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(true);
+    await fireEvent.keyDown(viewer, { key: "Escape" });
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(false);
+  });
+
+  it("opens the focused picture or video with Enter, but not a file it cannot show", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-b.txt"));
+    await fireEvent.keyDown(rowOf("beach-b.txt"), { key: "Enter" });
+    await tick();
+    expect(dialog()).toBeNull();
+    await fireEvent.click(rowOf("beach-c.mp4"));
+    await fireEvent.keyDown(rowOf("beach-c.mp4"), { key: "Enter" });
+    const viewer = await screen.findByRole("dialog", { name: "beach-c.mp4" });
+    await waitFor(() => expect(viewer.querySelector("video[controls]")).not.toBeNull());
+  });
+
+  it("does not open on a double click on a file it cannot show", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-b.txt"));
+    await fireEvent.dblClick(rowOf("beach-b.txt"));
+    await tick();
+    expect(dialog()).toBeNull();
+  });
+
+  it("goes to the next and previous Hit it can show with the arrow keys and the buttons, past the ones it cannot, and the list's focus follows", async () => {
+    await searched();
+    const viewable = names().filter((n) => !n!.endsWith(".txt"));
+    await fireEvent.click(rowOf(viewable[0]!));
+    await fireEvent.dblClick(rowOf(viewable[0]!));
+    let viewer = await screen.findByRole("dialog", { name: viewable[0] });
+    expect((within(viewer).getByRole("button", { name: "Previous" }) as HTMLButtonElement).disabled).toBe(names()[0] === viewable[0]);
+    await fireEvent.keyDown(viewer, { key: "ArrowRight" });
+    viewer = await screen.findByRole("dialog", { name: viewable[1] });
+    expect(rowOf(viewable[1]!).classList.contains("focused")).toBe(true);
+    expect((within(viewer).getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(names()[2] === viewable[1]);
+    await fireEvent.click(within(viewer).getByRole("button", { name: "Previous" }));
+    viewer = await screen.findByRole("dialog", { name: viewable[0] });
+    await fireEvent.keyDown(viewer, { key: "ArrowDown" });
+    await screen.findByRole("dialog", { name: viewable[1] });
+    await fireEvent.keyDown(screen.getByRole("dialog"), { key: "ArrowUp" });
+    await screen.findByRole("dialog", { name: viewable[0] });
+    // closing leaves the focus on the Hit seen last
+    await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(rowOf(viewable[0]!).classList.contains("focused")).toBe(true);
+  });
+
+  it("offers Download of the file shown", async () => {
+    await searched();
+    await fireEvent.click(rowOf("beach-a.png"));
+    await fireEvent.dblClick(rowOf("beach-a.png"));
+    const viewer = await screen.findByRole("dialog", { name: "beach-a.png" });
+    const download = within(viewer).getByRole("link", { name: "Download" });
+    expect(download.getAttribute("href")).toContain("download=1");
+    expect(download.getAttribute("download")).toBe("beach-a.png");
   });
 });

@@ -7,6 +7,7 @@
   import Chips from "./Chips.svelte";
   import MenuBar from "./MenuBar.svelte";
   import Header from "./Header.svelte";
+  import MediaViewer from "./MediaViewer.svelte";
   import Preview from "./Preview.svelte";
   import QueryBar from "./QueryBar.svelte";
   import Results from "./Results.svelte";
@@ -16,6 +17,9 @@
   import StatusBar from "./StatusBar.svelte";
   import Toolbar from "./Toolbar.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { hitKey } from "../lib/ids";
+  import type { Row } from "../lib/types";
+  import { focusedRow, neighbour, viewerKind } from "../lib/viewer";
 
   let {
     view,
@@ -61,6 +65,54 @@
   });
 
   const send = (e: Parameters<Host["send"]>[0]) => host.send(e);
+
+  // The Viewer: the focused picture or video, large, in a dialog over the window (Enter or a double click on
+  // the Hit). On the web Enter on a Hit opens nothing else (the model has no Open there), so the page takes it.
+  // While it is open it is the window's dialog: it has the keys and the focus, the window is inert.
+  let viewer = $state(false);
+  const blocked = $derived(modal || viewer);
+  const viewed: Row | null = $derived(viewer ? focusedRow(view) : null);
+  const previous = $derived(viewer ? neighbour(view, -1) : null);
+  const next = $derived(viewer ? neighbour(view, 1) : null);
+  // the direction the Viewer goes past Hits it cannot show, while the focus moves one by one beyond the rows the view holds
+  let seeking: 1 | -1 | 0 = 0;
+  function openViewer(row: Row) {
+    if (viewerKind(row)) viewer = true;
+  }
+  function closeViewer() {
+    viewer = false;
+    seeking = 0;
+    // the Hit seen last keeps the focus, in the list it came from
+    setTimeout(() => results?.focus(), 0);
+  }
+  function step(direction: 1 | -1) {
+    const target = neighbour(view, direction);
+    if (target === null) {
+      seeking = 0;
+      return;
+    }
+    if (target === "beyond") {
+      // the model moves the focus one Hit on and scrolls the list there; the effect below goes on from it
+      seeking = direction;
+      send({ FocusChanged: "Results" });
+      host.pressKey({ key: direction > 0 ? "ArrowDown" : "ArrowUp", ctrlKey: false, shiftKey: false, altKey: false, metaKey: false }, false);
+      return;
+    }
+    seeking = 0;
+    send({ HitClicked: { hit: hitKey(target), modifier: "Plain" } });
+  }
+  $effect(() => {
+    if (!viewer) return;
+    const row = focusedRow(view);
+    // the Hits went away (another Query, the Source unchecked): nothing is left to view
+    if (view.focused_hit === null || view.mode !== "Results") return untrack(closeViewer);
+    if (seeking === 0 || !row) return;
+    if (viewerKind(row)) {
+      seeking = 0;
+      return;
+    }
+    untrack(() => step(seeking as 1 | -1));
+  });
   let queryBar: ReturnType<typeof QueryBar> | undefined = $state();
   let results: ReturnType<typeof Results> | undefined = $state();
   let sidebar: ReturnType<typeof Sidebar> | undefined = $state();
@@ -94,7 +146,7 @@
   }
   function noteUserAction() {
     // what is done in a dialog over the window is not the window's: the focus is not moved after it
-    if (modal) return;
+    if (blocked) return;
     userAction = true;
     // the view the action causes is built in the same task; later ones are not the User's
     setTimeout(() => (userAction = false), 0);
@@ -102,7 +154,7 @@
 
   $effect(() => {
     const target = view.focus;
-    if (modal) {
+    if (blocked) {
       wasModal = true;
       return;
     }
@@ -145,11 +197,18 @@
   // own handling stops only for keys the model claims.
   const ACTIVATES = "button, a, summary, [role=menuitem], input[type=checkbox], input[type=radio]";
   function onwindowkeydown(e: KeyboardEvent) {
-    if (modal || e.isComposing || e.keyCode === 229) return;
+    if (blocked || e.isComposing || e.keyCode === 229) return;
     const target = e.target as Element | null;
     if (isOtherEditor(target)) return;
     const activation = e.key === "Enter" || e.key === " ";
     if (activation && target?.closest(ACTIVATES)) return;
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (view.focus === "Results" || !!results?.owns(target)) && !queryBar?.owns(target)) {
+      const row = focusedRow(view);
+      if (row && viewerKind(row)) {
+        e.preventDefault();
+        return openViewer(row);
+      }
+    }
     // A key the Query field did not get (the page focus was elsewhere) is typed
     // into the Query by the model.
     if (host.pressKey(e, !!queryBar?.owns(target))) e.preventDefault();
@@ -164,7 +223,7 @@
 
 <div class="window-layout" class:phone={view.phone}>
   <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
-  <div class="underlay" inert={view.sheet !== null || modal}>
+  <div class="underlay" inert={view.sheet !== null || blocked}>
   <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} />
   {#if view.header}<Header header={view.header} {send} {onanother} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} {#if noticeAction}<button type="button" class="small" onclick={noticeAction.run}>{noticeAction.label}</button>{/if} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
@@ -182,7 +241,7 @@
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
       {:else}
-        <Results bind:this={results} {view} {send} {base} {local} thumbnails={host.thumbnails} />
+        <Results bind:this={results} {view} {send} {base} {local} thumbnails={host.thumbnails} onview={openViewer} />
       {/if}
     </main>
     {#if !view.phone && view.preview_open}{@render preview()}{/if}
@@ -198,5 +257,18 @@
     <Sheet bind:this={sheet} label={t("ui-preview")} onclose={() => send({ SheetClosed: "Preview" })}>
       {@render preview()}
     </Sheet>
+  {/if}
+  {#if viewer}
+    <MediaViewer
+      row={viewed}
+      position={view.focused_row === null ? null : view.focused_row + 1}
+      total={view.row_count}
+      canPrevious={previous !== null}
+      canNext={next !== null}
+      onstep={step}
+      onclose={closeViewer}
+      load={(row, signal) => host.loadPreview(row, signal)}
+      resolve={(url) => host.resolve(url)}
+    />
   {/if}
 </div>

@@ -17,6 +17,7 @@
     base,
     local,
     thumbnails,
+    onview,
   }: {
     view: ViewState;
     send: (e: ModelEvent) => void;
@@ -25,6 +26,8 @@
     local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
     /** Fetches the tiles' pictures, those in view first; unset: tiles show only their placeholder. */
     thumbnails?: Pick<ThumbLoader, "request">;
+    /** A double click on a Hit: the page opens it in the Viewer when it is a picture or a video. */
+    onview?: (row: Row) => void;
   } = $props();
 
   // A finger needs taller rows than a mouse pointer (a tablet, a touch laptop).
@@ -425,6 +428,7 @@
               style:height="{cellH}px"
               title={row.hit.name}
               onclick={(e) => click(e, row)}
+              ondblclick={(e) => !e.shiftKey && !e.ctrlKey && !e.metaKey && onview?.(row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
               use:touchHold={(x, y) => openMenu(row, x, y)}
@@ -457,6 +461,7 @@
               style:grid-template-columns={view.view_mode === "details" ? gridColumns : twoLine ? undefined : LIST_COLUMNS}
               style:padding-right={view.view_mode === "details" ? columnsPadding : undefined}
               onclick={(e) => click(e, row)}
+              ondblclick={(e) => !e.shiftKey && !e.ctrlKey && !e.metaKey && onview?.(row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
               use:touchHold={(x, y) => openMenu(row, x, y)}
