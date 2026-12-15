@@ -54,6 +54,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
       return new Response("[]", { status: 200 });
     }) as unknown as typeof fetch,
     base: BASE,
+    objectUrls: { createObjectURL: () => "blob:thumbnail", revokeObjectURL: () => {} },
     state,
     clipboard: { copy: async (text: string) => (written.push(text), true) },
     download: () => {},
@@ -328,14 +329,31 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
   });
 
   it("asks the Server for the thumbnail size it offers", async () => {
-    const { runTimers } = await open();
+    const { runTimers, requests } = await open();
     await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
     await runTimers();
     await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
     await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
     const slider = screen.getByRole("slider") as HTMLInputElement;
     await fireEvent.change(slider, { target: { value: "200" } });
-    await waitFor(() => expect(document.querySelector("img")?.getAttribute("src")).toContain("size=256"));
+    await waitFor(() => expect(requests.some((r) => r.url.includes("/thumbnail?") && r.url.includes("size=256"))).toBe(true));
+  });
+
+  it("shows a tile's placeholder until its thumbnail loads, and the whole name as its tooltip", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+    const img = await waitFor(() => document.querySelector(".thumb img") as HTMLImageElement);
+    const square = img.parentElement!;
+    expect(square.classList.contains("pending")).toBe(true);
+    expect(square.querySelector(".icon")?.textContent).toBe("🖼️");
+    expect(square.closest(".thumb")?.getAttribute("title")).toBe("Beach.jpg");
+    await waitFor(() => expect(img.getAttribute("src")).toBe("blob:thumbnail"));
+    await fireEvent.load(img);
+    expect(square.classList.contains("loaded")).toBe(true);
+    expect(square.classList.contains("pending")).toBe(false);
   });
 
   it("switches the page language when the picker changes", async () => {

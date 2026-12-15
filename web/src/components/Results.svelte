@@ -8,6 +8,7 @@
   import { m, page, t } from "../lib/i18n.svelte";
   import { apiUrl, databasePath } from "../lib/base";
   import type { LocalState } from "../lib/storage";
+  import type { ThumbLoader, ThumbTicket } from "../lib/thumb-loader";
   import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
 
   let {
@@ -15,12 +16,15 @@
     send,
     base,
     local,
+    thumbnails,
   }: {
     view: ViewState;
     send: (e: ModelEvent) => void;
     base: string;
     /** Where the dragged column widths are kept (the browser's storage); without it they last as long as this component. */
     local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
+    /** Fetches the tiles' pictures, those in view first; unset: tiles show only their placeholder. */
+    thumbnails?: Pick<ThumbLoader, "request">;
   } = $props();
 
   // A finger needs taller rows than a mouse pointer (a tablet, a touch laptop).
@@ -47,11 +51,14 @@
   let menuAt = $state({ x: 0, y: 0 });
 
   const thumbs = $derived(view.view_mode === "thumbnails");
-  const cell = $derived((view.thumbnail_size ?? 128) + 36);
-  const perRow = $derived(thumbs ? Math.max(1, Math.floor(viewportW / cell)) : 1);
+  // A tile: the square picture plus room for two lines of name below it (12px font on 16px lines), inside 6px padding.
+  const thumbSize = $derived(view.thumbnail_size ?? 128);
+  const cellW = $derived(thumbSize + 16);
+  const cellH = $derived(thumbSize + 6 + 4 + 32 + 6);
+  const perRow = $derived(thumbs ? Math.max(1, Math.floor(viewportW / cellW)) : 1);
   const twoLine = $derived(view.phone && view.view_mode === "list");
   const rowH = $derived(twoLine ? PHONE_ROW_H : ROW_H);
-  const lineH = $derived(thumbs ? cell : rowH);
+  const lineH = $derived(thumbs ? cellH : rowH);
   const lines = $derived(Math.ceil(view.row_count / perRow));
   const firstLine = $derived(Math.max(0, Math.floor(scrollTop / lineH) - OVERSCAN));
   const lastLine = $derived(Math.min(lines, Math.ceil((scrollTop + viewportH) / lineH) + OVERSCAN));
@@ -233,6 +240,53 @@
   function icon(row: Row): string {
     return row.hit.type === "dir" ? "📁" : row.hit.type === "link" ? "🔗" : "📄";
   }
+  // The tile's placeholder: what kind of file it is, until (or instead of) its thumbnail.
+  const IMAGE_EXTS = new Set(["jpg", "jpeg", "jpe", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "svg", "ico", "jxl", "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "psd"]);
+  const VIDEO_EXTS = new Set(["mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "flv", "mpg", "mpeg", "3gp", "ts", "mts", "m2ts", "ogv"]);
+  const AUDIO_EXTS = new Set(["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "wma"]);
+  function tileIcon(row: Row): string {
+    if (row.hit.type !== "file") return icon(row);
+    const dot = row.hit.name.lastIndexOf(".");
+    const ext = dot > 0 ? row.hit.name.slice(dot + 1).toLowerCase() : "";
+    if (IMAGE_EXTS.has(ext)) return "🖼️";
+    if (VIDEO_EXTS.has(ext)) return "🎞️";
+    if (AUDIO_EXTS.has(ext)) return "🎵";
+    if (ext === "pdf") return "📕";
+    return "📄";
+  }
+  // How far a line of tiles is from the view: 0 inside it, else how many lines away (the overscan above and below).
+  const viewFirst = $derived(Math.floor(scrollTop / lineH));
+  const viewLast = $derived(Math.ceil((scrollTop + viewportH) / lineH) - 1);
+  function linesAway(line: number): number {
+    return line < viewFirst ? viewFirst - line : line > viewLast ? line - viewLast : 0;
+  }
+  function noThumbnail(img: HTMLImageElement) {
+    img.parentElement?.classList.remove("pending");
+    img.hidden = true;
+  }
+  // The tile's picture through the loader, so tiles in view are fetched first and a tile that leaves stops its request.
+  function thumbnail(img: HTMLImageElement, params: { url: string; priority: number }) {
+    let url = params.url;
+    let ticket: ThumbTicket | null = null;
+    const start = () => {
+      if (!thumbnails) return noThumbnail(img);
+      ticket = thumbnails.request(url, params.priority, (src) => (src ? (img.src = src) : noThumbnail(img)));
+    };
+    start();
+    return {
+      update(next: { url: string; priority: number }) {
+        if (next.url !== url) {
+          ticket?.cancel();
+          url = next.url;
+          params = next;
+          start();
+        } else ticket?.setPriority(next.priority);
+      },
+      destroy() {
+        ticket?.cancel();
+      },
+    };
+  }
   function thumbUrl(row: Row): string {
     const p = databasePath(row.source, "thumbnail", row.hit.path, `&size=${view.thumbnail_bucket ?? 128}`);
     return apiUrl(base, p);
@@ -357,8 +411,8 @@
     onfocus={() => send({ FocusChanged: "Results" })}
   >
     <div class="spacer" style:height="{lines * lineH}px">
-      <div class="window" class:grid={thumbs} style:transform="translateY({firstLine * lineH}px)" style:grid-template-columns={thumbs ? `repeat(${perRow}, ${cell}px)` : undefined}>
-        {#each visible as row (row.source + "\u0000" + row.hit.path)}
+      <div class="window" class:grid={thumbs} style:transform="translateY({firstLine * lineH}px)" style:grid-template-columns={thumbs ? `repeat(${perRow}, ${cellW}px)` : undefined}>
+        {#each visible as row, i (row.source + "\u0000" + row.hit.path)}
           {#if thumbs}
             <div
               role="option"
@@ -367,21 +421,28 @@
               class="thumb"
               class:selected={row.selected}
               class:focused={sameHit(row, view.focused_hit)}
-              style:width="{cell}px"
-              style:height="{cell}px"
+              style:width="{cellW}px"
+              style:height="{cellH}px"
+              title={row.hit.name}
               onclick={(e) => click(e, row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
               use:touchHold={(x, y) => openMenu(row, x, y)}
             >
-              <span class="thumb-image">
-                <span class="icon" aria-hidden="true">{icon(row)}</span>
+              <span class="thumb-image" class:pending={row.hit.type === "file"} style:width="{thumbSize}px" style:height="{thumbSize}px">
+                <span class="icon" aria-hidden="true">{tileIcon(row)}</span>
                 {#if row.hit.type === "file"}
-                  <img src={thumbUrl(row)} alt="" loading="lazy" onerror={(e) => e.currentTarget.remove()} />
+                  <!-- Hidden until it has loaded: until then (and when there is none) the placeholder shows. -->
+                  <img
+                    alt=""
+                    use:thumbnail={{ url: thumbUrl(row), priority: linesAway(firstLine + Math.floor(i / perRow)) }}
+                    onload={(e) => e.currentTarget.parentElement?.classList.replace("pending", "loaded")}
+                    onerror={(e) => noThumbnail(e.currentTarget as HTMLImageElement)}
+                  />
                 {/if}
+                {#if row.has_web_link}<span class="thumb-badge">{@render globe()}</span>{/if}
               </span>
-              <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
-              {#if row.has_web_link}{@render globe()}{/if}
+              <span class="name thumb-name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
             </div>
           {:else}
             <div

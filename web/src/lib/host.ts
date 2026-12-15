@@ -6,6 +6,7 @@ import { ModelRunner } from "./model-runner";
 import { keyEvent, type KeyLike } from "./keys";
 import { hitLink } from "./links";
 import { runServerSearch } from "./search";
+import { ThumbLoader, type ObjectUrls } from "./thumb-loader";
 import { configChangedPart, SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
 import { isSavedSearch, type LocalState } from "./storage";
 import type { UpdateEnds } from "./update-ends";
@@ -19,6 +20,8 @@ export interface EventSourceLike {
 
 export interface HostDeps {
   fetch: typeof fetch;
+  /** Makes the Thumbnails view's fetched pictures showable; unset: the browser's `URL` (none in a browser without it: tiles keep their placeholder). */
+  objectUrls?: ObjectUrls | null;
   /** The base URL (`document.baseURI`); every API call is relative to it. */
   base: string;
   state: LocalState;
@@ -157,6 +160,8 @@ export class Host extends ModelRunner<ModelCommand> {
   private eventAttempts = 0;
   private eventsFailedShown = false;
   private local: LocalHost | null;
+  /** The Thumbnails view's pictures, fetched in view order (see `thumb-loader.ts`). */
+  readonly thumbnails: ThumbLoader;
 
   constructor(
     protected model: Model,
@@ -167,6 +172,8 @@ export class Host extends ModelRunner<ModelCommand> {
     this.contentPermission = deps.contentPermission ?? true;
     this.databases = deps.databases;
     this.local = deps.local?.((event) => this.send(event)) ?? null;
+    const objectUrls = deps.objectUrls !== undefined ? deps.objectUrls : typeof URL.createObjectURL === "function" ? URL : null;
+    this.thumbnails = new ThumbLoader({ fetch: deps.fetch, objectUrls });
   }
 
   /** The current view. */
@@ -231,6 +238,7 @@ export class Host extends ModelRunner<ModelCommand> {
 
   close(): void {
     this.closed = true;
+    this.thumbnails.close();
     this.local?.close();
     for (const c of this.searches.values()) c.abort();
     this.searches.clear();

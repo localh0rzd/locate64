@@ -179,9 +179,21 @@ input::-ms-reveal { display: none; }
 mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .folded { color: var(--muted); }
 .globe { color: var(--accent); }
-.thumb { display: flex; flex-direction: column; align-items: center; padding: 6px; gap: 4px; overflow: hidden; }
-.thumb-image { position: relative; flex: 1; width: 100%; display: flex; align-items: center; justify-content: center; font-size: 40px; overflow: hidden; }
-.thumb-image img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--bg); }
+.thumb { display: flex; flex-direction: column; align-items: center; box-sizing: border-box; padding: 6px; gap: 4px; overflow: hidden; border-radius: 6px; cursor: default; }
+.thumb:not(.selected):hover { background: color-mix(in srgb, var(--select) 45%, transparent); }
+/* The picture's square: a placeholder (the kind of file, on a faint tile) until the thumbnail has loaded, which then covers it. */
+.thumb-image { position: relative; flex: none; display: flex; align-items: center; justify-content: center; font-size: 40px; overflow: hidden; border-radius: 4px; background: color-mix(in srgb, var(--line) 35%, transparent); }
+.thumb-image .icon { opacity: 0.55; }
+.thumb-image.pending .icon { animation: thumb-pulse 1.4s ease-in-out infinite; }
+.thumb-image.loaded { background: none; }
+.thumb-image img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity 0.15s; }
+.thumb-image.loaded img { opacity: 1; }
+.thumb-image.loaded .icon { visibility: hidden; }
+.thumb-badge { position: absolute; right: 2px; bottom: 2px; z-index: 1; font-size: 14px; line-height: 1; }
+@keyframes thumb-pulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .thumb-image.pending .icon { animation: none; } }
+/* Two lines at most, broken anywhere (file names rarely have spaces), cut with an ellipsis; the tile's tooltip has the whole name. */
+.thumb-name { flex: none; width: 100%; height: 32px; font-size: 12px; line-height: 16px; text-align: center; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .new-above { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); z-index: 10; background: var(--accent); color: #fff; border-radius: 999px; }
 .preview { position: relative; border-left: 1px solid var(--line); padding: 16px; overflow: auto; overflow-wrap: anywhere; background: var(--panel); flex: none; }
 .resize-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; }

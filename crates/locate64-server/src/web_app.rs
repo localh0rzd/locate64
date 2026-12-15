@@ -18,8 +18,11 @@ include!(concat!(env!("OUT_DIR"), "/web_bundle.rs"));
 /// Where `index.html` learns the base path.
 pub const BASE_PLACEHOLDER: &str = "%LOCATE64_BASE_HREF%";
 
+/// `img-src` allows `blob:` for the Thumbnails view: the page fetches its
+/// pictures itself, those in view first, and shows them as object URLs
+/// (`web/src/lib/thumb-loader.ts`). Only the page's own script makes those.
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'self'; \
+style-src 'self'; img-src 'self' blob:; media-src 'self'; font-src 'self'; connect-src 'self'; \
 manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone)]

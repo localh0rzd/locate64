@@ -176,7 +176,7 @@ async fn app_responses_carry_the_security_headers() {
         for part in [
             "script-src 'self' 'wasm-unsafe-eval'",
             "style-src 'self'",
-            "img-src 'self'",
+            "img-src 'self' blob:",
             "media-src 'self'",
             "connect-src 'self'",
             "frame-ancestors 'none'",

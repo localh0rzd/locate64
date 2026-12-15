@@ -30,7 +30,7 @@
     noticeAction = null,
   }: {
     view: ViewState;
-    host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve">;
+    host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve"> & Partial<Pick<Host, "thumbnails">>;
     base: string;
     notice: string | null;
     ondismiss: () => void;
@@ -182,7 +182,7 @@
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
       {:else}
-        <Results bind:this={results} {view} {send} {base} {local} />
+        <Results bind:this={results} {view} {send} {base} {local} thumbnails={host.thumbnails} />
       {/if}
     </main>
     {#if !view.phone && view.preview_open}{@render preview()}{/if}
