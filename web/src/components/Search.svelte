@@ -26,6 +26,8 @@
     modal = false,
     admin = false,
     local,
+    onanother = null,
+    noticeAction = null,
   }: {
     view: ViewState;
     host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve">;
@@ -38,6 +40,10 @@
     admin?: boolean;
     /** The browser's storage, where the dragged column widths are kept. */
     local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
+    /** Signed in by Cloudflare Access: the User menu offers "Sign in as another user". */
+    onanother?: (() => void) | null;
+    /** An action the notice offers beside its dismiss button. */
+    noticeAction?: { label: string; run: () => void } | null;
   } = $props();
 
   // Busy feedback: a search that lasts BUSY_DELAY_MS dims the Hits and shows a spinner; a fast one shows nothing.
@@ -160,8 +166,8 @@
   <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
   <div class="underlay" inert={view.sheet !== null || modal}>
   <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} />
-  {#if view.header}<Header header={view.header} {send} />{/if}
-  {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
+  {#if view.header}<Header header={view.header} {send} {onanother} />{/if}
+  {#if notice}<p class="notice banner" role="alert">{notice} {#if noticeAction}<button type="button" class="small" onclick={noticeAction.run}>{noticeAction.label}</button>{/if} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
   {#if view.hit_link_gone}<p class="notice banner" role="alert">{t("ui-hit-link-gone")} <button type="button" class="small" onclick={() => send("HitLinkGoneDismissed")}>{t("ui-hit-link-back")}</button></p>{/if}
   <Toolbar {view} {send}>
     {#snippet query()}<QueryBar bind:this={queryBar} {view} send={sendFromQuery} />{/snippet}

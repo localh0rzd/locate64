@@ -37,6 +37,25 @@ describe("the content Permission input of the session", () => {
   });
 });
 
+describe("how the User is signed in", () => {
+  const signIn = async (user: unknown) => {
+    const f = (async (url: string) => (url.endsWith("api/v1/user") ? reply(user) : fetcher([{ name: "a" }])(url))) as unknown as typeof fetch;
+    const result = await loadSession(f, "http://h.example/");
+    if (result.state !== "ready") throw new Error(result.state);
+    return result.session.signIn;
+  };
+
+  it("is what GET /api/v1/user says", async () => {
+    expect(await signIn({ username: "a", is_admin: false, guest: false, sign_in: "cloudflare_access" })).toBe("cloudflare_access");
+    expect(await signIn({ username: "a", is_admin: false, guest: false, sign_in: "session" })).toBe("session");
+  });
+
+  it("is unknown from a Server that does not say, or something it never says", async () => {
+    expect(await signIn({ username: "a", is_admin: false })).toBeNull();
+    expect(await signIn({ username: "a", sign_in: "magic" })).toBeNull();
+  });
+});
+
 describe("loadPublicUrl", () => {
   const answer = (body: unknown, status = 200) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
   it("reads the Public URL from the version endpoint, null when unset, undefined when it can't be read", async () => {

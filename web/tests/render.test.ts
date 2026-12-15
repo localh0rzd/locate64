@@ -65,6 +65,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     onNotice: () => {},
     onLanguage: setLanguage,
     onSignedOut: () => {},
+    navigate: () => {},
   });
   host.start({ admin: false, guest: viewer === "guest" });
   const result = render(Search, { view: host.view(), host, base: BASE, notice: null, ondismiss: () => {}, local: state });

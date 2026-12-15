@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { baseUrl, routeOf, serverKey } from "./lib/base";
-  import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session } from "./lib/bootstrap";
+  import { accessExpired } from "./lib/access";
+  import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session, type SignInKind } from "./lib/bootstrap";
   import { fetchServerInfo } from "./lib/http";
   import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
@@ -34,7 +35,14 @@
   let heldLink: string | null = null;
   const doFetch: typeof fetch = (...args) => fetch(...args);
 
-  let screen = $state<"loading" | "sign-in" | "setup" | "error" | "link-invalid" | "ready">("loading");
+  let screen = $state<"loading" | "sign-in" | "setup" | "error" | "access-expired" | "link-invalid" | "ready">("loading");
+  // How the User of the open window is signed in (Cloudflare Access offers "Sign in as another user", and can end under the page).
+  let signInKind = $state<SignInKind | null>(null);
+  // The sign-in page was asked for by a User who is signed in already: it offers the way back.
+  let canGoBack = $state(false);
+  // The notice a sign-out leaves for the window that follows it; and the held Cloudflare Access logout ("Continue to sign out").
+  let carried: { id: string; text: string } | null = null;
+  let continueSignOut = $state<(() => void) | null>(null);
   let signInFailure = $state<{ retryAfter: number | null } | null>(null);
   // The Admin has no password yet (`server-info.setup_required`, read each time the sign-in page is about to show).
   let setupRequired = $state(false);
@@ -85,6 +93,7 @@
       return;
     }
     screen = "loading";
+    canGoBack = false;
     // A Hit link (`open?db=..&path=..`) stays in the address until the window has followed it, so that a sign-in lands on the Hit.
     const linkQuery = routeOf(base, location) === "open" ? location.search : null;
     const [result] = await Promise.all([loadSession(doFetch, base), publicUrl.refresh()]);
@@ -93,6 +102,12 @@
       dropWindow(); // a resync can end here: the old window must not keep running behind the screen
       // a failed load keeps the Query for the Retry; open() still checks the principal
       if (result.state !== "error") resume = null;
+      // behind Cloudflare Access an ended sign-in looks like a Server that is down: it needs a reload, not a retry
+      if (result.state === "error" && (await accessExpired(doFetch, base))) {
+        if (id === bootId) screen = "access-expired";
+        return;
+      }
+      if (id !== bootId) return;
       // Signed out, the model's route for a Hit link is the sign-in page; the address is left alone, so signing in lands on the Hit.
       if (result.state === "sign-in") showSignIn(result.setupRequired);
       else screen = result.state;
@@ -212,8 +227,11 @@
     own = local.as(session.viewer);
     transformPresets = presets;
     admin = session.admin;
+    signInKind = session.signIn;
     watchTunnel(admin);
-    notice = null;
+    notice = carried;
+    carried = null;
+    continueSignOut = null;
     host = new Host(
       model,
       {
@@ -267,10 +285,17 @@
           settingsHost?.send({ ServerAdminChanged: { server, admin: now } });
         },
         onSignedOut: signedOut,
+        signIn: session.signIn,
+        navigate: (url) => location.assign(url),
+        accessExpired: () => accessExpired(doFetch, base),
+        onAccessExpired: accessEnded,
+        onContinueSignOut: (proceed) => (continueSignOut = proceed),
         onSignIn: () => signInRequested(),
         onSignInForHitLink: () => signInRequested(true),
         onSessionChanged() {
           resume = null; // another principal's Query is not run
+          // a sign-out that could not delete the local data still says so in the window that comes back
+          carried = notice?.id === "local-data-not-deleted" ? notice : null;
           void boot();
         },
         watchVisible(callback) {
@@ -371,6 +396,20 @@
     void signInScreen(bootId);
   }
 
+  /** Cloudflare Access ended under the open window: the page offers to reload, which leads to Cloudflare's login. */
+  function accessEnded() {
+    bootId++;
+    resume = null;
+    dropWindow();
+    screen = "access-expired";
+  }
+
+  /** "Sign in as another user" (Cloudflare Access): the normal sign-in page, with the way back. */
+  function signInAsAnother() {
+    signInRequested();
+    canGoBack = true;
+  }
+
   function signedOut() {
     bootId++; // a boot still waiting must not bring the window back
     resume = null;
@@ -445,13 +484,18 @@
     <button type="button" onclick={boot}>{t("ui-retry")}</button>
   </main>
 {:else if screen === "sign-in"}
-  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} onsetup={setupRequired ? () => showSignIn(true) : null} />
+  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} onsetup={setupRequired ? () => showSignIn(true) : null} onback={canGoBack ? () => void boot() : null} />
+{:else if screen === "access-expired"}
+  <main class="card">
+    <p role="alert">{t("ui-access-expired")}</p>
+    <button type="button" onclick={() => location.reload()}>{t("ui-reload")}</button>
+  </main>
 {:else if screen === "setup"}
   <Setup onsubmit={setup} onsignin={() => ((signInFailure = null), (screen = "sign-in"))} failure={setupFailure} notice={notice?.text ?? null} />
 {:else if screen === "link-invalid"}
   <LinkInvalid />
 {:else if view && host}
-  <Search {view} {host} {base} {admin} {local} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
+  <Search {view} {host} {base} {admin} {local} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} noticeAction={continueSignOut && notice?.id === "local-data-not-deleted-access" ? { label: t("ui-continue-sign-out"), run: continueSignOut } : null} modal={onSettings && !!settingsView} onanother={signInKind === "cloudflare_access" ? signInAsAnother : null} />
   {#if onSettings && settingsView && settingsHost}
     <Settings
       view={settingsView}

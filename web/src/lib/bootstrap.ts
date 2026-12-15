@@ -2,7 +2,19 @@ import { apiUrl, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, errorCode, fetchServerInfo, retryAfterSeconds } from "./http";
 import type { Viewer } from "./types";
 
+/** How `GET /api/v1/user` says the User is signed in. */
+export const SIGN_IN_KINDS = ["session", "token", "trusted_header", "cloudflare_access"] as const;
+export type SignInKind = (typeof SIGN_IN_KINDS)[number];
+
+/** The `sign_in` of a `GET /api/v1/user` answer; `null` when it is absent or something the Server never says. */
+export function signInKindOf(who: unknown): SignInKind | null {
+  const kind = (who as { sign_in?: unknown } | null)?.sign_in;
+  return SIGN_IN_KINDS.find((k) => k === kind) ?? null;
+}
+
 export interface Session {
+  /** How the User is signed in; `null` for the Guest or a Server that does not say. */
+  signIn: SignInKind | null;
   /** The signed-in User; `null` for the Guest. */
   username: string | null;
   viewer: Viewer;
@@ -40,7 +52,7 @@ export async function loadSession(fetcher: typeof fetch, base: string): Promise<
     setupRequired = info?.setupRequired === true;
     if (user.status === 401) return { state: "sign-in", setupRequired };
     if (!user.ok) return { state: "error" };
-    const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean };
+    const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean; sign_in?: string };
     const guest = who.guest === true;
     if (guest && info?.guestHasAccess !== true) return { state: "sign-in", setupRequired };
     const databases = await fetcher(apiUrl(base, "api/v1/databases"), { credentials: "same-origin" });
@@ -51,6 +63,7 @@ export async function loadSession(fetcher: typeof fetch, base: string): Promise<
     return {
       state: "ready",
       session: {
+        signIn: guest ? null : signInKindOf(who),
         username: guest ? null : (who.username ?? null),
         viewer: guest ? "guest" : "user",
         admin: !guest && who.is_admin === true,

@@ -3,7 +3,16 @@
   import { t } from "../lib/i18n.svelte";
   import type { Header, ModelEvent } from "../lib/types";
 
-  let { header, send }: { header: Header; send: (e: ModelEvent) => void } = $props();
+  let {
+    header,
+    send,
+    onanother = null,
+  }: {
+    header: Header;
+    send: (e: ModelEvent) => void;
+    /** Signed in by Cloudflare Access: "Sign in as another user" is offered, and opens the sign-in page. */
+    onanother?: (() => void) | null;
+  } = $props();
   let open = $state(false);
 </script>
 
@@ -31,6 +40,18 @@
     {#if open}
       <ul role="menu" class="menu" use:clamp>
         {#each header.user_menu as item (item)}
+          {#if item === "SignOut" && onanother}
+          <li role="none">
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => {
+                open = false;
+                onanother();
+              }}>{t("ui-sign-in-as-another")}</button
+            >
+          </li>
+          {/if}
           <li role="none">
             <button
               type="button"

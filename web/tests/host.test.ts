@@ -52,9 +52,30 @@ function setup(script?: (e: any) => any[], overrides: Partial<HostDeps> = {}) {
     onNotice: vi.fn(),
     onLanguage: vi.fn(),
     onSignedOut: vi.fn(),
+    navigate: vi.fn(),
     ...overrides,
   };
   return { host: new Host(model, deps), model, deps, timers, fetchCalls, written, downloads };
+}
+
+/** An event stream that stays in the test's hands: `fail()` is a refused stream (the source is closed for good). */
+function fakeStreams() {
+  const sources: { readyState: number; close(): void; addEventListener(name: string, l: () => void): void; listeners: Map<string, () => void> }[] = [];
+  return {
+    eventSource: (() => {
+      const source = {
+        readyState: 2,
+        close() {},
+        listeners: new Map<string, () => void>(),
+        addEventListener(name: string, l: () => void) {
+          this.listeners.set(name, l);
+        },
+      };
+      sources.push(source);
+      return source;
+    }) as unknown as HostDeps["eventSource"],
+    fail: () => sources[0]!.listeners.get("error")!(),
+  };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -891,6 +912,129 @@ describe("Host robustness", () => {
       await flush();
       expect(other.reads).toHaveLength(0);
       expect(t.deps.onSessionChanged).toHaveBeenCalled();
+    });
+  });
+
+  describe("behind Cloudflare Access", () => {
+    const signOutScript = (e: any) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []);
+
+    it("signs out of a Cloudflare Access sign-in by wiping this browser's data and going to the host's logout, ignoring the base path", async () => {
+      const order: string[] = [];
+      const wipe = vi.fn(async () => void order.push("wiped"));
+      const navigate = vi.fn((url: string) => void order.push(url));
+      const t = setup(signOutScript, {
+        signIn: "cloudflare_access",
+        navigate,
+        local: () => ({ handle: () => false, restoreKept: async () => {}, wipe, close: () => {} }),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(order).toEqual(["wiped", "https://h.example/cdn-cgi/access/logout"]);
+      // no session to end, and no sign-in page flashes before the navigation
+      expect(t.fetchCalls).toEqual([]);
+      expect(t.deps.onSignedOut).not.toHaveBeenCalled();
+    });
+
+    it("does not leave silently when the local data cannot be deleted: it says so and goes on when asked", async () => {
+      const navigate = vi.fn();
+      let proceed: (() => void) | undefined;
+      const t = setup(signOutScript, {
+        signIn: "cloudflare_access",
+        navigate,
+        onContinueSignOut: (go) => (proceed = go),
+        local: () => ({ handle: () => false, restoreKept: async () => {}, wipe: () => Promise.reject(new Error("wipe-timeout")), close: () => {} }),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "local-data-not-deleted-access", args: {} });
+      expect(navigate).not.toHaveBeenCalled();
+      proceed!();
+      expect(navigate).toHaveBeenCalledWith("https://h.example/cdn-cgi/access/logout");
+    });
+
+    const asking = (answer: () => Response | Promise<Response>) =>
+      (async (url: string, init?: RequestInit) => {
+        if (init?.method === "DELETE") return new Response(null, { status: 204 });
+        if (String(url).endsWith("api/v1/user")) return answer();
+        return new Response("[]", { status: 200 });
+      }) as unknown as typeof fetch;
+
+    it("reloads the identity after a session ends, when Cloudflare Access names a User", async () => {
+      const t = setup(signOutScript, {
+        signIn: "session",
+        onSessionChanged: vi.fn(),
+        fetch: asking(() => new Response(JSON.stringify({ username: "carol", is_admin: false, guest: false, sign_in: "cloudflare_access" }), { status: 200 })),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(t.deps.onSessionChanged).toHaveBeenCalledTimes(1);
+      expect(t.deps.onSignedOut).not.toHaveBeenCalled();
+    });
+
+    it("keeps the 'local data not deleted' notice through the reboot after a session ends", async () => {
+      const order: string[] = [];
+      const t = setup(signOutScript, {
+        signIn: "session",
+        onNotice: vi.fn(() => void order.push("notice")),
+        onSessionChanged: vi.fn(() => void order.push("reboot")),
+        local: () => ({ handle: () => false, restoreKept: async () => {}, wipe: () => Promise.reject(new Error("x")), close: () => {} }),
+        fetch: asking(() => new Response(JSON.stringify({ username: "carol", sign_in: "cloudflare_access" }), { status: 200 })),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(order).toEqual(["notice", "reboot"]);
+      expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "local-data-not-deleted", args: {} });
+    });
+
+    it("signs out as before when nobody is named after a session ends", async () => {
+      for (const answer of [() => new Response("{}", { status: 401 }), () => new Response(JSON.stringify({ guest: true }), { status: 200 }), () => Promise.reject(new TypeError("network"))]) {
+        const t = setup(signOutScript, { signIn: "session", onSessionChanged: vi.fn(), fetch: asking(answer) });
+        t.host.send("Opened");
+        await flush();
+        expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+        expect(t.deps.onSessionChanged).not.toHaveBeenCalled();
+      }
+    });
+
+    it("tells the page when Cloudflare Access ended, instead of showing the Server as down", async () => {
+      const streams = fakeStreams();
+      const expired = vi.fn(async () => true);
+      const t = setup(undefined, {
+        signIn: "cloudflare_access",
+        accessExpired: expired,
+        onAccessExpired: vi.fn(),
+        eventSource: streams.eventSource,
+      });
+      t.host.start({ admin: false, username: "carol" });
+      streams.fail();
+      await flush();
+      expect(t.deps.onAccessExpired).toHaveBeenCalledTimes(1);
+      expect(t.deps.onNotice).not.toHaveBeenCalledWith({ id: "ui-events-failed", args: {} });
+      expect(t.timers).toEqual([]); // no retry loop
+    });
+
+    it("asks about the expiry for any sign-in, a session included", async () => {
+      const streams = fakeStreams();
+      const t = setup(undefined, { signIn: "session", accessExpired: async () => true, onAccessExpired: vi.fn(), eventSource: streams.eventSource });
+      t.host.start({ admin: false, username: "admin" });
+      streams.fail();
+      await flush();
+      expect(t.deps.onAccessExpired).toHaveBeenCalledTimes(1);
+    });
+
+    it("still says the stream failed when Cloudflare Access did not end", async () => {
+      const streams = fakeStreams();
+      const t = setup(undefined, {
+        signIn: "cloudflare_access",
+        accessExpired: async () => false,
+        onAccessExpired: vi.fn(),
+        eventSource: streams.eventSource,
+      });
+      t.host.start({ admin: false, username: "carol" });
+      streams.fail();
+      await flush();
+      expect(t.deps.onAccessExpired).not.toHaveBeenCalled();
+      expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "ui-events-failed", args: {} });
     });
   });
 

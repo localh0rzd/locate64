@@ -6,6 +6,7 @@
     failure,
     notice = null,
     onsetup = null,
+    onback = null,
   }: {
     onsubmit: (username: string, password: string) => void;
     failure: { retryAfter: number | null } | null;
@@ -13,6 +14,8 @@
     notice?: string | null;
     /** Setup is still required: the way back to the setup page. */
     onsetup?: (() => void) | null;
+    /** Someone is signed in already (by Cloudflare Access) and asked for another User: the way back without signing in. */
+    onback?: (() => void) | null;
   } = $props();
   let username = $state("");
   let password = $state("");
@@ -32,5 +35,6 @@
     {#if failure}<p class="query-error" role="alert">{failure.retryAfter === null ? t("ui-sign-in-failed") : t("ui-sign-in-rate-limited", { seconds: failure.retryAfter })}</p>{/if}
     <button type="submit">{t("ui-sign-in")}</button>
   </form>
+  {#if onback}<button type="button" onclick={onback}>{t("ui-sign-in-back")}</button>{/if}
   {#if onsetup}<button type="button" onclick={onsetup}>{t("ui-setup-back")}</button>{/if}
 </main>

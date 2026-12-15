@@ -69,6 +69,7 @@ async function open(metered: boolean, guest = false, page: { root?: ReturnType<t
     onNotice: vi.fn(),
     onLanguage: vi.fn(),
     onSignedOut: vi.fn(),
+    navigate: vi.fn(),
     local: (send) => {
       local = new LocalSearch({ client, wipeDirect: async () => {}, discardDirect: async () => {}, key, base: BASE, send: (e) => (events.push(e), send(e)), now: () => 5_000_000, timeZone: "UTC", persist: async () => true, enabled: kept, exportSize: async () => 4096 });
       const inner = local.handle.bind(local);

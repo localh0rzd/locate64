@@ -1,4 +1,4 @@
-import { contentPermissionOf } from "./bootstrap";
+import { contentPermissionOf, signInKindOf, type SignInKind } from "./bootstrap";
 import { apiUrl, databasePath, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS, retryAfterSeconds } from "./http";
 import { hitKey, savedKey } from "./ids";
@@ -49,6 +49,22 @@ export interface HostDeps {
   onAdminChanged?(admin: boolean): void;
   /** The session is over: signed out, or the Server answered 401. */
   onSignedOut(): void;
+  /** How `GET /api/v1/user` said the User is signed in. Only `cloudflare_access` and `session` change what the Host does. */
+  signIn?: SignInKind | null;
+  /** Leaves the page for `url` (the Cloudflare Access logout). */
+  navigate(url: string): void;
+  /**
+   * The browser's data could not be deleted before the Cloudflare Access logout: the page says so and offers "Continue to sign
+   * out", which calls `proceed`. The Host does not leave the page by itself then.
+   */
+  onContinueSignOut?(proceed: () => void): void;
+  /**
+   * Cloudflare Access ended while the page was open (its edge redirects every request to its login, which fails as a network
+   * error). Asked when the event stream fails; true means the page offers to reload instead of showing the Server as down.
+   */
+  accessExpired?(): Promise<boolean>;
+  /** `accessExpired` said yes. */
+  onAccessExpired?(): void;
   /** The Guest chose Sign in: the page shows the sign-in form. */
   onSignIn?(): void;
   /** A followed Hit link settled for the Guest without the Hit: the page shows the sign-in form, and signing in leads on to the Hit. */
@@ -334,12 +350,26 @@ export class Host extends ModelRunner<ModelCommand> {
     // dropped one reconnects by itself.
     source.addEventListener("error", () => {
       if (source.readyState !== EVENT_SOURCE_CLOSED || this.closed) return;
-      if (!this.eventsFailedShown) {
-        this.eventsFailedShown = true;
-        this.deps.onNotice({ id: "ui-events-failed", args: {} });
+      const expired = this.deps.accessExpired;
+      if (expired) {
+        void expired().then((ended) => {
+          if (this.closed) return;
+          if (!ended) return this.eventsFailed();
+          this.close();
+          this.deps.onAccessExpired?.();
+        });
+        return;
       }
-      this.retryEvents();
+      this.eventsFailed();
     });
+  }
+
+  private eventsFailed(): void {
+    if (!this.eventsFailedShown) {
+      this.eventsFailedShown = true;
+      this.deps.onNotice({ id: "ui-events-failed", args: {} });
+    }
+    this.retryEvents();
   }
 
   /** Opens the event stream again after a pause that doubles up to a cap; a 401 on the way means the session is over. */
@@ -625,6 +655,7 @@ export class Host extends ModelRunner<ModelCommand> {
 
   private async signOut(): Promise<void> {
     this.signingOut = true; // the sign-out always ends in `signedOut()`, so the flag never needs to go back
+    if (this.deps.signIn === "cloudflare_access") return this.signOutOfAccess();
     try {
       await this.deps.fetch(apiUrl(this.deps.base, "api/v1/session"), {
         method: "DELETE",
@@ -642,7 +673,44 @@ export class Host extends ModelRunner<ModelCommand> {
     } catch {
       this.deps.onNotice({ id: "local-data-not-deleted", args: {} });
     } finally {
-      this.signedOut();
+      await this.signedOutOrNamed();
     }
+  }
+
+  /** Cloudflare Access signed this User in: there is no session to end. The browser's data goes, then Cloudflare's own logout. */
+  private async signOutOfAccess(): Promise<void> {
+    const leave = () => {
+      this.close();
+      // the root of the host: the logout is Cloudflare's, not below the base path
+      this.deps.navigate(new URL("/cdn-cgi/access/logout", this.deps.base).toString());
+    };
+    try {
+      await this.local?.wipe();
+    } catch {
+      // not silently: the page leaves for good, so the User decides whether to go on
+      this.deps.onNotice({ id: "local-data-not-deleted-access", args: {} });
+      if (this.deps.onContinueSignOut) return this.deps.onContinueSignOut(leave);
+    }
+    leave();
+  }
+
+  /**
+   * A session just ended. Behind Cloudflare Access the same browser is still signed in there: the page reads who the Server
+   * sees now and comes back as that User. Anything else (nobody, the Guest, an error) is the sign-out it always was.
+   */
+  private async signedOutOrNamed(): Promise<void> {
+    if (this.deps.signIn === "session" && this.deps.onSessionChanged) {
+      try {
+        const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/user"), { credentials: "same-origin" });
+        const named = response.ok ? signInKindOf(await response.json()) : null;
+        if (named === "cloudflare_access" && !this.closed) {
+          this.close();
+          return this.deps.onSessionChanged();
+        }
+      } catch {
+        // not named: the sign-out stands
+      }
+    }
+    this.signedOut();
   }
 }
