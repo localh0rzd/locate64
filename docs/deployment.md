@@ -927,6 +927,33 @@ seed file: C:\ProgramData\locate64\seed.toml
 data directory: C:\ProgramData\locate64
 ```
 
+### The Tunnel in a Service
+
+With `tunnel_token` in the seed file, the Service starts `cloudflared` itself
+and stops it with the Server.
+
+- **Where cloudflared is found.** On the Service's own `PATH`, not yours: a
+  systemd unit typically has `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, and the
+  Windows Service has the machine's `PATH` (a per-user install directory is
+  not on it). Anywhere else, set `cloudflared_path = "/opt/cloudflared/cloudflared"` in the
+  seed file. When the program is missing or the Service's account cannot run
+  it, the Server logs an error that names what it tried and this setting, and
+  goes on serving.
+- **Linux.** The hardened unit lets cloudflared connect out over IPv4, IPv6
+  (TCP and QUIC) and netlink (`RestrictAddressFamilies=AF_INET AF_INET6
+  AF_UNIX AF_NETLINK`). cloudflared is in the unit's cgroup, so stopping or
+  killing the Service (`KillMode=control-group`) leaves none behind. cloudflared's
+  warnings about the UDP buffer size and "ICMP proxy unavailable" are expected
+  under the hardened unit and harmless.
+- **Windows.** cloudflared is put in a Job Object that the system closes with
+  the Server, so it ends when the Service stops or is killed. It has no stop
+  signal there, so it is ended at once, without its drain grace: a Service has
+  no console for CTRL_BREAK.
+- **The token** is in the seed file, which only the Service's account (and
+  root, SYSTEM and Administrators) can read, as `admin_password` and
+  `oidc_client_secret` are. The Server passes it to cloudflared through its
+  environment only.
+
 ### Upgrading, changing a flag, removing
 
 **Upgrade by reinstalling:** put the new binary in place (on Windows run `net stop locate64-server` first: the running Service locks `locate64.exe`; install starts it again. On Linux replace the file with `install` or `mv`, not `cp`, which fails with "Text file busy" on a running binary) and run `locate64

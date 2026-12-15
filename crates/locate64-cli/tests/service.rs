@@ -154,13 +154,17 @@ fn dry_run_prints_the_unit_and_the_starter_seed_and_writes_nothing() {
     assert!(files_under(env.root.path()).is_empty());
 }
 
-#[test]
-fn the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences() {
-    let example = fs::read_to_string(
+fn example_unit() -> String {
+    fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/systemd/locate64-server.service"),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences() {
+    let example = example_unit();
     let env = Env::new();
     let out = env.run(&["install", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -181,6 +185,52 @@ fn the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences
         "--config %d/seed.toml --data-dir /var/lib/locate64"
     );
     assert_eq!(exec_args(&rendered), exec_args(&example));
+}
+
+/// The value of the setting `name` in a unit text.
+fn unit_setting(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .map(str::to_string)
+}
+
+/// cloudflared runs in the Service's cgroup under the same hardening: it
+/// reaches the internet over IPv4/IPv6 (TCP and QUIC), its Go runtime asks the
+/// kernel for the interfaces over netlink, and it dies with the unit.
+#[test]
+fn the_unit_lets_cloudflared_connect_and_stops_it_with_the_cgroup() {
+    let example = example_unit();
+    let env = Env::new();
+    let out = env.run(&["install", "--dry-run"]);
+    let rendered = stdout(&out);
+    for unit in [&rendered, &example] {
+        let families = unit_setting(unit, "RestrictAddressFamilies").unwrap();
+        let families: Vec<&str> = families.split_whitespace().collect();
+        assert_eq!(
+            families,
+            ["AF_INET", "AF_INET6", "AF_UNIX", "AF_NETLINK"],
+            "{unit}"
+        );
+        assert_eq!(
+            unit_setting(unit, "KillMode").as_deref(),
+            Some("control-group")
+        );
+        // the Server's default shutdown grace is 10 s; cloudflared's stop is within it
+        let timeout: u64 = unit_setting(unit, "TimeoutStopSec")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(timeout > 10, "{timeout}");
+        // nothing that would keep a Go program or its outbound traffic from running
+        for denied in [
+            "PrivateNetwork",
+            "IPAddressDeny",
+            "SystemCallFilter",
+            "MemoryDenyWriteExecute",
+        ] {
+            assert_eq!(unit_setting(unit, denied), None, "{denied}");
+        }
+    }
 }
 
 #[test]

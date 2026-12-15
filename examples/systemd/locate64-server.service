@@ -32,8 +32,12 @@ LoadCredential=seed.toml:/etc/locate64/seed.toml
 
 # Stop: on SIGTERM the Server lets requests and Updates finish for
 # shutdown_grace_seconds (default 10) and exits. systemd kills it after
-# TimeoutStopSec=, so keep the grace below this ceiling.
+# TimeoutStopSec=, so keep the grace below this ceiling. The Server also gives
+# cloudflared its SIGTERM within that grace; KillMode=control-group (systemd's
+# default, stated here so it stays) then kills whatever is left in the unit's
+# cgroup, so no cloudflared outlives a stopped or killed Server.
 TimeoutStopSec=30
+KillMode=control-group
 Restart=on-failure
 RestartSec=5
 
@@ -61,7 +65,11 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_INET and AF_INET6 cover the Server's own sockets and the outbound TCP and
+# UDP (QUIC) of cloudflared, which the Server starts for the Tunnel.
+# AF_NETLINK lets cloudflared's Go runtime list the network interfaces; with no
+# capabilities it cannot change them.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

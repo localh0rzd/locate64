@@ -426,7 +426,12 @@ esac
         let TunnelState::Failed { error, .. } = t.server.tunnel_state() else {
             panic!("{:?}", t.server.tunnel_state())
         };
-        assert!(error.contains("locate64-no-cloudflared"), "{error}");
+        assert!(
+            error.contains("/nonexistent/locate64-no-cloudflared"),
+            "{error}"
+        );
+        // the way out is named: the seed file's setting
+        assert!(error.contains("cloudflared_path = \"...\""), "{error}");
         let line = t.log.line_containing("locate64-no-cloudflared").await;
         assert!(line.contains("cloudflared"), "{line}");
         // the Server goes on serving

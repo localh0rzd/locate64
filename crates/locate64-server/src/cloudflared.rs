@@ -337,7 +337,7 @@ impl Supervisor {
             .spawn()
             .map_err(|e| {
                 format!(
-                    "cannot start cloudflared ({}): {e}; set LOCATE64_CLOUDFLARED_PATH",
+                    "cannot start cloudflared ({}): {e}; {CLOUDFLARED_PATH_HINT}",
                     program.display()
                 )
             })?;
@@ -397,18 +397,31 @@ async fn stop_requested(stopped: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
+/// What to do when cloudflared cannot be found or started.
+const CLOUDFLARED_PATH_HINT: &str = "install it where the Server's PATH finds it, or set `cloudflared_path = \"...\"` in the seed file (LOCATE64_CLOUDFLARED_PATH)";
+
 /// The executable `setting` names. On Windows the name is left to the
 /// system, which searches `PATH` and adds `.exe`.
 fn find_program(setting: &str) -> Result<PathBuf, String> {
+    find_program_in(setting, std::env::var_os("PATH"))
+}
+
+fn find_program_in(setting: &str, search: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
+        let _ = search;
         Ok(PathBuf::from(setting))
     }
     #[cfg(not(windows))]
     {
-        crate::subprocess::resolve(setting, std::env::var_os("PATH")).ok_or_else(|| {
+        let searched = match (&search, setting.contains('/')) {
+            (_, true) => String::new(),
+            (Some(path), false) => format!(" (the Server's PATH: {})", path.to_string_lossy()),
+            (None, false) => " (the Server has no PATH)".to_string(),
+        };
+        crate::subprocess::resolve(setting, search).ok_or_else(|| {
             format!(
-                "cloudflared not found: `{setting}` is not an executable file or a program in PATH; install it or set LOCATE64_CLOUDFLARED_PATH"
+                "cloudflared not found: `{setting}` is not an executable file{searched}; {CLOUDFLARED_PATH_HINT}"
             )
         })
     }
@@ -687,7 +700,13 @@ fn tie_to_server(child: &tokio::process::Child) -> std::io::Result<crate::subpro
         .raw_handle()
         .ok_or_else(|| Error::other("cloudflared has already ended"))?;
     if !job.assign(process) {
-        return Err(Error::last_os_error());
+        // e.g. the Service already runs in a Job Object that forbids a new one
+        // (before Windows 8 jobs could not nest). The child is still suspended
+        // and is killed when `child` is dropped, so nothing is left behind.
+        let e = Error::last_os_error();
+        return Err(Error::other(format!(
+            "AssignProcessToJobObject failed, so cloudflared is not started: {e}"
+        )));
     }
     // the child was made suspended: it runs only once it is in the job
     let pid = child
@@ -715,6 +734,29 @@ mod tests {
         );
         assert_eq!(parse_version("cloudflared version DEV"), None);
         assert_eq!(parse_version(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_not_found_names_what_was_tried_and_the_seed_setting() {
+        use std::ffi::OsString;
+        let none = find_program_in(
+            "cloudflared",
+            Some(OsString::from("/nonexistent-a:/nonexistent-b")),
+        )
+        .unwrap_err();
+        assert!(none.contains("`cloudflared`"), "{none}");
+        assert!(none.contains("/nonexistent-a:/nonexistent-b"), "{none}");
+        assert!(none.contains("cloudflared_path = \"...\""), "{none}");
+        let no_path = find_program_in("cloudflared", None).unwrap_err();
+        assert!(no_path.contains("no PATH"), "{no_path}");
+        // a file that is there but not executable is no program either
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cloudflared");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        let err = find_program_in(file.to_str().unwrap(), None).unwrap_err();
+        assert!(err.contains(file.to_str().unwrap()), "{err}");
+        assert!(err.contains("cloudflared_path = \"...\""), "{err}");
     }
 
     #[test]
