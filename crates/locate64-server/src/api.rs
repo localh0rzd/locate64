@@ -1209,32 +1209,23 @@ async fn sign_in(
 /// token instead; the proxy owns the header sign-in). A session from an OIDC
 /// browser sign-in answers `200` with the provider's `logout_url` for the
 /// browser to go to (when the provider logout is on and possible), else `204`.
-async fn sign_out(
-    State(app): Shared,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    via: crate::tunnel::ViaTunnel,
-    headers: axum::http::HeaderMap,
-    user: AuthUser,
-) -> Result<Response, ApiError> {
+async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiError> {
     let Credential::Session(secret) = user.credential else {
         return Err(ApiError::invalid_request());
     };
     let hash = hash_secret(&secret);
     let id_token = app.store.take_session(&hash)?;
     let clear = [(header::SET_COOKIE, app.cookie("", 0))];
-    if let (Some(id_token), Some(oidc)) = (id_token, app.oidc()) {
-        if let Some(logout_url) = oidc
-            .logout_url(&app, via, peer.ip(), &headers, &id_token)
-            .await
-        {
-            // the address carries the ID token: never cached
-            return Ok((
-                clear,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({"logout_url": logout_url})),
-            )
-                .into_response());
-        }
+    if let (Some(id_token), Some(oidc)) = (id_token, app.oidc())
+        && let Some(logout_url) = oidc.logout_url(&app, &id_token).await
+    {
+        // the address carries the ID token: never cached
+        return Ok((
+            clear,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"logout_url": logout_url})),
+        )
+            .into_response());
     }
     Ok((StatusCode::NO_CONTENT, clear).into_response())
 }

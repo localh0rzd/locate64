@@ -548,10 +548,6 @@ Register this redirect URL with the provider:
 `https://files.example.com/locate64/api/v1/oidc/callback` (or exactly the
 `LOCATE64_OIDC_REDIRECT_URL` you set).
 
-Register this post-logout URL too, when the provider logout is on:
-`<Public URL>/?signed-out`, for example `https://files.example.com/locate64/?signed-out`
-(base path included; without a Public URL, the address the browser used).
-
 Caveats:
 
 - **Provider logout.** By default, signing out of a web session that came from
@@ -561,11 +557,10 @@ Caveats:
   UI wipes this browser's local data and goes to the provider's
   `end_session_endpoint` (OIDC RP-Initiated Logout 1.0) with `id_token_hint`
   (the ID token, kept with the session and dropped with it; never logged or
-  audited), `client_id` and `post_logout_redirect_uri`
-  (`<Public URL>/?signed-out`). The provider only sends the browser back when
-  that address is registered with it (some providers refuse the logout
-  otherwise). The web UI then shows the sign-in card with its **Sign in**
-  button. It needs a provider that announces an `end_session_endpoint` in its
+  audited) and `client_id`, but no `post_logout_redirect_uri`:
+  the browser stays on the provider's own "logged out" page (authentik's offers
+  to log back in or to log out of authentik too), and nothing needs
+  registering at the provider. It needs a provider that announces an `end_session_endpoint` in its
   discovery document (an unusable one, such as `http` off loopback, is ignored
   with a warning in the log), and is skipped when the provider cannot be asked
   at sign-out: the local sign-out always succeeds. Set

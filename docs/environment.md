@@ -117,7 +117,7 @@ an error. See [OIDC sign-in](deployment.md#oidc-sign-in).
 | `LOCATE64_OIDC_AUTO_CREATE` | `false` | Switch: create an unknown User on first sign-in instead of refusing |
 | `LOCATE64_OIDC_CA_FILE` | none | PEM file of CA certificates to trust besides the bundled web roots |
 | `LOCATE64_OIDC_ALLOW_HTTP` | `false` | Switch: allow an `http` provider that is not on a loopback host |
-| `LOCATE64_OIDC_PROVIDER_LOGOUT` | `true` | Switch: signing out of the web UI also ends the provider's session (OIDC RP-Initiated Logout), when the provider announces an `end_session_endpoint`. `false` ends only the Server's session. The post-logout address `<Public URL>/?signed-out` must be registered at the provider |
+| `LOCATE64_OIDC_PROVIDER_LOGOUT` | `true` | Switch: signing out of the web UI also ends the provider's session (OIDC RP-Initiated Logout), when the provider announces an `end_session_endpoint`. `false` ends only the Server's session. The browser stays on the provider's "logged out" page; no post-logout address is registered |
 | `LOCATE64_OIDC_EXTERNAL_URL` | none | Old alias: its value plus the base path is the Public URL when `LOCATE64_PUBLIC_URL` is not set |
 
 ### Guest access

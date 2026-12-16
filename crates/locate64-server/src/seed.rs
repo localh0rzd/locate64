@@ -894,8 +894,8 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `oidc_provider_logout` (signing out of a browser session from an OIDC
 ///   sign-in also ends the provider's session, by OIDC RP-Initiated Logout,
 ///   when the provider announces an `end_session_endpoint`; default true,
-///   false ends only the Server's session; the post-logout address
-///   `<Public URL>/?signed-out` must be registered at the provider). ID
+///   false ends only the Server's session; the browser stays on the
+///   provider's "logged out" page). ID
 ///   tokens must be signed with RS256. Sign-in
 ///   starts at `GET /api/v1/oidc/login`;
 /// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a

@@ -24,12 +24,12 @@ you want to.
   Server. `default-provider-authorization-implicit-consent` goes straight back;
   `default-provider-authorization-explicit-consent` asks the User to agree
   first.
-- **Invalidation flow**: what signing out of authentik does, and so whether
-  signing out of the Server ends the authentik session. Choose
-  `default-invalidation-flow`: it has a User Logout stage, which ends the
-  authentik session. `default-provider-invalidation-flow` only shows a "logged
-  out of the application" page and leaves the authentik session open, so the
-  next **Sign in** signs the User straight back in.
+- **Invalidation flow**: the page authentik shows when you sign out of the
+  Server. Choose `default-provider-invalidation-flow`: it
+  shows "You've logged out of locate64." with **Go back to overview**, **Log
+  out of authentik** and **Log back into locate64**. It leaves the authentik
+  session open until you choose **Log out of authentik**.
+  `default-invalidation-flow` instead ends the authentik session at once.
 
 ## 2. Create the application and provider
 
@@ -43,13 +43,8 @@ you want to.
    - **Redirect URIs/Origins**: *Strict*,
      `https://files.example.com/api/v1/oidc/callback` (the Public URL plus
      `/api/v1/oidc/callback`, base path included). The desktop app signs in
-     through the same callback. Also add
-     `https://files.example.com/?signed-out` (the Public URL plus
-     `/?signed-out`, base path included) as a *Post Logout Redirect URI*: in
-     authentik 2025.x and later, the Redirect URIs list takes entries of type
-     *Logout*, so add it with that type. Without it authentik ends the session
-     but does not send the browser back to the web UI (or refuses the
-     logout).
+     through the same callback. No logout redirect URI is needed: after a
+     sign-out authentik shows its own page.
    - **Signing Key**: pick a certificate, e.g. *authentik Self-signed
      Certificate*. Without one authentik signs with HS256, which the Server
      refuses (it accepts only RS256).
@@ -133,9 +128,8 @@ down: open `https://files.example.com/?sign-in=password`.
 - **Browser**: open `https://files.example.com`. With OIDC on, the web UI has
   no password form: it sends you to authentik and back. After signing out, or
   when sign-in failed, it shows a **Sign in** button instead, so authentik does
-  not sign you straight back in. Signing out also ends your authentik session
-  (see the invalidation flow in step 1), then authentik sends you back to
-  `?signed-out`. With guest access on you browse as the Guest
+  not sign you straight back in. Signing out takes you to authentik's "You've
+  logged out of locate64." page (see the invalidation flow in step 1). With guest access on you browse as the Guest
   until you choose **Sign in** in the Account menu; a failed sign-in shows as a
   notice there.
 - **Desktop app**: **Add Server**, enter the address, **Sign in with SSO**.

@@ -513,15 +513,10 @@ impl Oidc {
     /// Where the browser goes after a sign-out to end the provider's
     /// session too (OIDC RP-Initiated Logout 1.0), or `None` when the
     /// setting is off, the provider announces no endpoint or cannot be
-    /// asked: the local sign-out stands either way.
-    pub(crate) async fn logout_url(
-        &self,
-        app: &AppState,
-        via: crate::tunnel::ViaTunnel,
-        peer: IpAddr,
-        headers: &HeaderMap,
-        id_token: &str,
-    ) -> Option<String> {
+    /// asked: the local sign-out stands either way. No
+    /// `post_logout_redirect_uri`: the provider shows its own "logged out"
+    /// page (authentik's offers to sign back in or out of authentik too).
+    pub(crate) async fn logout_url(&self, app: &AppState, id_token: &str) -> Option<String> {
         if !self.settings.provider_logout {
             return None;
         }
@@ -536,11 +531,9 @@ impl Oidc {
             }
         };
         let mut url = discovery.end_session_endpoint.clone()?;
-        let back = format!("{}/?signed-out", self.site_root(app, via, peer, headers));
         url.query_pairs_mut()
             .append_pair("id_token_hint", id_token)
-            .append_pair("client_id", &self.settings.client_id)
-            .append_pair("post_logout_redirect_uri", &back);
+            .append_pair("client_id", &self.settings.client_id);
         Some(url.to_string())
     }
 
