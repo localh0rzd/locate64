@@ -3,17 +3,21 @@
 # with buildx-compatible `docker`), no Rust, Node or C compiler. Writes, for
 # x86_64 Linux, the static musl `locate64` (CLI and Server, web app embedded)
 # and the glibc `locate64-gui` to the output folder; with --windows, the x86_64
-# Windows `locate64.exe` and `locate64-gui.exe` instead.
+# Windows `locate64.exe`, `locate64-gui.exe` and the unsigned installer
+# `locate64-gui-<version>-x86_64-setup.exe` instead.
 #
 #   scripts/build-in-container.sh [--test] [--windows] [--out DIR]
 #
 #   --test     run the test suites first (the `test` target); export nothing
 #              if one fails
-#   --windows  export the x86_64 Windows `locate64.exe` and `locate64-gui.exe`
-#              (cross-built with cargo-xwin) INSTEAD of the Linux files; run
-#              the script twice to get both into one folder. The build downloads
-#              the Microsoft CRT and Windows SDK under Microsoft's licence terms
-#              (see the Dockerfile and README). --test still runs only the Linux tests.
+#   --windows  export the x86_64 Windows `locate64.exe`, `locate64-gui.exe`
+#              and the unsigned installer (cross-built with cargo-xwin, the
+#              installer with makensis; version 0.0.0-<commit>, or
+#              $LOCATE64_VERSION if set) INSTEAD of the Linux files; run the
+#              script twice to get both into one folder. The build downloads
+#              the Microsoft CRT and Windows SDK under Microsoft's licence
+#              terms (see the Dockerfile and README). --test still runs only
+#              the Linux tests.
 #   --out DIR  output folder (default: dist/container/ at the repo root)
 #
 # The commit shown by `locate64 --version` is `git rev-parse --short HEAD`, with
@@ -33,7 +37,7 @@ while [ $# -gt 0 ]; do
     --out)
       [ $# -ge 2 ] || { echo "build-in-container: --out needs a folder" >&2; exit 2; }
       case "$2" in /*) out="$2" ;; *) out="$caller/$2" ;; esac; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "build-in-container: unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -49,6 +53,7 @@ fi
 echo "build-in-container: commit $commit"
 
 common=(--platform linux/amd64 --build-arg "LOCATE64_COMMIT=$commit")
+[ -z "${LOCATE64_VERSION:-}" ] || common+=(--build-arg "LOCATE64_VERSION=$LOCATE64_VERSION")
 
 if [ "$run_tests" = 1 ]; then
   docker buildx build "${common[@]}" --target test "$root"

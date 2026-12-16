@@ -915,7 +915,7 @@ Each release also carries the desktop app, with the `locate64` CLI beside
 
 | File | What it is |
 |---|---|
-| `locate64-gui-<tag>-x86_64-setup.exe` | Windows x86-64 installer (Inno Setup), per user, no admin rights. |
+| `locate64-gui-<tag>-x86_64-setup.exe` | Windows x86-64 installer (NSIS), per user, no admin rights. |
 | `locate64-gui-<tag>-x86_64-windows.zip` | Windows x86-64 portable: both programs side by side (what [Scoop](#scoop-windows) installs). |
 | `locate64-gui-<tag>-x86_64-linux.tar.gz` | Linux x86-64: `bin/`, a `.desktop` file and an icon under `share/`. |
 | `locate64-gui-<tag>-x86_64.AppImage` | Linux x86-64 AppImage (`chmod +x` and run). |
@@ -923,10 +923,17 @@ Each release also carries the desktop app, with the `locate64` CLI beside
 The Windows installer puts the programs under `%LOCALAPPDATA%\Programs\locate64`,
 adds a Start-menu entry and registers `locate64://` links
 (`locate64-gui --register-protocol`). The wizard offers the nightly Update at
-03:00 (`locate64 schedule install --daily 03:00`); silent: `/TASKS=schedule`.
+03:00 (`locate64 schedule install --daily 03:00`); silent: `/S /SCHEDULE` (the
+installer's own switch; put `/D=<folder>` last, unquoted, to choose the folder).
 The uninstaller asks whether to remove the link registration and the schedule as
 well (`locate64-gui --unregister-protocol`, `locate64 schedule remove`); a silent
-uninstall does so only with `/CLEANUP`.
+uninstall (`uninstall.exe /S`, in the install folder) does so only with
+`/CLEANUP`. An installation made by the earlier installer (before NSIS) is
+uninstalled first (keeping its registrations), so an upgrade leaves one entry in
+Apps & features. Close locate64 (the window and any running `locate64 update`)
+before you upgrade or uninstall: the installer does not replace programs that
+are in use. Failed registration or cleanup commands are appended to
+`%TEMP%\locate64-setup.log`.
 
 On Linux there is no installer, so the GUI asks once on its first run whether to
 register `locate64://` links and a nightly Update schedule, and does only what you

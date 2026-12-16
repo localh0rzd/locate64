@@ -180,9 +180,29 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -D target/x86_64-pc-windows-msvc/release/locate64.exe /out/locate64.exe \
  && install -D target/x86_64-pc-windows-msvc/release/locate64-gui.exe /out/locate64-gui.exe
 
+# The unsigned per-user installer (packaging/windows/locate64.nsi), built with makensis
+# from bookworm's nsis package (3.08), which runs natively: no Wine. Its own stage on the
+# plain Rust image, so the cached windows-tools and windows-xwin layers (cargo-xwin,
+# the CRT/SDK download) stay apart from it and are not invalidated by installer changes. The version is LOCATE64_VERSION, else 0.0.0-<LOCATE64_COMMIT>; the file name is
+# locate64-gui-<version>-x86_64-setup.exe, as in the release.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build-installer
+ARG LOCATE64_COMMIT
+ARG LOCATE64_VERSION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nsis=3.08-* \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY scripts/build-windows-installer.sh ./scripts/build-windows-installer.sh
+COPY packaging/windows ./packaging/windows
+COPY packaging/icons ./packaging/icons
+COPY --from=build-windows /out /bin-in
+RUN version="${LOCATE64_VERSION:-0.0.0-${LOCATE64_COMMIT:-unknown}}" \
+ && scripts/build-windows-installer.sh /bin-in "$version" /out
+
 FROM scratch AS artifacts-windows
 COPY --from=build-windows /out/locate64.exe /locate64.exe
 COPY --from=build-windows /out/locate64-gui.exe /locate64-gui.exe
+COPY --from=build-installer /out/ /
 
 # The test suites, on the `web` stage (Node, jq, wasm-bindgen, the built bundle,
 # node_modules). Not run here: the headless-browser web tests (no Chromium), fmt,

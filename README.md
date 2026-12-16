@@ -270,13 +270,16 @@ The `test` target runs `cargo test --workspace` under Xvfb (with
 `LOCATE64_REQUIRE_CLIPBOARD=1`), the core tests without default features and on
 `wasm32-wasip1`, and the web unit tests (vitest). It does not run the
 headless-browser web tests, fmt, clippy or the Windows-only tests. Not built:
-the installer, the AppImage or tarball, aarch64.
+the signed installer, the AppImage or tarball, aarch64.
 
 #### Windows executables
 
-`--windows` / `-Windows` exports `locate64.exe` and `locate64-gui.exe` (x86_64,
-`x86_64-pc-windows-msvc`, static CRT, so no VC++ redistributable; the GUI has its
-icon) instead of the Linux files; run the wrapper twice to get both into one
+`--windows` / `-Windows` exports `locate64.exe`, `locate64-gui.exe` and the
+unsigned installer `locate64-gui-<version>-x86_64-setup.exe` (NSIS, built with
+`makensis`; version `0.0.0-<commit>`, or `LOCATE64_VERSION` in the environment
+or as a build arg). The programs are x86_64 (`x86_64-pc-windows-msvc`, static
+CRT, so no VC++ redistributable; the GUI has its icon). They replace the Linux
+files in the output folder; run the wrapper twice to get both into one
 folder. They are cross-built on Linux with `cargo xwin` (clang-cl and lld), so
 no Windows machine or Visual Studio is needed. By hand:
 
@@ -288,7 +291,8 @@ docker buildx build --platform linux/amd64 --build-arg LOCATE64_COMMIT=$(git rev
 **Microsoft licence:** this build downloads the Visual C++ CRT and the Windows
 SDK from Microsoft, and `xwin` accepts their licence terms for you
 (<https://go.microsoft.com/fwlink/?LinkId=2086102>). They are for building your
-own copy: do not publish these `.exe` files (releases build on `windows-latest`).
+own copy: do not publish these `.exe` files, the installer included (releases
+build on `windows-latest`).
 The download is one image layer, so it happens only once. The Windows tests are
 not run (no Wine); `--test` still runs only the Linux suites.
 

@@ -216,7 +216,7 @@ jobs:
           if-no-files-found: error
 
   gui-windows:
-    # The per-user Windows installer (Inno Setup), then a silent install and
+    # The per-user Windows installer (NSIS), then a silent install and
     # uninstall on this runner. Signed only when a certificate is configured
     # (SIGN_PFX_BASE64 / SIGN_PFX_PASSWORD); otherwise a warning says so.
     needs: [check, build]
@@ -247,11 +247,13 @@ jobs:
           7z e -y -odist cli/locate64-*-x86_64-pc-windows-msvc.zip locate64.exe
       - name: Sign the GUI
         run: scripts/sign-windows.sh dist/locate64-gui.exe
-      - name: Inno Setup
+      - name: NSIS
         run: |
-          if ! command -v iscc >/dev/null && [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
-            choco install innosetup -y --no-progress
-          fi
+          # The same version as the build container (Debian bookworm: 3.08).
+          choco install nsis --version=3.08 -y --no-progress --allow-downgrade
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          makensis -VERSION | grep -qx 'v3.08' || { echo "NSIS is not 3.08" >&2; exit 1; }
+          echo "/c/Program Files (x86)/NSIS" >> "$GITHUB_PATH"
       - name: Build the installer
         run: |
           tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"

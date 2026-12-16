@@ -4,7 +4,7 @@
 
 **Blocked by:** none (the container step at the end needs 02)
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 ## Decisions
 
@@ -30,11 +30,13 @@
 
 ## Acceptance
 
-- [ ] `makensis` builds `locate64-gui-<version>-x86_64-setup.exe` on Linux from a folder holding the two `.exe`s (`scripts/build-windows-installer.sh dist 1.2.3 out`).
+- [x] `makensis` builds `locate64-gui-<version>-x86_64-setup.exe` on Linux from a folder holding the two `.exe`s (`scripts/build-windows-installer.sh dist 1.2.3 out`).
 - [ ] `scripts/test-windows-installer.ps1` passes on `windows-latest` against the NSIS installer: install with and without the schedule, protocol registered, uninstall without `/CLEANUP` keeps the registrations, uninstall with `/CLEANUP` removes them and the program.
 - [ ] The release workflow's `gui-windows` job passes (on a PR run), including signing when the secrets are present.
-- [ ] `packaging/windows/locate64.iss` is gone, and nothing (scripts, workflows, docs) mentions Inno Setup or `iscc` any more, apart from the upgrade code and the changelog.
-- [ ] With 02 done: `--target artifacts-windows` also exports the setup `.exe`.
+- [x] `packaging/windows/locate64.iss` is gone, and nothing (scripts, workflows, docs) mentions Inno Setup or `iscc` any more, apart from the upgrade code and the changelog.
+- [x] With 02 done: `--target artifacts-windows` also exports the setup `.exe`.
 - [ ] Hand check (ready-for-human) on Windows: a normal (non-silent) install and uninstall look right (pages, icon, Start-menu entry, Apps & features entry, cleanup question). Installing the new installer over an existing Inno-installed release leaves one entry and keeps the `locate64://` registration and the schedule.
 
 ## Comments
+
+- 2026-12-16, orchestrator: built. `packaging/windows/locate64.nsi` (NSIS 3.08, bookworm's `nsis=3.08-*`; CI pins `choco install nsis --version=3.08` and checks `makensis -VERSION`) replaces the `.iss`. The container gets a separate `build-installer` stage (so installer changes don't invalidate the cached xwin layers), and `artifacts-windows` now also exports `locate64-gui-<version>-x86_64-setup.exe` (`0.0.0-<commit>` or `LOCATE64_VERSION`). Additions beyond the Inno behaviour: a `/SCHEDULE` silent switch (NSIS has no silent task list), failures of the hidden register/schedule/cleanup commands appended to `%TEMP%\locate64-setup.log`, the x64-only check, `InstallDirRegKey` so an upgrade stays in a custom folder, and an Inno upgrade adopts the Inno `InstallLocation` (unless `/D=` names a non-default folder) so the kept schedule's path stays valid; the Inno uninstaller runs in a hidden first section (cancelling the wizard leaves it alone) and the install aborts if Inno's key and `unins000.exe` aren't gone within 60 s. `docs/deployment.md` says to close locate64 before upgrading or uninstalling (no Restart Manager in NSIS). Verified under wine 12 in a throwaway prefix: silent install with `/SCHEDULE` into a custom `/D`, a reinstall without `/D` landing in the same folder, the nine Apps & features values, protocol registered, uninstall with `_?=` with and without `/CLEANUP` (registration kept / removed), and a fake Inno key upgrade into its `InstallLocation` leaving one entry. Not verified: `scripts/test-windows-installer.ps1` and the release `gui-windows` job (no PowerShell/Windows here), whether Chocolatey still serves nsis 3.08, the Task Scheduler side, the 60 s abort path, the wizard pages, and an upgrade from a real Inno release (no release could be checked: `gh` isn't installed and no tags were found), so the Inno-upgrade check stays a hand check.

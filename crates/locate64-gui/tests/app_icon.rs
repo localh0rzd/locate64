@@ -89,8 +89,8 @@ fn the_web_favicon_is_the_same_picture() {
 
 #[test]
 fn the_installer_uses_the_icon() {
-    let iss = std::fs::read_to_string(repo().join("packaging/windows/locate64.iss")).unwrap();
-    assert!(iss.contains("SetupIconFile=..\\icons\\locate64.ico"));
+    let nsi = std::fs::read_to_string(repo().join("packaging/windows/locate64.nsi")).unwrap();
+    assert!(nsi.contains("!define MUI_ICON \"${__FILEDIR__}/../icons/locate64.ico\""));
 }
 
 #[path = "../build_res.rs"]

@@ -1,6 +1,7 @@
 # Silent install and uninstall of the Windows GUI installer, checking what it
 # registers: the locate64:// handler, the Start-menu entry and the Update
-# schedule. Nothing is left registered when it ends (a failure included).
+# schedule. Nothing is left registered when it ends (a failure included). The
+# upgrade from the earlier installer is not covered here: check it by hand.
 #
 #   scripts\test-windows-installer.ps1 -Installer locate64-gui-1.2.3-x86_64-setup.exe [-InstallDir C:\scratch\locate64]
 #
@@ -16,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $Installer = (Resolve-Path $Installer).Path
 $gui = Join-Path $InstallDir 'locate64-gui.exe'
 $cli = Join-Path $InstallDir 'locate64.exe'
-$uninstaller = Join-Path $InstallDir 'unins000.exe'
+$uninstaller = Join-Path $InstallDir 'uninstall.exe'
 $classKey = 'HKCU:\Software\Classes\locate64'
 $commandKey = "$classKey\shell\open\command"
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\locate64.lnk'
@@ -28,7 +29,7 @@ function Check($ok, $what) {
     if (-not $ok) { throw "FAILED: $what" }
     Write-Host "ok: $what"
 }
-function Run($exe, [string[]]$argumentList) {
+function Run($exe, $argumentList) {
     $p = Start-Process -FilePath $exe -ArgumentList $argumentList -Wait -PassThru
     return $p.ExitCode
 }
@@ -41,15 +42,26 @@ function ProtocolCommand {
     return $null
 }
 function Install([string[]]$extra) {
-    $code = Run $Installer (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$InstallDir") + $extra)
+    # NSIS: /D=<dir> must be the last argument and is not quoted. One prebuilt
+    # argument string keeps PowerShell from quoting it (the folder may then
+    # hold spaces). /SCHEDULE is the installer's own switch for the optional
+    # nightly Update schedule (a silent run has no component list).
+    $code = Run $Installer "/S $($extra -join ' ') /D=$InstallDir"
     Check ($code -eq 0) "installer exits 0 ($extra)"
 }
 function Uninstall([string[]]$extra) {
-    $code = Run $uninstaller (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + $extra)
+    $code = RunUninstaller $extra
     Check ($code -eq 0) "uninstaller exits 0 ($extra)"
-    # The uninstaller copies itself to a temp directory and exits at once.
-    $deadline = (Get-Date).AddSeconds(60)
-    while ((Test-Path $gui) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 200 }
+}
+# The NSIS uninstaller copies itself to a temp directory and returns at once,
+# unless it is given _?=<dir> (last, unquoted): then it runs in place and the
+# exit code is its own. It cannot delete itself then: remove only that file and
+# the (then empty) folder, so a program left behind still fails the checks.
+function RunUninstaller([string[]]$extra) {
+    $code = Run $uninstaller "/S $($extra -join ' ') _?=$InstallDir"
+    Remove-Item -Force $uninstaller -ErrorAction SilentlyContinue
+    Remove-Item $InstallDir -ErrorAction SilentlyContinue
+    return $code
 }
 
 if ((Test-Path $classKey) -or (Test-Path $InstallDir)) {
@@ -58,7 +70,7 @@ if ((Test-Path $classKey) -or (Test-Path $InstallDir)) {
 New-Item -ItemType Directory -Force $spare | Out-Null
 try {
     # 1. Install with the schedule task.
-    Install @('/TASKS=schedule')
+    Install @('/SCHEDULE')
     Check (Test-Path $gui) 'locate64-gui.exe is installed'
     Check (Test-Path $cli) 'locate64.exe is installed next to it'
     Check (Test-Path $shortcut) 'the Start-menu entry exists'
@@ -91,6 +103,7 @@ finally {
         & (Join-Path $spare 'locate64-gui.exe') --unregister-protocol | Out-Null
         & (Join-Path $spare 'locate64.exe') schedule remove | Out-Null
     }
-    if (Test-Path $uninstaller) { Run $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLEANUP') | Out-Null }
+    if (Test-Path $uninstaller) { RunUninstaller @('/CLEANUP') | Out-Null }
+    Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force (Split-Path $spare -Parent) -ErrorAction SilentlyContinue
 }
