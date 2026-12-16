@@ -271,10 +271,19 @@ component ConflictRow inherits VerticalLayout {
     }
 }
 
-// One setting: its name and a muted description on the left, the control (the children) on the right.
+/// The width of the control column on the right of every settings row: one width for buttons,
+/// choosers and fields alike, so their edges line up down the page.
+global RowControl {
+    out property <length> width: 240px;
+}
+
+// One setting: its name and a muted description on the left, the control (the children) on the right,
+// filling the control column (`RowControl.width`). `fill: false` keeps a small control (a check box)
+// at its own size, at the column's right edge.
 component SettingsRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
+    in property <bool> fill: true;
     spacing: Spacing.m;
     VerticalLayout {
         horizontal-stretch: 1;
@@ -285,7 +294,10 @@ component SettingsRow inherits HorizontalLayout {
     }
     HorizontalLayout {
         spacing: Spacing.s;
-        alignment: end;
+        alignment: root.fill ? stretch : end;
+        horizontal-stretch: 0;
+        min-width: root.fill ? RowControl.width : 0px;
+        max-width: root.fill ? RowControl.width : 100000px;
         @children
     }
 }
@@ -583,7 +595,7 @@ component PublicUrlView inherits VerticalLayout {
             placeholder-text: "https://example.com/files";
             enabled: root.editable;
             value: root.value;
-            min-width: 160px;
+            min-width: 0px;
             horizontal-stretch: 1;
             accepted => { root.accepted(self.text); }
         }
@@ -1946,11 +1958,12 @@ export component SettingsWindow inherits Window {
                 SectionHeader { text: "Schedule"; }
                 if root.schedule-unavailable != "" : Text { text: root.schedule-unavailable; wrap: word-wrap; font-size: Type.caption; }
                 if root.schedule-controls : VerticalLayout {
-                    spacing: Spacing.xs;
+                    spacing: Spacing.s;
                     SettingsRow {
                         title: "Repeat";
                         description: root.schedule-status;
                         schedule-mode := SyncedCombo {
+                            horizontal-stretch: 1;
                             model: ["Every day at (HH:MM)", "Every N hours"];
                             value: root.schedule-mode-value;
                             enabled: root.schedule-set-enabled;
@@ -1962,7 +1975,8 @@ export component SettingsWindow inherits Window {
                             value: root.schedule-text-value;
                             enabled: root.schedule-set-enabled;
                             placeholder-text: schedule-mode.current-index == 0 ? "03:00" : "6";
-                            min-width: 100px;
+                            // Shares the control column with Set and the More button.
+                            min-width: 0px;
                             horizontal-stretch: 1;
                             accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
                         }
@@ -2186,18 +2200,25 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             Text { text: line.text; font-weight: Type.strong-weight; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                            Button { text: "Add a folder\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
-                            MoreSlot {
-                                MoreButton {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    about: line.text;
-                                    clicked => { admin-server-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
-                                }
-                                admin-server-menu := ContextMenuArea {
-                                    enabled: false;
-                                    Menu {
-                                        MenuItem { title: "Refresh"; enabled: !line.busy; activated => { root.admin-press(i, AdminAct.refresh, ""); } }
+                            // The button and its More button take the control column, like a settings row.
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                horizontal-stretch: 0;
+                                min-width: RowControl.width;
+                                max-width: RowControl.width;
+                                Button { text: "Add a folder\u{2026}"; horizontal-stretch: 1; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
+                                MoreSlot {
+                                    MoreButton {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        about: line.text;
+                                        clicked => { admin-server-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
+                                    }
+                                    admin-server-menu := ContextMenuArea {
+                                        enabled: false;
+                                        Menu {
+                                            MenuItem { title: "Refresh"; enabled: !line.busy; activated => { root.admin-press(i, AdminAct.refresh, ""); } }
+                                        }
                                     }
                                 }
                             }
@@ -2609,6 +2630,7 @@ export component SettingsWindow inherits Window {
                 SettingsRow {
                     title: "Theme";
                     SyncedCombo {
+                        horizontal-stretch: 1;
                         model: root.theme-choices;
                         value: root.theme-choice;
                         selected(_) => { root.theme-chosen(self.current-index); }
@@ -2617,6 +2639,7 @@ export component SettingsWindow inherits Window {
                 SettingsRow {
                     title: "Language";
                     SyncedCombo {
+                        horizontal-stretch: 1;
                         model: root.language-choices;
                         value: root.language-choice;
                         selected(_) => { root.language-chosen(self.current-index); }
@@ -2631,11 +2654,11 @@ export component SettingsWindow inherits Window {
                 SettingsRow {
                     title: "Local data directory";
                     description: root.local-data-dir;
-                    Button { text: "Open folder"; clicked => { root.open-data-dir(); } }
+                    Button { text: "Open folder"; horizontal-stretch: 1; clicked => { root.open-data-dir(); } }
                 }
                 SettingsRow {
                     title: "Config file";
-                    Button { text: "Open config file"; enabled: root.open-config-enabled; clicked => { root.open-config(); } }
+                    Button { text: "Open config file"; horizontal-stretch: 1; enabled: root.open-config-enabled; clicked => { root.open-config(); } }
                 }
             }
 
@@ -2646,9 +2669,7 @@ export component SettingsWindow inherits Window {
                     title: "Keep at most (Queries)";
                     history-limit-field := SyncedEdit {
                         value: root.history-limit;
-                        horizontal-stretch: 0;
-                        max-width: 100px;
-                        min-width: 80px;
+                        horizontal-stretch: 1;
                         edited(t) => { root.history-limit-edited(t); }
                         accepted => { root.history-limit-committed(); }
                         changed has-focus => { if !self.has-focus { root.history-limit-committed(); } }
@@ -2664,7 +2685,7 @@ export component SettingsWindow inherits Window {
                 SettingsRow {
                     title: "Clear History";
                     description: "Forget every Query in the History.";
-                    FocusButton { text: "Clear History"; focus-key: "history:0"; clicked => { root.history-clear(); } }
+                    FocusButton { text: "Clear History"; horizontal-stretch: 1; focus-key: "history:0"; clicked => { root.history-clear(); } }
                 }
             }
 
@@ -2672,9 +2693,10 @@ export component SettingsWindow inherits Window {
                 spacing: Spacing.s;
                 SectionHeader { text: "Thumbnails"; }
                 if root.thumbnails-shown : VerticalLayout {
-                    spacing: Spacing.xs;
+                    spacing: Spacing.s;
                     SettingsRow {
                         title: "Do not make thumbnails of files on network shares";
+                        fill: false;
                         SyncedCheck {
                             accessible-label: "Do not make thumbnails of files on network shares";
                             value: root.slow-link;
@@ -2685,9 +2707,7 @@ export component SettingsWindow inherits Window {
                         title: "Size limit for network mounts (MB)";
                         SyncedEdit {
                             value: root.network-limit;
-                            horizontal-stretch: 0;
-                            max-width: 100px;
-                            min-width: 80px;
+                            horizontal-stretch: 1;
                             edited(t) => { root.network-limit-edited(t); }
                             accepted => { root.network-limit-committed(); }
                             changed has-focus => { if !self.has-focus { root.network-limit-committed(); } }
@@ -2710,14 +2730,21 @@ export component SettingsWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: Spacing.s;
-                        mount-field := LineEdit { placeholder-text: "mount path, e.g. /mnt/nas"; }
-                        mount-limit-field := LineEdit { placeholder-text: "MB"; horizontal-stretch: 0; max-width: 80px; }
-                        Button {
-                            text: "Set limit";
-                            clicked => {
-                                root.mount-set(mount-field.text, mount-limit-field.text);
-                                // the window has already re-rendered: no error means the limit was taken
-                                if (root.mount-error == "") { mount-field.text = ""; mount-limit-field.text = ""; }
+                        mount-field := LineEdit { placeholder-text: "mount path, e.g. /mnt/nas"; horizontal-stretch: 1; }
+                        // The size and its button take the control column, lined up with the rows above.
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            horizontal-stretch: 0;
+                            min-width: RowControl.width;
+                            max-width: RowControl.width;
+                            mount-limit-field := LineEdit { placeholder-text: "MB"; horizontal-stretch: 1; }
+                            Button {
+                                text: "Set limit";
+                                clicked => {
+                                    root.mount-set(mount-field.text, mount-limit-field.text);
+                                    // the window has already re-rendered: no error means the limit was taken
+                                    if (root.mount-error == "") { mount-field.text = ""; mount-limit-field.text = ""; }
+                                }
                             }
                         }
                     }

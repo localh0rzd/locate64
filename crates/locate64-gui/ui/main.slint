@@ -12,6 +12,9 @@ export struct SegmentData {
 export struct RowData {
     name-segments: [SegmentData],
     path-segments: [SegmentData],
+    /// The segments' whole text: what an elided cell shows.
+    name: string,
+    path: string,
     size: string,
     modified: string,
     source: string,
@@ -63,6 +66,8 @@ export struct SidebarLineData {
 
 export struct TileData {
     name-segments: [SegmentData],
+    /// The segments' whole text: what an elided label shows.
+    name: string,
     folder: bool,
     selected: bool,
     focused: bool,
@@ -179,16 +184,16 @@ component Icon inherits Image {
 // Custom: no std widget draws a Hit name with its matches highlighted and an ellipsis over the row colour.
 component Segments inherits Rectangle {
     in property <[SegmentData]> segments;
+    /// The segments' whole text, shown elided (without highlights) when they do not fit:
+    /// cutting the highlighted runs mid-glyph under an ellipsis box looked broken.
+    in property <string> plain;
     in property <color> fg: Pal.text;
-    /// The colour behind the text, which the ellipsis is painted in.
-    in property <color> bg: transparent;
     in property <bool> centered;
     in property <length> font-size: Type.hit-list;
+    property <bool> fits: lay.preferred-width <= root.width;
     clip: true;
     lay := HorizontalLayout {
-        // Centred only while it fits: a centred row that is too wide was cut at both ends and
-        // lost the start of the name. One that does not fit starts at the left edge and ends in
-        // the ellipsis below.
+        visible: root.fits;
         alignment: start;
         width: self.preferred-width;
         x: root.centered ? Math.max(0px, (root.width - self.preferred-width) / 2) : 0px;
@@ -209,11 +214,15 @@ component Segments inherits Rectangle {
             width: seg-text.preferred-width + (s.highlighted ? 2px : 0px);
         }
     }
-    if lay.preferred-width > root.width : Rectangle {
-        x: root.width - 14px;
-        width: 14px;
-        background: root.bg;
-        Text { text: "\u{2026}"; font-size: root.font-size; color: root.fg; vertical-alignment: center; horizontal-alignment: center; }
+    if !root.fits : Text {
+        width: root.width;
+        height: root.height;
+        text: root.plain;
+        overflow: elide;
+        font-size: root.font-size;
+        color: root.fg;
+        vertical-alignment: center;
+        horizontal-alignment: left;
     }
 }
 
@@ -1819,11 +1828,11 @@ export component MainWindow inherits Window {
                                         padding-right: Spacing.xs;
                                         Segments {
                                             segments: tile.name-segments;
+                                            plain: tile.name;
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             centered: true;
                                             font-size: Type.caption;
-                                            bg: tile.selected ? Pal.sel : Pal.panel;
                                         }
                                         tile-web := Rectangle {
                                             width: tile.has-web-link ? 18px : 0px;
@@ -1884,7 +1893,7 @@ export component MainWindow inherits Window {
                                 padding-right: Spacing.m;
                                 spacing: Spacing.s;
                                 RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
-                                Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 0; }
+                                Segments { segments: row.name-segments; plain: row.name; horizontal-stretch: 0; }
                                 list-web-cell := Rectangle {
                                     width: row.has-web-link ? 18px : 0px;
                                     if row.has-web-link : WebBadge { y: (parent.height - self.height) / 2; }
@@ -1893,7 +1902,7 @@ export component MainWindow inherits Window {
                                     width: row.folded-name != "" ? 22px : 0px;
                                     if row.folded-name != "" : FoldBadge { y: (parent.height - self.height) / 2; }
                                 }
-                                Segments { segments: row.path-segments; bg: row-bg; fg: Pal.muted; horizontal-stretch: 1; min-width: 0px; }
+                                Segments { segments: row.path-segments; plain: row.path; fg: Pal.muted; horizontal-stretch: 1; min-width: 0px; }
                             }
                             HorizontalLayout {
                                 visible: root.view-mode == ViewKind.details;
@@ -1906,7 +1915,7 @@ export component MainWindow inherits Window {
                                         padding-right: Spacing.s;
                                         spacing: Spacing.s;
                                         RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
-                                        Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 1; min-width: 0px; }
+                                        Segments { segments: row.name-segments; plain: row.name; horizontal-stretch: 1; min-width: 0px; }
                                         web-cell := Rectangle {
                                             width: row.has-web-link ? 18px : 0px;
                                             if row.has-web-link : WebBadge { y: (parent.height - self.height) / 2; }
@@ -1919,7 +1928,7 @@ export component MainWindow inherits Window {
                                 }
                                 path-cell := Rectangle {
                                     width: root.col-widths.path;
-                                    Segments { x: Spacing.s; width: parent.width - 2 * Spacing.s; segments: row.path-segments; bg: row-bg; fg: Pal.muted; }
+                                    Segments { x: Spacing.s; width: parent.width - 2 * Spacing.s; segments: row.path-segments; plain: row.path; fg: Pal.muted; }
                                 }
                                 size-cell := Rectangle {
                                     width: root.col-widths.size;

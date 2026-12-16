@@ -56,6 +56,14 @@ struct RowsState {
     focused: Option<HitKey>,
 }
 
+/// The whole text of `runs`, for the elided label shown when they do not fit.
+fn plain(runs: &[HighlightRun]) -> slint::SharedString {
+    runs.iter()
+        .map(|r| r.text.as_str())
+        .collect::<String>()
+        .into()
+}
+
 fn runs(runs: Vec<HighlightRun>) -> slint::ModelRc<SegmentData> {
     let data: Vec<SegmentData> = runs
         .into_iter()
@@ -169,6 +177,8 @@ fn row_data_of(row: &Row, state: &RowsState) -> RowData {
     let icon = row_icon(row, ROW_ICON_SIZE);
     let extras: Vec<slint::SharedString> = view.extras.into_iter().map(Into::into).collect();
     RowData {
+        name: plain(&view.name_segments),
+        path: plain(&view.path_segments),
         name_segments: runs(view.name_segments),
         path_segments: runs(view.path_segments),
         size: view.cells.size.into(),
@@ -292,6 +302,7 @@ impl slint::Model for TilesModel {
                     thumb: thumb.unwrap_or_default(),
                     has_icon: icon.is_some(),
                     icon: icon.unwrap_or_default(),
+                    name: plain(&tile.name_segments),
                     name_segments: runs(tile.name_segments),
                     folder: tile.folder,
                     selected: tile.selected,
