@@ -275,6 +275,24 @@ component ConflictRow inherits VerticalLayout {
 /// choosers and fields alike, so their edges line up down the page.
 global RowControl {
     out property <length> width: 240px;
+    out property <length> height: 32px;
+    /// The least width of a button in a list row or an add row, so "Add", "Edit", "Remove"
+    /// and the like are one size and their edges line up.
+    out property <length> button: 80px;
+    /// The width of a row's More button (`MoreSlot`), kept empty by rows that have none
+    /// so their buttons line up with those of rows that do.
+    out property <length> more: 36px;
+}
+
+/// A button of a list row or an add row: at least `RowControl.button` wide.
+component RowButton inherits Button {
+    min-width: RowControl.button;
+}
+
+/// The empty place of a More button, for a row that has none.
+component NoMore inherits Rectangle {
+    min-width: RowControl.more;
+    max-width: RowControl.more;
 }
 
 // One setting: its name and a muted description on the left, the control (the children) on the right,
@@ -285,6 +303,8 @@ component SettingsRow inherits HorizontalLayout {
     in property <string> description;
     in property <bool> fill: true;
     spacing: Spacing.m;
+    // As tall as a field or button, so a row with a check box keeps the same rhythm.
+    min-height: RowControl.height;
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
@@ -305,11 +325,14 @@ component SettingsRow inherits HorizontalLayout {
 // One compact row of a boxed list: its own box, the children inside. A row has at most one
 // button of its own; the others go into a "more" menu (`MoreButton`).
 component ListRow inherits Panel {
+    /// More room below for a row of several lines, whose last line (check boxes) has no
+    /// leading of its own and otherwise sits on the border.
+    in property <length> bottom-padding: Spacing.s;
     VerticalLayout {
         padding-left: Spacing.m;
         padding-right: Spacing.m;
         padding-top: Spacing.s;
-        padding-bottom: Spacing.s;
+        padding-bottom: root.bottom-padding;
         spacing: Spacing.xs;
         @children
     }
@@ -434,8 +457,8 @@ component MoreButton inherits Rectangle {
 // A fixed square, centred in the row, for a `MoreButton`.
 component MoreSlot inherits VerticalLayout {
     alignment: center;
-    min-width: 36px;
-    max-width: 36px;
+    min-width: RowControl.more;
+    max-width: RowControl.more;
     Rectangle {
         height: 32px;
         @children
@@ -452,14 +475,16 @@ component UpdateControls inherits VerticalLayout {
     in property <string> last;
     in property <string> last-errors;
     in property <string> failure;
+    /// A button beside Update now ("New Database" after a Server's last Database), when set.
+    in property <string> extra-text;
+    in property <bool> extra-enabled: true;
     callback start();
     callback stop();
+    callback extra();
     spacing: Spacing.xs;
+    // The state on the left, the buttons at the right edge, like every row's actions.
     HorizontalLayout {
         spacing: Spacing.s;
-        // The one action follows the state: Stop while an Update runs, Update now otherwise.
-        if root.can-stop : FocusButton { text: "Stop"; focus-key: root.focus-key; clicked => { root.stop(); } }
-        if !root.can-stop : FocusButton { text: "Update now"; focus-key: root.focus-key; enabled: root.can-start; clicked => { root.start(); } }
         Text {
             text: root.update-line;
             vertical-alignment: center;
@@ -470,6 +495,10 @@ component UpdateControls inherits VerticalLayout {
             horizontal-stretch: 1;
             if root.update-line != "" : Tooltip { text: @markdown("\{root.update-line}"); }
         }
+        // The one action follows the state: Stop while an Update runs, Update now otherwise.
+        if root.can-stop : FocusButton { text: "Stop"; min-width: RowControl.button; focus-key: root.focus-key; clicked => { root.stop(); } }
+        if !root.can-stop : FocusButton { text: "Update now"; min-width: RowControl.button; focus-key: root.focus-key; enabled: root.can-start; clicked => { root.start(); } }
+        if root.extra-text != "" : RowButton { text: root.extra-text; enabled: root.extra-enabled; clicked => { root.extra(); } }
     }
     if root.fields.length > 0 : Rectangle {
         background: Pal.panel2;
@@ -533,7 +562,8 @@ component GlobalPatternView inherits VerticalLayout {
         HorizontalLayout {
             spacing: Spacing.s;
             Text { text: root.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-            Button { text: "Remove"; enabled: root.editable; clicked => { root.remove(); } }
+            RowButton { text: "Remove"; enabled: root.editable; clicked => { root.remove(); } }
+            NoMore {}
         }
         if root.error != "" : Text { text: root.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
     }
@@ -549,6 +579,8 @@ component GlobalToolsView inherits VerticalLayout {
     callback preset();
     callback update-all();
     spacing: Spacing.xs;
+    // Boxed like the pattern rows it adds to, so its field and buttons line up with theirs.
+    ListRow {
     HorizontalLayout {
         spacing: Spacing.s;
         SyncedEdit {
@@ -558,7 +590,7 @@ component GlobalToolsView inherits VerticalLayout {
             text-changed(t) => { root.edited(t); }
             accepted => { root.add(self.text); }
         }
-        Button { text: "Add"; enabled: root.editable; clicked => { root.add(root.value); } }
+        RowButton { text: "Add"; enabled: root.editable; clicked => { root.add(root.value); } }
         MoreSlot {
             MoreButton {
                 width: parent.width;
@@ -574,6 +606,7 @@ component GlobalToolsView inherits VerticalLayout {
                 }
             }
         }
+    }
     }
     if root.error != "" : Text { text: root.error; color: Pal.error; wrap: word-wrap; }
 }
@@ -1456,7 +1489,7 @@ export component FolderWizardDialog inherits Window {
                             for pattern[i] in root.patterns : HorizontalLayout {
                                 spacing: Spacing.s;
                                 Text { text: pattern; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                Button { text: "Remove"; clicked => { root.pattern-removed(i); } }
+                                RowButton { text: "Remove"; clicked => { root.pattern-removed(i); } }
                             }
                             HorizontalLayout {
                                 spacing: Spacing.s;
@@ -1466,7 +1499,7 @@ export component FolderWizardDialog inherits Window {
                                     edited(t) => { root.pattern-text-edited(t); }
                                     accepted => { root.pattern-added(self.text); }
                                 }
-                                Button { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
+                                RowButton { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
                             }
                             if root.add-error != "" : Text { text: root.add-error; color: Pal.error; wrap: word-wrap; }
                             if root.sample-note != "" : Text { text: root.sample-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
@@ -1762,7 +1795,7 @@ export component SettingsWindow inherits Window {
                                     edited(t) => { root.line-edited(i, t); }
                                     committed => { root.line-committed(i); }
                                 }
-                                Button { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
+                                RowButton { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
                                 MoreSlot {
                                     MoreButton {
                                         width: parent.width;
@@ -1826,14 +1859,14 @@ export component SettingsWindow inherits Window {
                                     edited(t) => { root.line-edited(i, t); }
                                     committed => { root.line-committed(i); }
                                 }
-                                Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
+                                RowButton { text: "Remove"; clicked => { root.remove-exclude(i); } }
                             }
                             if line.kind == LineKind.root-tools : VerticalLayout {
                                 spacing: Spacing.xs;
                                 HorizontalLayout {
                                     spacing: Spacing.s;
                                     exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
-                                    Button {
+                                    RowButton {
                                         text: "Add exclusion";
                                         clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
                                     }
@@ -1896,7 +1929,7 @@ export component SettingsWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: Spacing.s;
                                     alignment: start;
-                                    Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
+                                    RowButton { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
                                     MoreSlot {
                                         MoreButton {
                                             width: parent.width;
@@ -1948,7 +1981,10 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Button { text: "Add Database"; clicked => { root.add-database(); } }
+                HorizontalLayout {
+                    alignment: end;
+                    RowButton { text: "Add Database"; clicked => { root.add-database(); } }
+                }
                 if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }
             }
 
@@ -1980,7 +2016,7 @@ export component SettingsWindow inherits Window {
                             horizontal-stretch: 1;
                             accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
                         }
-                        Button {
+                        RowButton {
                             text: "Set";
                             enabled: root.schedule-set-enabled;
                             primary: true;
@@ -2020,7 +2056,7 @@ export component SettingsWindow inherits Window {
                         // The one visible action: with a changed certificate, trusting it; else for a guest
                         // Server signing in (the Add Server dialog opens at its offers; signing in replaces the
                         // guest entry).
-                        if server.certificate-changed != "" : FocusButton { text: "Trust new certificate"; focus-key: "servers:" + i; clicked => { root.trust-new-certificate(server.url); } }
+                        if server.certificate-changed != "" : FocusButton { min-width: RowControl.button; text: "Trust new certificate"; focus-key: "servers:" + i; clicked => { root.trust-new-certificate(server.url); } }
                         if (server.guest || server.signed-out) && server.certificate-changed == "" : FocusButton {
                             text: "Sign in";
                             focus-key: "servers-sign-in:" + i;
@@ -2058,8 +2094,8 @@ export component SettingsWindow inherits Window {
                 if root.servers-error != "" : Text { text: root.servers-error; color: Pal.error; wrap: word-wrap; }
                 // The Server's own steps (URL, then what it offers) are a dialog.
                 HorizontalLayout {
-                    alignment: start;
-                    FocusButton { text: "Add Server\u{2026}"; focus-key: "servers-add"; clicked => { root.add-server("servers-add", ""); } }
+                    alignment: end;
+                    FocusButton { min-width: RowControl.button; text: "Add Server\u{2026}"; focus-key: "servers-add"; clicked => { root.add-server("servers-add", ""); } }
                 }
             }
 
@@ -2071,11 +2107,12 @@ export component SettingsWindow inherits Window {
                     if line.kind == SyncKind.server : HorizontalLayout {
                         spacing: Spacing.s;
                         Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                        Button { text: "Refresh"; clicked => { root.sync-press(i, SyncAct.refresh, true); } }
+                        RowButton { text: "Refresh"; clicked => { root.sync-press(i, SyncAct.refresh, true); } }
                     }
                     if line.kind == SyncKind.loading : Text { text: "Loading\u{2026}"; font-size: Type.caption; color: Pal.muted; }
                     if line.kind == SyncKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                     if line.kind == SyncKind.database : ListRow {
+                        bottom-padding: Spacing.m;
                         HorizontalLayout {
                             spacing: Spacing.s;
                             Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
@@ -2123,7 +2160,7 @@ export component SettingsWindow inherits Window {
                     if line.kind == WebLinkKind.load-error : HorizontalLayout {
                         spacing: Spacing.s;
                         Text { text: line.note; color: Pal.error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: "Retry"; clicked => { root.web-link-press(i, WebLinkAct.retry); } }
+                        RowButton { text: "Retry"; clicked => { root.web-link-press(i, WebLinkAct.retry); } }
                     }
                     if line.kind == WebLinkKind.heading : Text { text: line.text; font-weight: Type.strong-weight; font-size: Type.body; wrap: word-wrap; }
                     if line.kind == WebLinkKind.row : ListRow {
@@ -2144,7 +2181,7 @@ export component SettingsWindow inherits Window {
                                 take-focus: line.focus-url;
                                 edited(t) => { root.web-link-url-edited(i, t); }
                             }
-                            if line.editable : Button { text: "Remove"; clicked => { root.web-link-press(i, WebLinkAct.remove); } }
+                            if line.editable : RowButton { text: "Remove"; clicked => { root.web-link-press(i, WebLinkAct.remove); } }
                             if !line.editable : Text { text: line.prefix; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if !line.editable : Text { text: line.url; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; color: Pal.muted; }
                             if line.matched : Text { text: "\u{2190} matched"; font-size: Type.caption; color: Pal.accent; vertical-alignment: center; }
@@ -2156,7 +2193,7 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.s;
                         add-prefix := SyncedEdit { horizontal-stretch: 1; min-width: 60px; placeholder-text: "New prefix /path"; value: ""; }
                         add-url := SyncedEdit { horizontal-stretch: 2; min-width: 60px; placeholder-text: "New URL https://\u{2026}"; value: ""; }
-                        Button {
+                        RowButton {
                             text: "Add";
                             clicked => {
                                 root.web-link-added(i, add-prefix.text, add-url.text);
@@ -2170,7 +2207,7 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.s;
                             alignment: start;
-                            Button { text: line.saving ? "Saving\u{2026}" : "Save"; enabled: line.can-save; clicked => { root.web-link-press(i, WebLinkAct.save); } }
+                            RowButton { text: line.saving ? "Saving\u{2026}" : "Save"; enabled: line.can-save; clicked => { root.web-link-press(i, WebLinkAct.save); } }
                         }
                         if line.note != "" : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
                     }
@@ -2192,7 +2229,7 @@ export component SettingsWindow inherits Window {
                 // A line that only asks (delete-confirm) is shown as a dialog and draws nothing:
                 // the gap between lines is a padding, so it draws no gap either.
                 for line[i] in root.admin-lines : VerticalLayout {
-                    padding-top: line.kind == AdminKind.delete-confirm ? 0px : Spacing.s;
+                    padding-top: line.kind == AdminKind.delete-confirm || (line.kind == AdminKind.new-database && i > 0 && root.admin-lines[i - 1].kind == AdminKind.update) ? 0px : Spacing.s;
                     spacing: Spacing.xs;
                     if line.kind == AdminKind.server : VerticalLayout {
                         spacing: Spacing.xs;
@@ -2206,7 +2243,7 @@ export component SettingsWindow inherits Window {
                                 horizontal-stretch: 0;
                                 min-width: RowControl.width;
                                 max-width: RowControl.width;
-                                Button { text: "Add a folder\u{2026}"; horizontal-stretch: 1; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
+                                RowButton { text: "Add a folder\u{2026}"; horizontal-stretch: 1; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
                                 MoreSlot {
                                     MoreButton {
                                         width: parent.width;
@@ -2269,7 +2306,7 @@ export component SettingsWindow inherits Window {
                                 min-width: 0px;
                                 if line.note != "" : Tooltip { text: @markdown("\{line.note}"); }
                             }
-                            Button { text: "Edit"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.edit, ""); } }
+                            RowButton { text: "Edit"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.edit, ""); } }
                             MoreSlot {
                                 MoreButton {
                                     width: parent.width;
@@ -2292,7 +2329,8 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.s;
                             Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            Button { text: "Edit\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.edit-folder, ""); } }
+                            RowButton { text: "Edit\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.edit-folder, ""); } }
+                            NoMore {}
                         }
                     }
                     if line.kind == AdminKind.update : VerticalLayout {
@@ -2308,6 +2346,10 @@ export component SettingsWindow inherits Window {
                             failure: line.failure;
                             start => { root.admin-press(i, AdminAct.update-now, ""); }
                             stop => { root.admin-press(i, AdminAct.stop, ""); }
+                            // The last Database's Update now and New Database share one row.
+                            extra-text: root.admin-lines[i + 1].kind == AdminKind.new-database ? "New Database" : "";
+                            extra-enabled: root.admin-lines[i + 1].enabled;
+                            extra => { root.admin-press(i + 1, AdminAct.new-database, ""); }
                         }
                     }
                     if line.kind == AdminKind.history : VerticalLayout {
@@ -2330,9 +2372,10 @@ export component SettingsWindow inherits Window {
                             if entry.detail != "" : Text { text: entry.detail; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                         }
                     }
-                    if line.kind == AdminKind.new-database : HorizontalLayout {
-                        alignment: start;
-                        Button { text: "New Database"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.new-database, ""); } }
+                    // Drawn beside the Update now just before it, when there is one.
+                    if line.kind == AdminKind.new-database && (i == 0 || root.admin-lines[i - 1].kind != AdminKind.update) : HorizontalLayout {
+                        alignment: end;
+                        RowButton { text: "New Database"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.new-database, ""); } }
                     }
                     if line.kind == AdminKind.form-header : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; min-width: 0px; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
                     if line.kind == AdminKind.form-name : VerticalLayout {
@@ -2387,7 +2430,7 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.m;
                             Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
                             SyncedEdit { enabled: line.enabled; placeholder-text: "a path on the Server, e.g. /srv/files"; value: line.text; edited(t) => { root.admin-edited(i, t); } }
-                            Button { text: "Remove Root"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
+                            RowButton { text: "Remove Root"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
                         }
                         if line.error != "" : Text { text: line.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
                     }
@@ -2411,7 +2454,7 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.m;
                         Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
                         SyncedEdit { enabled: line.enabled; value: line.text; edited(t) => { root.admin-edited(i, t); } }
-                        Button { text: "Remove"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
+                        RowButton { text: "Remove"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
                     }
                     if line.kind == AdminKind.form-root-tools : VerticalLayout {
                         spacing: Spacing.xs;
@@ -2424,7 +2467,7 @@ export component SettingsWindow inherits Window {
                                 edited(t) => { root.admin-edited(i, t); }
                                 accepted => { root.admin-press(i, AdminAct.add, self.text); }
                             }
-                            Button {
+                            RowButton {
                                 text: "Add exclusion";
                                 enabled: line.enabled;
                                 clicked => { root.admin-press(i, AdminAct.add, line.text); }
@@ -2438,9 +2481,9 @@ export component SettingsWindow inherits Window {
                         if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: Spacing.s;
-                            Button { text: "Add Root"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.add-root, ""); } }
-                            Button { text: "Save"; enabled: line.enabled; primary: true; clicked => { root.admin-press(i, AdminAct.save, ""); } }
-                            Button { text: "Cancel"; clicked => { root.admin-press(i, AdminAct.cancel, ""); } }
+                            RowButton { text: "Add Root"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.add-root, ""); } }
+                            RowButton { text: "Save"; enabled: line.enabled; primary: true; clicked => { root.admin-press(i, AdminAct.save, ""); } }
+                            RowButton { text: "Cancel"; clicked => { root.admin-press(i, AdminAct.cancel, ""); } }
                         }
                     }
                 }
@@ -2459,8 +2502,8 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                            Button { text: "Refresh"; enabled: !line.busy; clicked => { root.user-press(i, UserAct.refresh); } }
-                            FocusButton { text: "Add User\u{2026}"; focus-key: "users:" + i; clicked => { root.user-press(i, UserAct.open-add); } }
+                            RowButton { text: "Refresh"; enabled: !line.busy; clicked => { root.user-press(i, UserAct.refresh); } }
+                            FocusButton { min-width: RowControl.button; text: "Add User\u{2026}"; focus-key: "users:" + i; clicked => { root.user-press(i, UserAct.open-add); } }
                         }
                         if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                     }
@@ -2523,7 +2566,7 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.s;
                             Text { text: line.text; font-weight: line.editing ? Type.strong-weight : 400; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                            Button { text: "Edit"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.edit); } }
+                            RowButton { text: "Edit"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.edit); } }
                             MoreSlot {
                                 MoreButton {
                                     width: parent.width;
@@ -2554,7 +2597,7 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.m;
                         Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
                         SyncedEdit { enabled: line.enabled; placeholder-text: "empty: the whole Database"; value: line.text; edited(t) => { root.access-edited(i, t); } }
-                        Button { text: "Folder\u{2026}"; enabled: line.can-browse && !line.picker-open; clicked => { root.access-press(i, AccessAct.browse); } }
+                        RowButton { text: "Folder\u{2026}"; enabled: line.can-browse && !line.picker-open; clicked => { root.access-press(i, AccessAct.browse); } }
                     }
                     if line.kind == AccessKind.form-effect : LabelledCombo {
                         label: "Effect";
@@ -2725,7 +2768,7 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             Text { text: m.mount; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; if m.mount != "" : Tooltip { text: @markdown("\{m.mount}"); } }
                             Text { text: m.limit; vertical-alignment: center; }
-                            Button { text: "Remove"; clicked => { root.mount-removed(m.mount); } }
+                            RowButton { text: "Remove"; clicked => { root.mount-removed(m.mount); } }
                         }
                     }
                     HorizontalLayout {
@@ -2738,7 +2781,7 @@ export component SettingsWindow inherits Window {
                             min-width: RowControl.width;
                             max-width: RowControl.width;
                             mount-limit-field := LineEdit { placeholder-text: "MB"; horizontal-stretch: 1; }
-                            Button {
+                            RowButton {
                                 text: "Set limit";
                                 clicked => {
                                     root.mount-set(mount-field.text, mount-limit-field.text);
