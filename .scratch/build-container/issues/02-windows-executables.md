@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 ## Decisions
 
@@ -23,14 +23,16 @@
 
 ## Acceptance
 
-- [ ] `docker buildx build .` (no `--target`) still produces the same Server image, and `scripts/docker-smoke.sh` passes.
-- [ ] `docker buildx build --platform linux/amd64 --target artifacts-windows --output type=local,dest=dist/container .` writes `locate64.exe` and `locate64-gui.exe` and nothing else. `file` reports both as `PE32+ executable ... x86-64`.
-- [ ] Neither `.exe` imports `VCRUNTIME140.dll` or an `api-ms-win-crt-*` DLL (check with `objdump -p` or `llvm-readobj --coff-imports`).
-- [ ] `locate64-gui.exe` carries the icon resource (`llvm-readobj --coff-resources` lists an icon group).
-- [ ] `locate64.exe --version` shows the commit passed in `LOCATE64_COMMIT`. Check it on Windows, or by finding the string in the binary.
-- [ ] A second build after a one-line Rust change rebuilds incrementally and doesn't download the CRT/SDK again.
+- [x] `docker buildx build .` (no `--target`) still produces the same Server image, and `scripts/docker-smoke.sh` passes.
+- [x] `docker buildx build --platform linux/amd64 --target artifacts-windows --output type=local,dest=dist/container .` writes `locate64.exe` and `locate64-gui.exe` and nothing else. `file` reports both as `PE32+ executable ... x86-64`.
+- [x] Neither `.exe` imports `VCRUNTIME140.dll` or an `api-ms-win-crt-*` DLL (check with `objdump -p` or `llvm-readobj --coff-imports`).
+- [x] `locate64-gui.exe` carries the icon resource (`llvm-readobj --coff-resources` lists an icon group).
+- [x] `locate64.exe --version` shows the commit passed in `LOCATE64_COMMIT`. Check it on Windows, or by finding the string in the binary.
+- [x] A second build after a one-line Rust change rebuilds incrementally and doesn't download the CRT/SDK again.
 - [ ] `scripts/build-in-container.sh --windows` exports both files and exits non-zero on failure. The ps1 has the same option. It's untested here if there's no PowerShell, so say so.
-- [ ] README's Building section: the raw command, the wrapper option, the licence note, and the cache ids to prune.
+- [x] README's Building section: the raw command, the wrapper option, the licence note, and the cache ids to prune.
 - [ ] Hand check (ready-for-human): on Windows, the exported `locate64-gui.exe` starts, shows its icon, and runs an Update through the `locate64.exe` beside it. `locate64.exe serve` serves the web app.
 
 ## Comments
+
+- 2026-12-16, orchestrator: built in stages `windows-tools` (apt clang/lld/llvm 14, cmake, nasm, ninja, cargo-xwin 0.25.0), `windows-xwin` (CRT 14.44.17.14 and SDK 10.0.26100 downloaded once into an image layer), `build-windows` (cache id `locate64-target-msvc`, `+crt-static`) and `artifacts-windows`. `aws-lc-sys` cross-built without changes. Verified on Linux: only the two `.exe`s exported, PE32+ x86-64, no VCRUNTIME/api-ms-win-crt imports, the GUI has RT_ICON/RT_GROUP_ICON, the commit string is in `locate64.exe`, and a one-line Rust change rebuilt only locate64-server and locate64-cli with no CRT/SDK download. `--windows` exports the `.exe`s *instead of* the Linux files (stated in `--help`, the ps1 help and the README). `scripts/docker-smoke.sh` was already failing at `db874b5` (GNU grep treated `app.js` as binary); fixed with `grep -a` in its own commit, and it now passes. The ps1 `-Windows` option is untested (no PowerShell here); the Windows hand check is still to do. Docker build cache grew by about 6 GB.

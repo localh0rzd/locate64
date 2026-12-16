@@ -132,6 +132,58 @@ FROM scratch AS artifacts
 COPY --from=build-musl /out/locate64 /locate64
 COPY --from=build-gui /out/locate64-gui /locate64-gui
 
+# --- Windows executables (x86_64-pc-windows-msvc), cross-built with cargo-xwin ---
+#   docker buildx build --platform linux/amd64 --target artifacts-windows --output type=local,dest=dist/container .
+# Same target as the release (so the GUI gets its icon, see crates/locate64-gui/build.rs)
+# and the static CRT (-C target-feature=+crt-static, as in .github/workflows/release.yml),
+# so the programs need no VC++ redistributable. clang-cl and lld-link do the compiling
+# and linking. Pinned: cargo-xwin 0.25.0 (xwin 0.10.0 inside it), MSVC CRT
+# 14.44.17.14, Windows SDK 10.0.26100 (the ARGs below), LLVM 14.0.6 from
+# bookworm's apt (clang, lld, llvm), cmake, nasm and ninja for aws-lc-sys. Local builds only:
+# the .exe files are not published (releases build on windows-latest).
+# MICROSOFT LICENCE: `xwin` downloads the Visual C++ CRT and the Windows SDK from
+# Microsoft and accepts their licence terms (https://go.microsoft.com/fwlink/?LinkId=2086102
+# and the Visual Studio licence) on your behalf. By building this target you agree to them.
+# The download is its own layer (windows-xwin), so it is not repeated on later builds.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS windows-tools
+# ninja-build: cargo-xwin defaults CMAKE_GENERATOR to Ninja (for aws-lc-sys).
+ENV XWIN_CACHE_DIR=/xwin \
+    XWIN_ARCH=x86_64 \
+    XWIN_VERSION=17
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang lld llvm cmake nasm ninja-build \
+ && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-pc-windows-msvc \
+ && cargo install --locked cargo-xwin@0.25.0
+
+FROM windows-tools AS windows-xwin
+ARG XWIN_CRT_VERSION_PIN=14.44.17.14
+ARG XWIN_SDK_VERSION_PIN=10.0.26100
+ENV XWIN_CRT_VERSION=$XWIN_CRT_VERSION_PIN \
+    XWIN_SDK_VERSION=$XWIN_SDK_VERSION_PIN
+RUN cargo xwin cache xwin
+
+FROM windows-tools AS build-windows
+ARG LOCATE64_COMMIT
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+COPY --from=windows-xwin /xwin /xwin
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=web /src/web/dist ./web/dist
+# build.rs embeds the icon; ui/*.slint embeds the SVG icon.
+COPY packaging/icons ./packaging/icons
+COPY packaging/linux/locate64.svg ./packaging/linux/locate64.svg
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=locate64-target-msvc,target=/src/target \
+    cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p locate64-cli -p locate64-gui \
+ && install -D target/x86_64-pc-windows-msvc/release/locate64.exe /out/locate64.exe \
+ && install -D target/x86_64-pc-windows-msvc/release/locate64-gui.exe /out/locate64-gui.exe
+
+FROM scratch AS artifacts-windows
+COPY --from=build-windows /out/locate64.exe /locate64.exe
+COPY --from=build-windows /out/locate64-gui.exe /locate64-gui.exe
+
 # The test suites, on the `web` stage (Node, jq, wasm-bindgen, the built bundle,
 # node_modules). Not run here: the headless-browser web tests (no Chromium), fmt,
 # clippy and the Windows-only tests.

@@ -242,11 +242,12 @@ and `scripts/build-gui.sh` build one part each.
 
 If only Docker (or Podman) is installed, build in a container. Nothing is
 bind-mounted, so no `target/` appears in your checkout. The tool versions
-(Rust 1.100.0, Node 26, `wasm-bindgen`, zig) are pinned in the [Dockerfile](Dockerfile).
+(Rust 1.100.0, Node 26, `wasm-bindgen`, zig, `cargo-xwin` 0.25.0, MSVC CRT 14.44.17.14,
+Windows SDK 10.0.26100) are pinned in the [Dockerfile](Dockerfile).
 
 ```sh
-scripts/build-in-container.sh [--test] [--out DIR]     # Linux (and WSL)
-scripts/build-in-container.ps1 [-Test] [-Out DIR]      # Windows PowerShell
+scripts/build-in-container.sh [--test] [--windows] [--out DIR]     # Linux (and WSL)
+scripts/build-in-container.ps1 [-Test] [-Windows] [-Out DIR]      # Windows PowerShell
 ```
 
 The binaries land in `dist/container/` (or the output folder): `locate64`, the
@@ -269,11 +270,32 @@ The `test` target runs `cargo test --workspace` under Xvfb (with
 `LOCATE64_REQUIRE_CLIPBOARD=1`), the core tests without default features and on
 `wasm32-wasip1`, and the web unit tests (vitest). It does not run the
 headless-browser web tests, fmt, clippy or the Windows-only tests. Not built:
-Windows binaries or the installer, the AppImage or tarball, aarch64.
+the installer, the AppImage or tarball, aarch64.
+
+#### Windows executables
+
+`--windows` / `-Windows` exports `locate64.exe` and `locate64-gui.exe` (x86_64,
+`x86_64-pc-windows-msvc`, static CRT, so no VC++ redistributable; the GUI has its
+icon) instead of the Linux files; run the wrapper twice to get both into one
+folder. They are cross-built on Linux with `cargo xwin` (clang-cl and lld), so
+no Windows machine or Visual Studio is needed. By hand:
+
+```sh
+docker buildx build --platform linux/amd64 --build-arg LOCATE64_COMMIT=$(git rev-parse --short HEAD) \
+  --target artifacts-windows --output type=local,dest=dist/container .
+```
+
+**Microsoft licence:** this build downloads the Visual C++ CRT and the Windows
+SDK from Microsoft, and `xwin` accepts their licence terms for you
+(<https://go.microsoft.com/fwlink/?LinkId=2086102>). They are for building your
+own copy: do not publish these `.exe` files (releases build on `windows-latest`).
+The download is one image layer, so it happens only once. The Windows tests are
+not run (no Wine); `--test` still runs only the Linux suites.
 
 Cargo's target directories live in BuildKit cache mounts (`locate64-target-musl`,
-`locate64-target-gnu`, `locate64-target-test`), so a second build is incremental.
-To reclaim the space: `docker builder prune --filter type=exec.cachemount`.
+`locate64-target-gnu`, `locate64-target-msvc`, `locate64-target-test`), so a second
+build is incremental. To reclaim the space: `docker builder prune --filter type=exec.cachemount`
+(the CRT/SDK layer is not a cache mount; `docker builder prune` removes it too).
 
 ### The web app
 
