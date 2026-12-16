@@ -6,7 +6,7 @@ function returnPath(base: string, location: { pathname: string; search: string; 
   const basePath = new URL(base).pathname;
   const below = location.pathname.startsWith(basePath) ? location.pathname.slice(basePath.length - 1) : location.pathname;
   const path = below.startsWith("/") ? below : "/" + below;
-  const kept = location.search.slice(1).split("&").filter((p) => p !== "" && !/^sign-in(-error)?(=|$)/.test(p));
+  const kept = location.search.slice(1).split("&").filter((p) => p !== "" && !/^(sign-in(-error)?|signed-out)(=|$)/.test(p));
   const query = kept.length ? "?" + kept.join("&") : "";
   const clean = (s: string) => s.replace(/@/g, "%40").replace(/\\/g, "%5C");
   for (const candidate of [path + query + location.hash, path + query, path]) {
@@ -35,20 +35,33 @@ export function signInEntry(o: { setupRequired: boolean; oidc: boolean; search: 
   return o.holdRedirect ? "button" : "redirect";
 }
 
-/** The `sign-in-error` code the Server's callback left in the address, with the query that remains; `null` when there is none. */
-export function signInErrorOf(search: string): { code: string; search: string } | null {
+/** Takes the parameter `name` (`name` or `name=value`) out of `search`: its raw value (`null` without `=`) and the query that remains; `null` when it is absent. */
+function takeParam(search: string, name: string): { raw: string | null; search: string } | null {
   const parts = search.slice(1).split("&");
-  const found = parts.find((p) => p.startsWith("sign-in-error="));
+  const found = parts.find((p) => p === name || p.startsWith(name + "="));
   if (found === undefined) return null;
   const rest = parts.filter((p) => p !== found && p !== "");
-  const raw = found.slice("sign-in-error=".length);
+  return { raw: found.includes("=") ? found.slice(name.length + 1) : null, search: rest.length ? "?" + rest.join("&") : "" };
+}
+
+/** The `sign-in-error` code the Server's callback left in the address, with the query that remains; `null` when there is none. */
+export function signInErrorOf(search: string): { code: string; search: string } | null {
+  const taken = takeParam(search, "sign-in-error");
+  if (taken === null) return null;
+  const raw = taken.raw ?? "";
   let code = raw;
   try {
     code = decodeURIComponent(raw);
   } catch {
     // a malformed escape: the raw text is as good a code as any (it only picks a message)
   }
-  return { code, search: rest.length ? "?" + rest.join("&") : "" };
+  return { code, search: taken.search };
+}
+
+/** Whether the address says the provider sent the browser back after a sign-out (`?signed-out`), with the query that remains. */
+export function signedOutOf(search: string): { search: string } | null {
+  const taken = takeParam(search, "signed-out");
+  return taken === null ? null : { search: taken.search };
 }
 
 /** Not a code of the Server: the page itself says a login came back signed out (the session cookie did not stick). */

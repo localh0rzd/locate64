@@ -34,6 +34,10 @@ export interface PlatformInputs {
   historyLimit?: number | null;
   /** The Guest, or a signed-in User (the default). */
   viewer?: Viewer;
+  /** The signed-in User's name (`null` for the Guest): the header shows it. */
+  user?: string | null;
+  /** The provider account behind an admin-group OIDC sign-in (`GET /api/v1/user` `oidc_account`). */
+  oidcAccount?: string | null;
   /** The browser can sync a Database into OPFS and search it in a Worker (`canSearchLocally`); the model then offers "Search locally". */
   localSearch?: boolean;
 }
@@ -56,6 +60,8 @@ export function buildPlatform(inputs: PlatformInputs): PlatformJson {
     time_zone: inputs.timeZone,
     ...(inputs.historyLimit == null ? {} : { history_limit: inputs.historyLimit }),
     ...(inputs.viewer === "guest" ? { viewer: "guest" as const } : {}),
+    ...(inputs.user ? { user: inputs.user } : {}),
+    ...(inputs.oidcAccount ? { oidc_account: inputs.oidcAccount } : {}),
   };
 }
 

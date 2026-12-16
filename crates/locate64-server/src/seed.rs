@@ -581,6 +581,13 @@ fn take_oidc(
         false,
         rd,
     )?;
+    let provider_logout = take_bool(
+        table,
+        "oidc_provider_logout",
+        "LOCATE64_OIDC_PROVIDER_LOGOUT",
+        true,
+        rd,
+    )?;
     let Some(issuer) = issuer else {
         let stray = client_id.is_some()
             || client_secret.is_some()
@@ -591,7 +598,10 @@ fn take_oidc(
             || admin_group.is_some()
             || ca_file.is_some()
             || allow_http == Some(true)
-            || auto_create == Some(true);
+            || auto_create == Some(true)
+            // stray means set away from the default: on for the switches that
+            // default off, off for this one that defaults on
+            || provider_logout == Some(false);
         return if stray {
             Err(seed_error(
                 "oidc_issuer",
@@ -620,6 +630,7 @@ fn take_oidc(
         auto_create: auto_create.unwrap_or(false),
         allow_http: allow_http.unwrap_or(false),
         ca_file: ca_file.map(Into::into),
+        provider_logout: provider_logout.unwrap_or(true),
     };
     settings
         .validate(base_path)
@@ -876,10 +887,16 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `oidc_auto_create` (create a User on first sign-in instead of refusing,
 ///   default false), `LOCATE64_OIDC_ALLOW_HTTP` / `oidc_allow_http` (the
 ///   issuer and the endpoints it announces must be `https` unless they are
-///   on a loopback host or this is true, default false) and
+///   on a loopback host or this is true, default false),
 ///   `LOCATE64_OIDC_CA_FILE` / `oidc_ca_file` (a PEM file of extra CA
 ///   certificates to trust besides the bundled web roots, for a provider
-///   behind a private CA). ID tokens must be signed with RS256. Sign-in
+///   behind a private CA), and `LOCATE64_OIDC_PROVIDER_LOGOUT` /
+///   `oidc_provider_logout` (signing out of a browser session from an OIDC
+///   sign-in also ends the provider's session, by OIDC RP-Initiated Logout,
+///   when the provider announces an `end_session_endpoint`; default true,
+///   false ends only the Server's session; the post-logout address
+///   `<Public URL>/?signed-out` must be registered at the provider). ID
+///   tokens must be signed with RS256. Sign-in
 ///   starts at `GET /api/v1/oidc/login`;
 /// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a
 ///   shutdown lets requests and Updates finish, default 10).

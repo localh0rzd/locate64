@@ -5,7 +5,7 @@
   import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session, type SignInKind } from "./lib/bootstrap";
   import { fetchServerInfo } from "./lib/http";
   import { navigate } from "./lib/navigate";
-  import { SESSION_LOST, clearLoginStarted, loginRecentlyStarted, markLoginStarted, oidcLoginUrl, signInEntry, signInErrorOf, ssoMessageId } from "./lib/oidc-sign-in";
+  import { SESSION_LOST, clearLoginStarted, loginRecentlyStarted, markLoginStarted, oidcLoginUrl, signInEntry, signInErrorOf, signedOutOf, ssoMessageId } from "./lib/oidc-sign-in";
   import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
@@ -99,6 +99,12 @@
       clearLoginStarted(sessionStorage); // the login came back: not a loop
       holdRedirect = true;
       history.replaceState(history.state, "", location.pathname + failed.search + location.hash);
+    }
+    const back = signedOutOf(location.search);
+    if (back) {
+      // the provider sent the browser back after the sign-out: no redirect to it again, the sign-in card with its button
+      holdRedirect = true;
+      history.replaceState(history.state, "", location.pathname + back.search + location.hash);
     }
     if (routeOf(base, location) === "sign-in-link-invalid") {
       resume = null;
@@ -247,6 +253,8 @@
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? null,
       serverName: session.serverName ?? location.hostname,
       viewer: session.viewer,
+      user: session.username,
+      oidcAccount: session.oidcAccount,
       // from the Databases list the session was built on; a 403 stays the final "no"
       contentPermission: session.contentPermission,
       phone: window.matchMedia?.(PHONE_QUERY).matches ?? false,
@@ -328,7 +336,7 @@
         },
         onSignedOut: signedOut,
         signIn: session.signIn,
-        navigate: (url) => location.assign(url),
+        navigate,
         accessExpired: () => accessExpired(doFetch, base),
         onAccessExpired: accessEnded,
         onContinueSignOut: (proceed) => (continueSignOut = proceed),

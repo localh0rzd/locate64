@@ -117,6 +117,13 @@ struct Opts {
     base_path: &'static str,
     /// The tunnel port is on, and the settings name no external address.
     tunnel: bool,
+    provider_logout: bool,
+    /// The Public URL the Server is told (also the callback's root).
+    public_url: Option<&'static str>,
+    /// A complete redirect URL setting.
+    redirect_url: Option<&'static str>,
+    /// The old external URL setting is given (ignored with `tunnel`).
+    external_url: bool,
 }
 
 impl Default for Opts {
@@ -132,6 +139,10 @@ impl Default for Opts {
             secret: Some(SECRET),
             base_path: "",
             tunnel: false,
+            provider_logout: true,
+            public_url: None,
+            redirect_url: None,
+            external_url: true,
         }
     }
 }
@@ -203,12 +214,14 @@ async fn harness(opts: Opts) -> Harness {
                 issuer,
                 client_id: CLIENT_ID.into(),
                 client_secret: opts.secret.map(str::to_string),
-                external_url: (!opts.tunnel).then(|| "https://files.example.test/".into()),
+                external_url: (!opts.tunnel && opts.external_url).then(|| "https://files.example.test/".into()),
                 user_claim: opts.claim.into(),
                 admin_group: opts.admin_group.into(),
                 auto_create: opts.auto_create,
                 scopes: opts.scopes.iter().map(|s| s.to_string()).collect(),
                 ca_file,
+                provider_logout: opts.provider_logout,
+                redirect_url: opts.redirect_url.map(str::to_string),
                 ..OidcSettings::default()
             }),
             trusted_proxies: locate64_server::TrustedProxies::parse(if opts.trust_proxy {
@@ -220,6 +233,7 @@ async fn harness(opts: Opts) -> Harness {
             ..ServerOptions::new(
                 state.path().to_path_buf(),
                 Seed {
+                    public_url: opts.public_url.map(str::to_string),
                     admin_password: (!opts.setup_pending).then(|| "pw".into()),
                     databases: vec![SeedDatabase {
                         name: "main".into(),
@@ -1212,6 +1226,280 @@ async fn without_oidc_configured_the_routes_do_not_exist() {
     }
 }
 
+/// What the web UI's sign-out answers: the status and the JSON body (`Null` for 204).
+async fn sign_out(h: &Harness, cookie: &str) -> (u16, Value, reqwest::header::HeaderMap) {
+    let r = h
+        .http
+        .delete(h.url("/api/v1/session"))
+        .header("cookie", cookie)
+        .header(CSRF, "1")
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let headers = r.headers().clone();
+    let body = r.bytes().await.unwrap();
+    let json = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, json, headers)
+}
+
+async fn session_is_gone(h: &Harness, cookie: &str) -> bool {
+    h.http
+        .get(h.url("/api/v1/user"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        == 401
+}
+
+fn announce_end_session(h: &Harness, endpoint: Value) {
+    h.stub
+        .state
+        .discovery_patch
+        .lock()
+        .unwrap()
+        .insert("end_session_endpoint".into(), endpoint);
+}
+
+/// A browser OIDC sign-in; the session cookie pair.
+async fn oidc_cookie(h: &Harness) -> String {
+    let r = h.sign_in().await;
+    assert_eq!(r.status(), 200);
+    pair_of(&session_cookie(&r).expect("a session cookie"))
+}
+
+async fn assert_plain_sign_out(h: &Harness, cookie: &str) {
+    let (status, body, headers) = sign_out(h, cookie).await;
+    assert_eq!((status, &body), (204, &Value::Null));
+    assert!(
+        headers["set-cookie"].to_str().unwrap().contains("Max-Age=0"),
+        "{headers:?}"
+    );
+    assert!(session_is_gone(h, cookie).await);
+}
+
+#[tokio::test]
+async fn signing_out_of_an_oidc_session_offers_the_providers_end_session_url() {
+    let h = harness(Opts::default()).await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(&h).await;
+    let id_token = h.stub.state.last_id_token.lock().unwrap().clone().unwrap();
+
+    let (status, body, headers) = sign_out(&h, &cookie).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        headers["set-cookie"].to_str().unwrap().contains("Max-Age=0"),
+        "the cookie is cleared: {headers:?}"
+    );
+    assert!(session_is_gone(&h, &cookie).await);
+    let url = url::Url::parse(body["logout_url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.path(), "/realms/home/end-session");
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(q["id_token_hint"], id_token);
+    assert_eq!(q["client_id"], CLIENT_ID);
+    assert_eq!(q["post_logout_redirect_uri"], "https://files.example.test/?signed-out");
+}
+
+#[tokio::test]
+async fn the_post_logout_address_honours_the_base_path() {
+    let h = harness(Opts {
+        base_path: "/files",
+        ..Opts::default()
+    })
+    .await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(&h).await;
+    let (status, body, _) = sign_out(&h, &cookie).await;
+    assert_eq!(status, 200);
+    let url = url::Url::parse(body["logout_url"].as_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(
+        q["post_logout_redirect_uri"],
+        "https://files.example.test/files/?signed-out"
+    );
+}
+
+/// Signs in and out with the stub expecting `callback`; the `post_logout_redirect_uri` asked for.
+async fn post_logout_uri(h: &Harness, callback: &str) -> String {
+    *h.stub.state.expected_redirect.lock().unwrap() = callback.to_string();
+    announce_end_session(h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(h).await;
+    let (status, body, _) = sign_out(h, &cookie).await;
+    assert_eq!(status, 200);
+    let url = url::Url::parse(body["logout_url"].as_str().unwrap()).unwrap();
+    url.query_pairs()
+        .find(|(k, _)| k == "post_logout_redirect_uri")
+        .unwrap()
+        .1
+        .into_owned()
+}
+
+#[tokio::test]
+async fn the_post_logout_address_is_below_the_public_url_whatever_the_base_path() {
+    let h = harness(Opts {
+        base_path: "/app",
+        public_url: Some("https://example.test/files"),
+        ..Opts::default()
+    })
+    .await;
+    let uri = post_logout_uri(&h, "https://example.test/files/api/v1/oidc/callback").await;
+    assert_eq!(uri, "https://example.test/files/?signed-out");
+}
+
+#[tokio::test]
+async fn with_a_public_url_and_a_redirect_url_the_callback_is_the_redirect_url_and_the_post_logout_the_public_url() {
+    let callback = "https://sso.example.test/app/api/v1/oidc/callback";
+    let h = harness(Opts {
+        public_url: Some("https://example.test/files"),
+        redirect_url: Some(callback),
+        ..Opts::default()
+    })
+    .await;
+    let uri = post_logout_uri(&h, callback).await;
+    assert_eq!(uri, "https://example.test/files/?signed-out");
+}
+
+#[tokio::test]
+async fn without_a_public_url_the_post_logout_address_is_the_requests() {
+    let h = harness(Opts {
+        external_url: false,
+        base_path: "/files",
+        ..Opts::default()
+    })
+    .await;
+    let callback = format!("{}/files/api/v1/oidc/callback", h.base);
+    let uri = post_logout_uri(&h, &callback).await;
+    assert_eq!(uri, format!("{}/files/?signed-out", h.base));
+}
+
+#[tokio::test]
+async fn with_only_a_redirect_url_the_post_logout_address_is_its_root() {
+    let callback = "https://sso.example.test/app/api/v1/oidc/callback";
+    let h = harness(Opts {
+        external_url: false,
+        redirect_url: Some(callback),
+        ..Opts::default()
+    })
+    .await;
+    let uri = post_logout_uri(&h, callback).await;
+    assert_eq!(uri, "https://sso.example.test/app/?signed-out");
+}
+
+#[tokio::test]
+async fn without_the_setting_or_an_announced_endpoint_or_an_oidc_session_sign_out_is_204() {
+    // the provider logout is switched off
+    let h = harness(Opts {
+        provider_logout: false,
+        ..Opts::default()
+    })
+    .await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(&h).await;
+    assert_plain_sign_out(&h, &cookie).await;
+
+    // the provider announces no end_session_endpoint
+    let h = harness(Opts::default()).await;
+    let cookie = oidc_cookie(&h).await;
+    assert_plain_sign_out(&h, &cookie).await;
+
+    // a password sign-in has no ID token
+    let h = harness(Opts::default()).await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let r = h
+        .http
+        .post(h.url("/api/v1/session"))
+        .json(&json!({"username": "admin", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let cookie = pair_of(&session_cookie(&r).unwrap());
+    assert_plain_sign_out(&h, &cookie).await;
+}
+
+#[tokio::test]
+async fn an_unusable_end_session_endpoint_is_ignored_with_a_warning() {
+    for bad in ["http://idp.example.test/end", "not a url", "ftp://idp.example.test/e"] {
+        let h = harness(Opts::default()).await;
+        announce_end_session(&h, json!(bad));
+        let cookie = oidc_cookie(&h).await;
+        assert_plain_sign_out(&h, &cookie).await;
+        let log = h.log.lines().join("\n");
+        assert!(log.contains("end_session_endpoint"), "{bad}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_provider_that_is_down_at_sign_out_does_not_stop_the_local_sign_out() {
+    let h = harness(Opts::default()).await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(&h).await;
+    h.stub
+        .state
+        .discovery_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // the cached discovery document has expired
+    h.clock.advance(std::time::Duration::from_secs(3601));
+    assert_plain_sign_out(&h, &cookie).await;
+    let log = h.log.lines().join("\n");
+    assert!(log.contains("OIDC provider logout skipped"), "{log}");
+}
+
+#[tokio::test]
+async fn the_id_token_never_reaches_the_log_or_the_audit() {
+    let h = harness(Opts::default()).await;
+    announce_end_session(&h, json!(format!("{}/end-session", h.stub.state.issuer)));
+    let cookie = oidc_cookie(&h).await;
+    let id_token = h.stub.state.last_id_token.lock().unwrap().clone().unwrap();
+    let (status, _, _) = sign_out(&h, &cookie).await;
+    assert_eq!(status, 200);
+    let log = h.log.lines().join("\n");
+    assert!(!log.contains(&id_token), "{log}");
+    assert!(!log.contains("eyJ"), "{log}");
+    let audit: String = h
+        .audit
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| format!("{}\n{r:?}\n", r.to_json_line()))
+        .collect();
+    assert!(!audit.contains(&id_token), "{audit}");
+    assert!(!audit.contains("eyJ"), "{audit}");
+}
+
+#[test]
+fn the_provider_logout_comes_from_the_variable_or_the_seed_and_empty_is_unset() {
+    let base = [
+        ("LOCATE64_OIDC_ISSUER", "https://idp.example.test"),
+        ("LOCATE64_OIDC_CLIENT_ID", "c"),
+    ];
+    let on = |file: Option<&str>, extra: &[(&str, &str)]| {
+        let vars: Vec<_> = base.iter().chain(extra).copied().collect();
+        resolve(file, &vars).unwrap().oidc.unwrap().provider_logout
+    };
+    assert!(on(None, &[]));
+    assert!(!on(None, &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "false")]));
+    assert!(!on(Some("oidc_provider_logout = false"), &[]));
+    assert!(on(
+        Some("oidc_provider_logout = false"),
+        &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "true")]
+    ));
+    // an empty variable is unset (`seed::resolve` filters them), so the seed's value stands
+    assert!(!on(Some("oidc_provider_logout = false"), &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "")]));
+    assert!(on(None, &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "")]));
+    // like any other OIDC setting away from its default, switching it off needs an issuer;
+    // the default value alone is not stray
+    assert!(resolve(None, &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "false")]).is_err());
+    assert!(resolve(None, &[("LOCATE64_OIDC_PROVIDER_LOGOUT", "true")]).unwrap().oidc.is_none());
+}
+
 fn resolve(
     file: Option<&str>,
     vars: &[(&str, &str)],
@@ -1268,6 +1556,45 @@ async fn a_member_of_the_admin_group_signs_in_as_the_admin_on_the_web() {
     assert_eq!(me["username"], "admin");
     assert_eq!(me["is_admin"], true);
     assert_eq!(users, 200);
+}
+
+#[tokio::test]
+async fn the_user_endpoint_names_the_provider_account_of_an_admin_group_session() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP]}));
+    let (me, _) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(me["username"], "admin");
+    assert_eq!(me["oidc_account"], "alice");
+
+    // without a preferred_username the subject stands in
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP], "preferred_username": null}));
+    let (me, _) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(me["oidc_account"], "provider-id-1");
+}
+
+#[tokio::test]
+async fn the_user_endpoint_has_no_provider_account_for_a_password_session_or_an_ordinary_user() {
+    let h = harness(Opts {
+        auto_create: true,
+        ..admin_opts()
+    })
+    .await;
+    let r = h
+        .http
+        .post(h.url("/api/v1/session"))
+        .json(&json!({"username": "admin", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let (me, _) = session_of(&h, r).await;
+    assert_eq!(me["username"], "admin");
+    assert!(me.get("oidc_account").is_none(), "{me}");
+
+    h.claims(json!({"sub": "provider-id-2", "groups": ["staff"]}));
+    let (me, _) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(me["username"], "provider-id-2");
+    assert!(me.get("oidc_account").is_none(), "{me}");
 }
 
 #[tokio::test]

@@ -251,6 +251,11 @@ pub struct Platform {
     /// account Saved searches, API tokens or Update controls; its History and
     /// Saved searches stay local, and its header offers Sign in.
     pub viewer: Viewer,
+    /// The signed-in User's name, for the web header (`GET /api/v1/user`).
+    pub user: Option<String>,
+    /// The provider account behind an admin-group OIDC sign-in (the User is
+    /// `admin`): the header then reads `admin (account)`.
+    pub oidc_account: Option<String>,
 }
 
 /// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and

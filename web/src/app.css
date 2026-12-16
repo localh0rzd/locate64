@@ -61,7 +61,8 @@ input::-ms-reveal { display: none; }
 .window-layout { display: flex; flex-direction: column; height: 100%; position: relative; --menu-h: 32px; --header-h: 40px; --toolbar-h: 52px; --chips-h: 40px; }
 .app-header { display: flex; align-items: center; gap: 12px; height: var(--header-h); flex: none; overflow: visible; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .server-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.user-menu > button { white-space: nowrap; }
+.user-menu > button { display: inline-flex; align-items: center; gap: 0.3em; white-space: nowrap; max-width: 14em; }
+.user-menu > button .user-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* the User menu hangs from its button: opening it moves nothing in the header */
 .user-menu > .menu { position: absolute; right: 0; top: calc(100% + 4px); }
 .app-header .language { display: flex; align-items: center; }

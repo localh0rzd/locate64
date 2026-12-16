@@ -29,6 +29,13 @@ describe("buildPlatform", () => {
     expect(buildSettingsPlatform({ navigator: {}, server: "https://h", admin: false, viewer: "guest" }).viewer).toBe("guest");
   });
 
+  it("tells the model who is signed in, and the provider account of an admin-group sign-in", () => {
+    const inputs = { navigator: {}, timeZone: null, serverName: null, contentPermission: true };
+    expect(buildPlatform(inputs)).not.toHaveProperty("user");
+    expect(buildPlatform({ ...inputs, user: "admin", oidcAccount: "a" })).toMatchObject({ user: "admin", oidc_account: "a" });
+    expect(buildPlatform({ ...inputs, user: "a" })).not.toHaveProperty("oidc_account");
+  });
+
   it("passes a phone screen on to the model", () => {
     const p = buildPlatform({ navigator: {}, timeZone: null, serverName: null, contentPermission: true, phone: true });
     expect(p.phone).toBe(true);

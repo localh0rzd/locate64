@@ -85,7 +85,7 @@ pub(crate) fn log_stored(
     }
     match oidc {
         Some(oidc) => tracing::info!(
-            "Authentication: OIDC issuer {}, client id {}, client secret: {}{}",
+            "Authentication: OIDC issuer {}, client id {}, client secret: {}, provider logout: {}{}",
             oidc.issuer,
             oidc.client_id,
             if oidc.client_secret.is_some() {
@@ -93,6 +93,7 @@ pub(crate) fn log_stored(
             } else {
                 "unset"
             },
+            if oidc.provider_logout { "on" } else { "off" },
             if oidc.admin_group.is_empty() {
                 String::new()
             } else {

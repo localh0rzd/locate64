@@ -95,6 +95,50 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     return new Response("[]", { status: 200 });
   };
 
+  describe("the header says who is signed in", () => {
+    const bootAs = async (who: object) => {
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string) =>
+        url.endsWith("api/v1/user") ? new Response(JSON.stringify(who), { status: 200 }) : api(url),
+      );
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      return await screen.findByRole("button", { name: /Account/ });
+    };
+
+    it("shows the User's name on the menu button, with Account as its accessible name", async () => {
+      const button = await bootAs({ username: "a", is_admin: false });
+      expect(button.textContent?.replace(/\s+/g, " ").trim()).toBe("a \u25BE");
+      expect(button.querySelector(".user-name")?.textContent).toBe("a");
+      expect(button.querySelector("[aria-hidden]")?.textContent).toBe("\u25BE");
+      expect(button.getAttribute("aria-label")).toBe("Account: a");
+    });
+
+    it("shows the provider account beside the Admin of an admin-group sign-in", async () => {
+      const button = await bootAs({ username: "admin", is_admin: true, oidc_account: "a" });
+      expect(button.querySelector(".user-name")?.textContent).toBe("admin (a)");
+      expect(button.getAttribute("aria-label")).toBe("Account: admin (a)");
+    });
+
+    it("shows the provider account as text only", async () => {
+      const button = await bootAs({ username: "admin", is_admin: true, oidc_account: "<img src=x onerror=alert(1)>" });
+      expect(button.textContent).toContain("admin (<img src=x onerror=alert(1)>)");
+      expect(button.querySelector("img")).toBeNull();
+    });
+
+    it("keeps a long name to the header's row: cut with an ellipsis, never wrapped", () => {
+      const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+      const button = css.match(/\.user-menu > button\s*\{([^}]*)\}/)![1];
+      expect(button).toMatch(/display:\s*inline-flex/);
+      expect(button).toMatch(/max-width:/);
+      const name = css.match(/\.user-menu > button \.user-name\s*\{([^}]*)\}/)![1];
+      expect(name).toMatch(/min-width:\s*0/);
+      expect(name).toMatch(/overflow:\s*hidden/);
+      expect(name).toMatch(/text-overflow:\s*ellipsis/);
+      expect(name).toMatch(/white-space:\s*nowrap/);
+    });
+  });
+
   /** The open Settings dialog (the search window stays in the page behind it, inert). */
   const dialog = () => within(screen.getByRole("dialog", { name: /Settings|Einstellungen/ }));
   const category = async (name: string) => {

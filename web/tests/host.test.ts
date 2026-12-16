@@ -915,6 +915,63 @@ describe("Host robustness", () => {
     });
   });
 
+  describe("signing out at the OIDC provider", () => {
+    const signOutScript = (e: any) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []);
+    const LOGOUT = "https://idp.example/end-session/?id_token_hint=x&client_id=c&post_logout_redirect_uri=https%3A%2F%2Fh.example%2F%3Fsigned-out";
+    const answering = (status: number, body?: unknown) =>
+      (async () => (status === 204 ? new Response(null, { status }) : new Response(JSON.stringify(body), { status }))) as unknown as typeof fetch;
+
+    it("goes to the provider's logout address after the local data is wiped, not to the sign-in page", async () => {
+      const order: string[] = [];
+      const wipe = vi.fn(async () => void order.push("wiped"));
+      const navigate = vi.fn((url: string) => void order.push(url));
+      const t = setup(signOutScript, {
+        fetch: answering(200, { logout_url: LOGOUT }),
+        navigate,
+        local: () => ({ handle: () => false, restoreKept: async () => {}, wipe, close: () => {} }),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(order).toEqual(["wiped", LOGOUT]);
+      expect(t.deps.onSignedOut).not.toHaveBeenCalled();
+    });
+
+    it("signs out as before when the answer has no logout address", async () => {
+      const navigate = vi.fn();
+      const t = setup(signOutScript, { fetch: answering(204), navigate });
+      t.host.send("Opened");
+      await flush();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+    });
+
+    it("never navigates to an address that is not http(s)", async () => {
+      const navigate = vi.fn();
+      const t = setup(signOutScript, { fetch: answering(200, { logout_url: "javascript:alert(1)" }), navigate });
+      t.host.send("Opened");
+      await flush();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+    });
+
+    it("holds the way to the provider while the local data could not be deleted, and goes on when asked", async () => {
+      const navigate = vi.fn();
+      let proceed: (() => void) | undefined;
+      const t = setup(signOutScript, {
+        fetch: answering(200, { logout_url: LOGOUT }),
+        navigate,
+        onContinueSignOut: (go) => (proceed = go),
+        local: () => ({ handle: () => false, restoreKept: async () => {}, wipe: () => Promise.reject(new Error("wipe-timeout")), close: () => {} }),
+      });
+      t.host.send("Opened");
+      await flush();
+      expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "local-data-not-deleted-access", args: {} });
+      expect(navigate).not.toHaveBeenCalled();
+      proceed!();
+      expect(navigate).toHaveBeenCalledWith(LOGOUT);
+    });
+  });
+
   describe("behind Cloudflare Access", () => {
     const signOutScript = (e: any) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []);
 

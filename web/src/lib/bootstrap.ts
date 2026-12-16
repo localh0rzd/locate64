@@ -17,6 +17,8 @@ export interface Session {
   signIn: SignInKind | null;
   /** The signed-in User; `null` for the Guest. */
   username: string | null;
+  /** The provider account behind an admin-group OIDC sign-in; `null` otherwise. */
+  oidcAccount: string | null;
   viewer: Viewer;
   admin: boolean;
   /** `server-info.name`, when the Server told it. */
@@ -54,7 +56,7 @@ export async function loadSession(fetcher: typeof fetch, base: string): Promise<
     oidc = info?.signInMethods.includes("oidc") === true;
     if (user.status === 401) return { state: "sign-in", setupRequired, oidc };
     if (!user.ok) return { state: "error" };
-    const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean; sign_in?: string };
+    const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean; sign_in?: string; oidc_account?: string };
     const guest = who.guest === true;
     if (guest && info?.guestHasAccess !== true) return { state: "sign-in", setupRequired, oidc };
     const databases = await fetcher(apiUrl(base, "api/v1/databases"), { credentials: "same-origin" });
@@ -67,6 +69,7 @@ export async function loadSession(fetcher: typeof fetch, base: string): Promise<
       session: {
         signIn: guest ? null : signInKindOf(who),
         username: guest ? null : (who.username ?? null),
+        oidcAccount: guest || typeof who.oidc_account !== "string" ? null : who.oidc_account,
         viewer: guest ? "guest" : "user",
         admin: !guest && who.is_admin === true,
         serverName: info?.name ?? null,

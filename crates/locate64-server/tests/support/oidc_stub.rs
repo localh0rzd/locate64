@@ -62,7 +62,7 @@ type TokenRequest = (Option<String>, HashMap<String, String>);
 pub struct StubState {
     pub clock: Arc<ManualClock>,
     pub issuer: String,
-    pub expected_redirect: String,
+    pub expected_redirect: Mutex<String>,
     pub client_secret: Option<&'static str>,
     pub published: RsaKeyPair,
     pub other: RsaKeyPair,
@@ -80,6 +80,8 @@ pub struct StubState {
     pub jwks_extra: Mutex<Vec<Value>>,
     /// The latest token request's `Authorization` header and form.
     pub last_token_request: Mutex<Option<TokenRequest>>,
+    /// The ID token the token endpoint issued last.
+    pub last_id_token: Mutex<Option<String>>,
 }
 
 pub struct Stub {
@@ -223,7 +225,7 @@ pub async fn token(
     };
     let verifier_ok = b64(&Sha256::digest(field("code_verifier").as_bytes())) == granted.challenge;
     if field("grant_type") != "authorization_code"
-        || field("redirect_uri") != s.expected_redirect
+        || field("redirect_uri") != *s.expected_redirect.lock().unwrap()
         || !client_ok
         || !verifier_ok
     {
@@ -238,6 +240,7 @@ pub async fn token(
         );
     }
     let id_token = s.mint(&granted);
+    *s.last_id_token.lock().unwrap() = Some(id_token.clone());
     (
         axum::http::StatusCode::OK,
         Json(json!({"access_token": "not-used", "token_type": "Bearer", "id_token": id_token})),
@@ -254,7 +257,7 @@ pub fn new_state(
     Arc::new(StubState {
         clock,
         issuer,
-        expected_redirect,
+        expected_redirect: Mutex::new(expected_redirect),
         client_secret,
         published: key_pair(KEY_A),
         other: key_pair(KEY_B),
@@ -271,6 +274,7 @@ pub fn new_state(
         jwk_leading_zero: Default::default(),
         jwks_extra: Mutex::default(),
         last_token_request: Mutex::default(),
+        last_id_token: Mutex::default(),
     })
 }
 

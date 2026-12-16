@@ -664,17 +664,21 @@ export class Host extends ModelRunner<ModelCommand> {
   private async signOut(): Promise<void> {
     this.signingOut = true; // the sign-out always ends in `signedOut()`, so the flag never needs to go back
     if (this.deps.signIn === "cloudflare_access") return this.signOutOfAccess();
+    let logoutUrl: string | null = null;
     try {
-      await this.deps.fetch(apiUrl(this.deps.base, "api/v1/session"), {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/session"), {
         method: "DELETE",
         headers: WRITE_HEADERS,
         credentials: "same-origin",
       });
+      // a session from an OIDC sign-in also ends at the provider: the answer carries where to go for that
+      if (response.status === 200) logoutUrl = providerLogoutUrl(await response.json());
     } catch {
       // the session may still be open on the Server; this page is done with it
     }
     // What this User stored in this browser goes with the session. Bounded: a stuck deletion must not keep them signed in.
     // Only an explicit sign-out deletes: a session that expired keeps its data, which stays under the User's own key.
+    if (logoutUrl !== null) return this.leaveAfterWipe(logoutUrl);
     const local = this.local;
     try {
       await local?.wipe();
@@ -686,17 +690,21 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   /** Cloudflare Access signed this User in: there is no session to end. The browser's data goes, then Cloudflare's own logout. */
-  private async signOutOfAccess(): Promise<void> {
+  private signOutOfAccess(): Promise<void> {
+    // the root of the host: the logout is Cloudflare's, not below the base path
+    return this.leaveAfterWipe(new URL("/cdn-cgi/access/logout", this.deps.base).toString());
+  }
+
+  /** The browser's data goes, then the page leaves for `url` for good (the provider's logout). A wipe that fails is not silent: the User decides whether to go on. */
+  private async leaveAfterWipe(url: string): Promise<void> {
     const leave = () => {
       this.close();
-      // the root of the host: the logout is Cloudflare's, not below the base path
-      this.deps.navigate(new URL("/cdn-cgi/access/logout", this.deps.base).toString());
+      this.deps.navigate(url);
     };
     try {
       await this.local?.wipe();
     } catch {
-      // not silently: the page leaves for good, so the User decides whether to go on
-      this.deps.onNotice({ id: "local-data-not-deleted-access", args: {} });
+      this.deps.onNotice({ id: "local-data-not-deleted-access", args: {} }); // the id App.svelte attaches the Continue button to
       if (this.deps.onContinueSignOut) return this.deps.onContinueSignOut(leave);
     }
     leave();
@@ -720,5 +728,16 @@ export class Host extends ModelRunner<ModelCommand> {
       }
     }
     this.signedOut();
+  }
+}
+
+/** The provider's logout address in the Server's sign-out answer; only an http(s) one is ever navigated to. */
+function providerLogoutUrl(body: unknown): string | null {
+  const url = (body as { logout_url?: unknown } | null)?.logout_url;
+  if (typeof url !== "string") return null;
+  try {
+    return /^https?:$/.test(new URL(url).protocol) ? url : null;
+  } catch {
+    return null;
   }
 }

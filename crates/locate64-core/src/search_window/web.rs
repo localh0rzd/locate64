@@ -84,6 +84,9 @@ pub struct Header {
     pub server_name: Option<String>,
     /// The viewer is the Guest: the header says "Guest" and offers Sign in.
     pub guest: bool,
+    /// The signed-in User's name (`admin (a)` for the Admin through the admin
+    /// group); `None` for the Guest.
+    pub user: Option<String>,
     /// The User menu, in order.
     pub user_menu: Vec<UserMenuItem>,
     /// The language picker.
@@ -179,6 +182,7 @@ impl SearchWindow {
         self.platform.web.then(|| Header {
             server_name: self.platform.server_name.clone(),
             guest: self.platform.viewer.is_guest(),
+            user: self.header_user(),
             user_menu: if self.platform.viewer.is_guest() {
                 UserMenuItem::GUEST.to_vec()
             } else {
@@ -191,6 +195,18 @@ impl SearchWindow {
                     selected: language == self.platform.language,
                 })
                 .collect(),
+        })
+    }
+
+    /// What the header's User menu button says of the signed-in User.
+    fn header_user(&self) -> Option<String> {
+        if self.platform.viewer.is_guest() {
+            return None;
+        }
+        let name = self.platform.user.as_deref()?;
+        Some(match self.platform.oidc_account.as_deref() {
+            Some(account) => format!("{name} ({account})"),
+            None => name.to_string(),
         })
     }
 

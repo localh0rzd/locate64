@@ -208,7 +208,7 @@ async fn databases_schedules_authentication_and_secrets() {
             "Database docs: Scan path {}, Published path /docs",
             scan.display()
         ),
-        "Authentication: OIDC issuer http://127.0.0.1:9, client id the-client, client secret: set"
+        "Authentication: OIDC issuer http://127.0.0.1:9, client id the-client, client secret: set, provider logout: on"
             .to_string(),
         "Authentication: trusted header remote-user".to_string(),
         "Authentication: trusted proxies 10.0.0.0/8, 192.168.1.5".to_string(),
@@ -249,7 +249,7 @@ async fn databases_schedules_authentication_and_secrets() {
     assert!(
         has(
             &lines,
-            "Authentication: OIDC issuer http://127.0.0.1:9, client id the-client, client secret: unset"
+            "Authentication: OIDC issuer http://127.0.0.1:9, client id the-client, client secret: unset, provider logout: on"
         ),
         "{lines:?}"
     );
@@ -310,7 +310,7 @@ async fn a_client_secret_from_the_seed_file_alone_is_set_and_never_printed() {
     assert!(
         has(
             &lines,
-            "Authentication: OIDC issuer http://127.0.0.1:9, client id c, client secret: set"
+            "Authentication: OIDC issuer http://127.0.0.1:9, client id c, client secret: set, provider logout: on"
         ),
         "{lines:?}"
     );
@@ -420,7 +420,7 @@ async fn the_oidc_line_names_the_admin_group_when_one_is_set() {
     assert!(
         has(
             &lines,
-            "Authentication: OIDC issuer http://127.0.0.1:9, client id c, client secret: unset, admin group: locate64-admins"
+            "Authentication: OIDC issuer http://127.0.0.1:9, client id c, client secret: unset, provider logout: on, admin group: locate64-admins"
         ),
         "{lines:?}"
     );

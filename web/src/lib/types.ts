@@ -157,6 +157,8 @@ export interface Header {
   server_name: string | null;
   /** The viewer is the Guest: the header says "Guest". */
   guest: boolean;
+  /** The signed-in User's name (`admin (a)` for the Admin through the admin group); null for the Guest. */
+  user: string | null;
   user_menu: string[];
   languages: { language: Language; selected: boolean }[];
 }
@@ -316,6 +318,8 @@ export interface PlatformJson {
   time_zone: string | null;
   history_limit?: number;
   viewer?: Viewer;
+  user?: string;
+  oidc_account?: string;
 }
 
 // ---- The settings model (`SettingsWindowModel`, crates/locate64-wasm) ----

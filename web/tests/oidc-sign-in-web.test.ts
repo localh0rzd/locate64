@@ -168,6 +168,31 @@ describe.skipIf(!existsSync(wasmFile))("Web sign-in with OIDC", () => {
     expect(navigations).toEqual([loginOf("/")]);
   });
 
+  it("shows the Sign in button, no redirect, when the provider sent the browser back to ?signed-out, and drops the parameter", async () => {
+    serverOf({ info: oidc });
+    history.replaceState({}, "", "/?signed-out");
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(navigations).toEqual([]);
+    expect(location.search).toBe("");
+  });
+
+  it("goes to the provider's logout address after the sign-out answers with one", async () => {
+    const logout = "https://idp.example/end-session/?id_token_hint=x";
+    const { state } = serverOf({
+      info: oidc,
+      route: (c) => (c.path.endsWith("api/v1/session") && c.method === "DELETE" ? reply({ logout_url: logout }) : undefined),
+    });
+    state.signedIn = true;
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Sign out" }));
+    await waitFor(() => expect(navigations).toEqual([logout]));
+  });
+
   it("keeps the password form without OIDC", async () => {
     serverOf({ info: { guest_has_access: false, guest_access: false } });
     const { default: App } = await import("../src/App.svelte");

@@ -3,7 +3,7 @@
 use locate64_core::search_window::{
     DatabaseStorage, Header, Language, LanguageChoice, Platform, SearchWindow,
     SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source, SourceId, SourceRow,
-    StorageEstimate, StorageProblem, SyncConfirmation, SyncTrigger, UserMenuItem,
+    StorageEstimate, StorageProblem, SyncConfirmation, SyncTrigger, UserMenuItem, Viewer,
 };
 
 fn media() -> SourceId {
@@ -96,6 +96,32 @@ fn syncs(commands: &[Cmd]) -> Vec<(SourceId, SyncTrigger)> {
 
 // --- header -----------------------------------------------------------
 
+fn header_user(platform: Platform) -> Option<String> {
+    SearchWindow::new(vec![], platform).view().header.unwrap().user
+}
+
+#[test]
+fn the_web_header_names_the_signed_in_user_and_not_the_guest() {
+    let signed_in = |user: &str, account: Option<&str>| Platform {
+        user: Some(user.into()),
+        oidc_account: account.map(Into::into),
+        ..web_platform(false)
+    };
+    assert_eq!(header_user(signed_in("a", None)).as_deref(), Some("a"));
+    // the Admin through the admin group: which provider account it was
+    assert_eq!(
+        header_user(signed_in("admin", Some("a"))).as_deref(),
+        Some("admin (a)")
+    );
+    assert_eq!(header_user(web_platform(false)), None);
+    let guest = Platform {
+        viewer: Viewer::Guest,
+        user: Some("a".into()),
+        ..web_platform(false)
+    };
+    assert_eq!(header_user(guest), None);
+}
+
 #[test]
 fn the_web_header_has_the_server_name_user_menu_and_language_picker() {
     let w = web(false);
@@ -104,6 +130,7 @@ fn the_web_header_has_the_server_name_user_menu_and_language_picker() {
         Some(Header {
             server_name: Some("Home server".into()),
             guest: false,
+            user: None,
             user_menu: vec![
                 UserMenuItem::Account,
                 UserMenuItem::AccountSavedSearches,

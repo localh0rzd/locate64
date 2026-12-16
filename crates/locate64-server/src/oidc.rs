@@ -78,7 +78,7 @@ const CALLBACK_PATH: &str = "/api/v1/oidc/callback";
 
 /// The OIDC provider and how its Users map to locate64 Users. OIDC is off
 /// unless an issuer is set.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct OidcSettings {
     /// The issuer URL; discovery reads `<issuer>/.well-known/openid-configuration`.
     pub issuer: String,
@@ -108,6 +108,29 @@ pub struct OidcSettings {
     /// A PEM file of extra CA certificates to trust besides the bundled web
     /// PKI roots, for a provider behind a private CA.
     pub ca_file: Option<PathBuf>,
+    /// Signing out of a browser session from an OIDC sign-in also ends the
+    /// provider's session (RP-Initiated Logout), when the provider announces
+    /// an `end_session_endpoint`. On unless switched off.
+    pub provider_logout: bool,
+}
+
+impl Default for OidcSettings {
+    fn default() -> Self {
+        OidcSettings {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            external_url: None,
+            redirect_url: None,
+            scopes: Vec::new(),
+            user_claim: String::new(),
+            admin_group: String::new(),
+            auto_create: false,
+            allow_http: false,
+            ca_file: None,
+            provider_logout: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for OidcSettings {
@@ -124,6 +147,7 @@ impl std::fmt::Debug for OidcSettings {
             .field("auto_create", &self.auto_create)
             .field("allow_http", &self.allow_http)
             .field("ca_file", &self.ca_file)
+            .field("provider_logout", &self.provider_logout)
             .finish()
     }
 }
@@ -251,6 +275,9 @@ struct Discovery {
     authorization_endpoint: Url,
     token_endpoint: Url,
     jwks_uri: Url,
+    /// The provider's RP-Initiated Logout endpoint, when it announces a
+    /// usable one.
+    end_session_endpoint: Option<Url>,
     /// `token_endpoint_auth_methods_supported`, when the provider says.
     auth_methods: Option<Vec<String>>,
 }
@@ -390,10 +417,20 @@ impl Oidc {
                     provider_url(u, name, self.settings.allow_http).map_err(provider_down)
                 })
         };
+        // optional: one that is missing or unusable only means no provider logout
+        let end_session_endpoint = body
+            .get("end_session_endpoint")
+            .and_then(Value::as_str)
+            .and_then(|u| {
+                provider_url(u, "end_session_endpoint", self.settings.allow_http)
+                    .inspect_err(|why| tracing::warn!("OIDC provider logout is off: {why}"))
+                    .ok()
+            });
         Ok(Arc::new(Discovery {
             authorization_endpoint: endpoint("authorization_endpoint")?,
             token_endpoint: endpoint("token_endpoint")?,
             jwks_uri: endpoint("jwks_uri")?,
+            end_session_endpoint,
             auth_methods: body
                 .get("token_endpoint_auth_methods_supported")
                 .and_then(Value::as_array)
@@ -421,8 +458,7 @@ impl Oidc {
     }
 
     /// The callback address for a login that begins now: the settings'
-    /// `redirect_url`, else the Public URL, else the old `external_url`,
-    /// else the address the browser used for this request.
+    /// `redirect_url` when set, else the site root plus the callback route.
     fn redirect_for(
         &self,
         app: &AppState,
@@ -435,15 +471,32 @@ impl Oidc {
         {
             return url.to_string();
         }
+        format!("{}{CALLBACK_PATH}", self.site_root(app, via, peer, headers))
+    }
+
+    /// The address of the web UI's root (base path included, no trailing
+    /// slash): the Public URL, else the root of the configured callback
+    /// (`redirect_url`, or the old `external_url` with the base path) when
+    /// it ends with the callback route, else the address the browser used
+    /// for this request.
+    fn site_root(
+        &self,
+        app: &AppState,
+        via: crate::tunnel::ViaTunnel,
+        peer: IpAddr,
+        headers: &HeaderMap,
+    ) -> String {
         match app.store.public_url() {
-            Ok(Some(public)) => return format!("{public}{CALLBACK_PATH}"),
+            Ok(Some(public)) => return public.trim_end_matches('/').to_string(),
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("the Public URL could not be read, using the request's address: {e}")
             }
         }
-        if let Some(url) = &self.redirect {
-            return url.to_string();
+        if let Some(url) = &self.redirect
+            && let Some(root) = url.as_str().strip_suffix(CALLBACK_PATH)
+        {
+            return root.trim_end_matches('/').to_string();
         }
         let https = crate::api::client_on_https(app, via, Some(peer), headers);
         let host = headers
@@ -451,10 +504,44 @@ impl Oidc {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("localhost");
         format!(
-            "{}://{host}{}{CALLBACK_PATH}",
+            "{}://{host}{}",
             if https { "https" } else { "http" },
             app.base_path()
         )
+    }
+
+    /// Where the browser goes after a sign-out to end the provider's
+    /// session too (OIDC RP-Initiated Logout 1.0), or `None` when the
+    /// setting is off, the provider announces no endpoint or cannot be
+    /// asked: the local sign-out stands either way.
+    pub(crate) async fn logout_url(
+        &self,
+        app: &AppState,
+        via: crate::tunnel::ViaTunnel,
+        peer: IpAddr,
+        headers: &HeaderMap,
+        id_token: &str,
+    ) -> Option<String> {
+        if !self.settings.provider_logout {
+            return None;
+        }
+        let discovery = match self.discover(app.clock.now()).await {
+            Ok(found) => found,
+            Err(failure) => {
+                tracing::warn!(
+                    "OIDC provider logout skipped, the provider could not be asked: {}",
+                    failure.reason
+                );
+                return None;
+            }
+        };
+        let mut url = discovery.end_session_endpoint.clone()?;
+        let back = format!("{}/?signed-out", self.site_root(app, via, peer, headers));
+        url.query_pairs_mut()
+            .append_pair("id_token_hint", id_token)
+            .append_pair("client_id", &self.settings.client_id)
+            .append_pair("post_logout_redirect_uri", &back);
+        Some(url.to_string())
     }
 
     /// Trades the code for the ID token.
@@ -1030,6 +1117,8 @@ fn handed_back(target: &str) -> Response {
 /// Who an OIDC sign-in is.
 struct Identified {
     username: String,
+    /// The raw ID token (a credential: kept only with the session).
+    id_token: String,
     /// Set when the sign-in is the Admin by the admin group.
     by_group: Option<AdminByGroup>,
 }
@@ -1042,6 +1131,12 @@ struct AdminByGroup {
 }
 
 impl AdminByGroup {
+    /// The provider account to show beside the Admin: its
+    /// `preferred_username`, else its `sub`.
+    fn account(&self) -> &str {
+        self.preferred_username.as_deref().unwrap_or(&self.sub)
+    }
+
     /// One line for the log and the audit; values are quoted and escaped
     /// (`{:?}`), so a name cannot fake text or break the line.
     fn sentence(&self) -> String {
@@ -1148,6 +1243,7 @@ async fn identify(
         }
         return Ok(Identified {
             username: ADMIN.to_string(),
+            id_token: token,
             by_group: Some(by),
         });
     }
@@ -1180,6 +1276,7 @@ async fn identify(
     }
     Ok(Identified {
         username,
+        id_token: token,
         by_group: None,
     })
 }
@@ -1197,7 +1294,13 @@ fn start_session(
         .map_err(store_failed)?;
     let secret = random_token();
     app.store
-        .create_session(&who.username, &hash_secret(&secret), now + SESSION_LIFETIME)
+        .create_oidc_session(
+            &who.username,
+            &hash_secret(&secret),
+            now + SESSION_LIFETIME,
+            &who.id_token,
+            who.by_group.as_ref().map(AdminByGroup::account),
+        )
         .map_err(store_failed)?;
     signed_in(app, &who, client, None);
     let target = format!("{}{}", app.base_path(), pending.return_path);

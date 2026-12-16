@@ -14,6 +14,7 @@
     onanother?: (() => void) | null;
   } = $props();
   let open = $state(false);
+  const named = $derived(header.user ? t("ui-user-menu-named", { name: header.user }) : undefined);
 </script>
 
 <header class="app-header">
@@ -35,8 +36,16 @@
     <span class="caret" aria-hidden="true">▾</span>
   </label>
   <div class="user-menu">
-    <button type="button" aria-haspopup="menu" aria-expanded={open} onclick={() => (open = !open)}>
-      {t("ui-user-menu")} ▾
+    <button
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-label={named}
+      title={named}
+      onclick={() => (open = !open)}
+    >
+      <span class="user-name">{header.user ?? t("ui-user-menu")}</span>
+      <span aria-hidden="true">▾</span>
     </button>
     {#if open}
       <ul role="menu" class="menu" use:clamp>

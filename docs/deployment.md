@@ -539,6 +539,7 @@ callback with a missing, unknown or spent state keeps its JSON answer.
 | `LOCATE64_OIDC_AUTO_CREATE` | Create a User on first sign-in instead of refusing (default false). |
 | `LOCATE64_OIDC_CA_FILE` | PEM file of extra CA certificates, for a provider behind a private CA. |
 | `LOCATE64_OIDC_ALLOW_HTTP` | Allow an `http` issuer and endpoints (default false). |
+| `LOCATE64_OIDC_PROVIDER_LOGOUT` | Signing out of the web UI also ends the provider's session (default true; see below). `false` ends only the Server's session. |
 
 Step by step for authentik: [SSO with authentik](sso-authentik.md).
 
@@ -547,8 +548,30 @@ Register this redirect URL with the provider:
 `https://files.example.com/locate64/api/v1/oidc/callback` (or exactly the
 `LOCATE64_OIDC_REDIRECT_URL` you set).
 
+Register this post-logout URL too, when the provider logout is on:
+`<Public URL>/?signed-out`, for example `https://files.example.com/locate64/?signed-out`
+(base path included; without a Public URL, the address the browser used).
+
 Caveats:
 
+- **Provider logout.** By default, signing out of a web session that came from
+  an OIDC sign-in also ends the provider's own session, so the next **Sign in**
+  asks for credentials instead of signing the User straight back in (on a
+  shared browser anyone could be). The Server ends its session, then the web
+  UI wipes this browser's local data and goes to the provider's
+  `end_session_endpoint` (OIDC RP-Initiated Logout 1.0) with `id_token_hint`
+  (the ID token, kept with the session and dropped with it; never logged or
+  audited), `client_id` and `post_logout_redirect_uri`
+  (`<Public URL>/?signed-out`). The provider only sends the browser back when
+  that address is registered with it (some providers refuse the logout
+  otherwise). The web UI then shows the sign-in card with its **Sign in**
+  button. It needs a provider that announces an `end_session_endpoint` in its
+  discovery document (an unusable one, such as `http` off loopback, is ignored
+  with a warning in the log), and is skipped when the provider cannot be asked
+  at sign-out: the local sign-out always succeeds. Set
+  `LOCATE64_OIDC_PROVIDER_LOGOUT=false` to end only the Server's session. The
+  start-up summary says whether it is on. The desktop app's and native
+  clients' sessions are unchanged.
 - Only **RS256**-signed ID tokens are accepted.
 - The issuer and every endpoint it announces must be `https`, unless on a
   loopback host or `LOCATE64_OIDC_ALLOW_HTTP` is set.

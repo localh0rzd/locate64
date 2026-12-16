@@ -1206,17 +1206,37 @@ async fn sign_in(
 
 /// Ends the session the request's cookie belongs to. An API token or a
 /// trusted-header sign-in has no session to end: that is a 400 (revoke the
-/// token instead; the proxy owns the header sign-in).
-async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiError> {
+/// token instead; the proxy owns the header sign-in). A session from an OIDC
+/// browser sign-in answers `200` with the provider's `logout_url` for the
+/// browser to go to (when the provider logout is on and possible), else `204`.
+async fn sign_out(
+    State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    via: crate::tunnel::ViaTunnel,
+    headers: axum::http::HeaderMap,
+    user: AuthUser,
+) -> Result<Response, ApiError> {
     let Credential::Session(secret) = user.credential else {
         return Err(ApiError::invalid_request());
     };
-    app.store.delete_session(&hash_secret(&secret))?;
-    Ok((
-        StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, app.cookie("", 0))],
-    )
-        .into_response())
+    let hash = hash_secret(&secret);
+    let id_token = app.store.take_session(&hash)?;
+    let clear = [(header::SET_COOKIE, app.cookie("", 0))];
+    if let (Some(id_token), Some(oidc)) = (id_token, app.oidc()) {
+        if let Some(logout_url) = oidc
+            .logout_url(&app, via, peer.ip(), &headers, &id_token)
+            .await
+        {
+            // the address carries the ID token: never cached
+            return Ok((
+                clear,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"logout_url": logout_url})),
+            )
+                .into_response());
+        }
+    }
+    Ok((StatusCode::NO_CONTENT, clear).into_response())
 }
 
 async fn current_user(State(app): Shared, user: Viewer) -> Result<Json<Value>, ApiError> {
@@ -1226,9 +1246,15 @@ async fn current_user(State(app): Shared, user: Viewer) -> Result<Json<Value>, A
     let is_admin = app.store.is_admin(&username)?;
     // how the User is signed in: a session (or token), or Cloudflare Access
     let sign_in = user.credential.sign_in_kind();
-    Ok(Json(
-        json!({"username": username, "is_admin": is_admin, "guest": false, "sign_in": sign_in}),
-    ))
+    let mut body =
+        json!({"username": username, "is_admin": is_admin, "guest": false, "sign_in": sign_in});
+    // the provider account behind an admin-group OIDC session, for the header
+    if let Credential::Session(secret) = &user.credential
+        && let Some(account) = app.store.session_oidc_account(&hash_secret(secret))?
+    {
+        body["oidc_account"] = json!(account);
+    }
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]

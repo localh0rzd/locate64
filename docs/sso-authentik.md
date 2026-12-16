@@ -24,8 +24,12 @@ you want to.
   Server. `default-provider-authorization-implicit-consent` goes straight back;
   `default-provider-authorization-explicit-consent` asks the User to agree
   first.
-- **Invalidation flow**: what signing out of authentik does.
-  `default-provider-invalidation-flow` is fine.
+- **Invalidation flow**: what signing out of authentik does, and so whether
+  signing out of the Server ends the authentik session. Choose
+  `default-invalidation-flow`: it has a User Logout stage, which ends the
+  authentik session. `default-provider-invalidation-flow` only shows a "logged
+  out of the application" page and leaves the authentik session open, so the
+  next **Sign in** signs the User straight back in.
 
 ## 2. Create the application and provider
 
@@ -39,7 +43,13 @@ you want to.
    - **Redirect URIs/Origins**: *Strict*,
      `https://files.example.com/api/v1/oidc/callback` (the Public URL plus
      `/api/v1/oidc/callback`, base path included). The desktop app signs in
-     through the same callback; no other URI is needed.
+     through the same callback. Also add
+     `https://files.example.com/?signed-out` (the Public URL plus
+     `/?signed-out`, base path included) as a *Post Logout Redirect URI*: in
+     authentik 2025.x and later, the Redirect URIs list takes entries of type
+     *Logout*, so add it with that type. Without it authentik ends the session
+     but does not send the browser back to the web UI (or refuses the
+     logout).
    - **Signing Key**: pick a certificate, e.g. *authentik Self-signed
      Certificate*. Without one authentik signs with HS256, which the Server
      refuses (it accepts only RS256).
@@ -123,7 +133,9 @@ down: open `https://files.example.com/?sign-in=password`.
 - **Browser**: open `https://files.example.com`. With OIDC on, the web UI has
   no password form: it sends you to authentik and back. After signing out, or
   when sign-in failed, it shows a **Sign in** button instead, so authentik does
-  not sign you straight back in. With guest access on you browse as the Guest
+  not sign you straight back in. Signing out also ends your authentik session
+  (see the invalidation flow in step 1), then authentik sends you back to
+  `?signed-out`. With guest access on you browse as the Guest
   until you choose **Sign in** in the Account menu; a failed sign-in shows as a
   notice there.
 - **Desktop app**: **Add Server**, enter the address, **Sign in with SSO**.

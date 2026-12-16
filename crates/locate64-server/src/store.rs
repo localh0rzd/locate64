@@ -136,7 +136,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 14;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -339,6 +339,24 @@ fn migrate(conn: &mut Connection) -> Result<bool, StoreError> {
              );
              CREATE UNIQUE INDEX web_links_unique ON web_links (COALESCE(owner, ''), prefix);
              PRAGMA user_version = 12;",
+        )?;
+    }
+    if version < 13 {
+        // The raw ID token of a browser OIDC sign-in, kept with its session
+        // so the sign-out can send it to the provider as `id_token_hint`.
+        // It goes with the session; NULL for every other kind of session.
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN id_token TEXT;
+             PRAGMA user_version = 13;",
+        )?;
+    }
+    if version < 14 {
+        // The provider account behind an admin-group OIDC sign-in (the
+        // session itself is the User `admin`), for the header. It goes with
+        // the session; NULL for every other kind of session.
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN oidc_account TEXT;
+             PRAGMA user_version = 14;",
         )?;
     }
     tx.commit()?;
@@ -1518,6 +1536,58 @@ impl Store {
         Ok(())
     }
 
+    /// Like [`Store::create_session`], keeping the ID token of the OIDC
+    /// sign-in that made it (a credential: it is read only to sign out at
+    /// the provider, and goes with the session).
+    ///
+    /// `oidc_account` is the provider account of an admin-group sign-in
+    /// (the session is the User `admin`), shown in the header.
+    pub fn create_oidc_session(
+        &self,
+        user: &str,
+        secret_hash: &str,
+        expires: u64,
+        id_token: &str,
+        oidc_account: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO sessions (hash, username, expires, id_token, oidc_account)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![secret_hash, user, expires as i64, id_token, oidc_account],
+        )?;
+        Ok(())
+    }
+
+    /// The provider account an admin-group OIDC session was started by.
+    pub fn session_oidc_account(&self, secret_hash: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT oidc_account FROM sessions WHERE hash = ?1",
+                params![secret_hash],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Ends a session and returns the ID token it kept, in one statement.
+    pub fn take_session(&self, secret_hash: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "DELETE FROM sessions WHERE hash = ?1 RETURNING id_token",
+                params![secret_hash],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// The user of a live (unexpired) session.
     pub fn session_user(&self, secret_hash: &str, now: u64) -> Result<Option<String>, StoreError> {
         Ok(self
@@ -1538,14 +1608,6 @@ impl Store {
             "DELETE FROM sessions WHERE expires <= ?1",
             params![now as i64],
         )?;
-        Ok(())
-    }
-
-    pub fn delete_session(&self, secret_hash: &str) -> Result<(), StoreError> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM sessions WHERE hash = ?1", params![secret_hash])?;
         Ok(())
     }
 
@@ -1839,6 +1901,8 @@ mod tests {
                 )
                 .unwrap();
             exec(&store, "DROP TABLE web_links");
+            exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
+            exec(&store, "ALTER TABLE sessions DROP COLUMN id_token");
             exec(&store, "PRAGMA user_version = 10");
         }
         let store = Store::open(&path).unwrap();
@@ -1886,6 +1950,11 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE users (name TEXT PRIMARY KEY, password_hash TEXT,
                      is_admin INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE sessions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     hash TEXT NOT NULL UNIQUE,
+                     username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                     expires INTEGER NOT NULL);
                  CREATE TABLE databases (name TEXT PRIMARY KEY, transform TEXT,
                      one_filesystem INTEGER NOT NULL DEFAULT 1,
                      roots TEXT NOT NULL DEFAULT '[]', schedule TEXT,
@@ -1972,6 +2041,102 @@ mod tests {
         store.create_session("kid", "h3", 3000).unwrap();
         let newest = store.list_sessions("kid", 0).unwrap().pop().unwrap().id;
         assert!(newest > ids[1]);
+    }
+
+    #[test]
+    fn taking_a_session_ends_it_and_returns_its_id_token() {
+        let (_dir, store) = store_with_kid();
+        store
+            .create_oidc_session("kid", &hash_secret("o"), 5000, "the.id.token", None)
+            .unwrap();
+        assert_eq!(
+            store.take_session(&hash_secret("o")).unwrap().as_deref(),
+            Some("the.id.token")
+        );
+        assert_eq!(store.session_user(&hash_secret("o"), 0).unwrap(), None);
+        assert_eq!(store.take_session(&hash_secret("o")).unwrap(), None);
+        assert_eq!(store.take_session(&hash_secret("s")).unwrap(), None);
+        assert_eq!(store.session_user(&hash_secret("s"), 0).unwrap(), None);
+    }
+
+    #[test]
+    fn purging_expired_sessions_drops_their_id_tokens() {
+        let (_dir, store) = store_with_kid();
+        store
+            .create_oidc_session("kid", &hash_secret("old"), 2000, "old.id.token", None)
+            .unwrap();
+        store
+            .create_oidc_session("kid", &hash_secret("new"), 9000, "new.id.token", None)
+            .unwrap();
+        store.purge_expired_sessions(3000).unwrap();
+        let kept: Vec<String> = {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id_token FROM sessions WHERE id_token IS NOT NULL")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(kept, ["new.id.token"]);
+    }
+
+    #[test]
+    fn migrating_from_version_12_adds_the_id_token_column_and_keeps_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.insert_user_for_test("kid", false);
+            store
+                .create_session("kid", &hash_secret("s"), 10_000)
+                .unwrap();
+            exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
+            exec(&store, "ALTER TABLE sessions DROP COLUMN id_token");
+            exec(&store, "PRAGMA user_version = 12");
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.session_user(&hash_secret("s"), 0).unwrap().as_deref(),
+            Some("kid")
+        );
+        assert_eq!(store.take_session(&hash_secret("s")).unwrap(), None);
+    }
+
+    #[test]
+    fn migrating_from_version_13_adds_the_oidc_account_column_and_keeps_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.insert_user_for_test("kid", false);
+            store
+                .create_session("kid", &hash_secret("s"), 10_000)
+                .unwrap();
+            exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
+            exec(&store, "PRAGMA user_version = 13");
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.session_user(&hash_secret("s"), 0).unwrap().as_deref(),
+            Some("kid")
+        );
+        assert_eq!(store.session_oidc_account(&hash_secret("s")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_sessions_oidc_account_goes_with_the_session() {
+        let (_dir, store) = store_with_kid();
+        store
+            .create_oidc_session("kid", &hash_secret("o"), 5000, "t", Some("a"))
+            .unwrap();
+        assert_eq!(
+            store.session_oidc_account(&hash_secret("o")).unwrap().as_deref(),
+            Some("a")
+        );
+        store.purge_expired_sessions(6000).unwrap();
+        assert_eq!(store.session_oidc_account(&hash_secret("o")).unwrap(), None);
     }
 
     #[test]
