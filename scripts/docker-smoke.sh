@@ -90,7 +90,7 @@ grep -qi "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$wor
 # the model's module is served as WebAssembly (streaming instantiation needs the type)
 # (to a file first: a pipe into `grep -m1` or `grep -q` can end in SIGPIPE under pipefail)
 curl -sS -m 10 -f -o "$work/app.js" "http://127.0.0.1:$port/$asset"
-wasm_asset="$(grep -o -m1 'locate64_wasm_bg-[A-Za-z0-9_-]*\.wasm' "$work/app.js")"
+wasm_asset="$(grep -a -o -m1 'locate64_wasm_bg-[A-Za-z0-9_-]*\.wasm' "$work/app.js")"
 [ -n "$wasm_asset" ] || { echo "the app's script does not name a .wasm asset" >&2; exit 1; }
 [ "$(curl -sS -m 10 -f -o /dev/null -w '%{content_type}' "http://127.0.0.1:$port/assets/$wasm_asset")" = application/wasm ] \
   || { echo "$wasm_asset is not served as application/wasm" >&2; exit 1; }
