@@ -35,7 +35,7 @@ export function contentPermissionOf(list: { content?: boolean }[]): boolean {
   return list.some((d) => d.content !== false);
 }
 
-export type BootResult = { state: "ready"; session: Session } | { state: "sign-in"; setupRequired: boolean } | { state: "error" };
+export type BootResult = { state: "ready"; session: Session } | { state: "sign-in"; setupRequired: boolean; oidc: boolean } | { state: "error" };
 
 /**
  * Who is looking and what they can search: `GET /api/v1/server-info`, `/api/v1/user` and
@@ -44,19 +44,21 @@ export type BootResult = { state: "ready"; session: Session } | { state: "sign-i
  */
 export async function loadSession(fetcher: typeof fetch, base: string): Promise<BootResult> {
   let setupRequired = false;
+  let oidc = false;
   try {
     const [info, user] = await Promise.all([
       fetchServerInfo(fetcher, base),
       fetcher(apiUrl(base, "api/v1/user"), { credentials: "same-origin" }),
     ]);
     setupRequired = info?.setupRequired === true;
-    if (user.status === 401) return { state: "sign-in", setupRequired };
+    oidc = info?.signInMethods.includes("oidc") === true;
+    if (user.status === 401) return { state: "sign-in", setupRequired, oidc };
     if (!user.ok) return { state: "error" };
     const who = (await user.json()) as { username?: string; is_admin?: boolean; guest?: boolean; sign_in?: string };
     const guest = who.guest === true;
-    if (guest && info?.guestHasAccess !== true) return { state: "sign-in", setupRequired };
+    if (guest && info?.guestHasAccess !== true) return { state: "sign-in", setupRequired, oidc };
     const databases = await fetcher(apiUrl(base, "api/v1/databases"), { credentials: "same-origin" });
-    if (databases.status === 401) return { state: "sign-in", setupRequired };
+    if (databases.status === 401) return { state: "sign-in", setupRequired, oidc };
     if (!databases.ok) return { state: "error" };
     const list = (await databases.json()) as { name: string; content?: boolean }[];
     const server = serverKey(base);

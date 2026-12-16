@@ -513,6 +513,19 @@ also needs `LOCATE64_OIDC_CLIENT_ID`; the callback is on the
 set.
 Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 
+With OIDC on, the web UI sends the browser straight to the provider wherever it
+would show the sign-in page, and the sign-in lands back where the User was (a
+Hit link included). The Admin cannot sign in through OIDC: the address
+`<base path>/?sign-in=password` shows the password form (nothing in the web UI
+links to it). After signing out, and after a failed OIDC sign-in, the web UI
+does not redirect by itself (the provider would sign the User straight back
+in): it shows one "Sign in" button. A browser sign-in that fails (provider
+unreachable, too many sign-ins under way, denied, User not allowed, bad ID
+token) redirects to `<base path>/?sign-in-error=<code>` (for example
+`oidc_user_not_allowed`), and the web UI shows a short message there; the
+failure is logged and audited as before. A callback with a missing, unknown or
+spent state keeps its JSON answer.
+
 | Variable | Meaning |
 |---|---|
 | `LOCATE64_OIDC_ISSUER` | The issuer URL; switches OIDC on. |

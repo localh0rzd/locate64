@@ -392,6 +392,27 @@ async fn code_of(r: reqwest::Response) -> (u16, String) {
     (status, body["code"].as_str().unwrap().to_string())
 }
 
+/// A failed browser sign-in sends the browser back to the web UI with the error code, gives no session and
+/// creates nobody.
+async fn assert_sent_to_web_ui(h: &Harness, r: reqwest::Response, code: &str) {
+    assert!(session_cookie(&r).is_none());
+    assert_eq!(r.status(), 303);
+    assert_eq!(
+        r.headers()["location"].to_str().unwrap(),
+        format!("{}/?sign-in-error={code}", h.base_path)
+    );
+    assert!(!h.users().await.contains("sub-"), "nobody is created");
+}
+
+/// A browser login that fails before the provider is reached also goes back to the web UI.
+fn assert_login_sent_to_web_ui(h: &Harness, r: &reqwest::Response, code: &str) {
+    assert_eq!(r.status(), 303);
+    assert_eq!(
+        r.headers()["location"].to_str().unwrap(),
+        format!("{}/?sign-in-error={code}", h.base_path)
+    );
+}
+
 /// The sign-in must fail with `status` and `code`, give no session and
 /// create nobody.
 async fn assert_refused(h: &Harness, r: reqwest::Response, status: u16, code: &str) {
@@ -603,7 +624,7 @@ async fn a_failed_callback_spends_the_state_too() {
     let r = h
         .callback(&login.state, "wrong-code", Some(&login.binder))
         .await;
-    assert_eq!(r.status(), 502);
+    assert_eq!(r.status(), 303);
     let r = h.finish(&login).await;
     assert_refused(&h, r, 401, "oidc_state_invalid").await;
 }
@@ -646,7 +667,7 @@ async fn a_login_the_provider_denied_is_refused() {
         .send()
         .await
         .unwrap();
-    assert_refused(&h, r, 401, "oidc_denied").await;
+    assert_sent_to_web_ui(&h, r, "oidc_denied").await;
 }
 
 /// Signs in with auto-creation on, so that accepting the token would show.
@@ -659,7 +680,7 @@ async fn assert_token_rejected(tweak: impl FnOnce(&Harness)) {
     h.claims(json!({"sub": "sub-intruder"}));
     tweak(&h);
     let r = h.sign_in().await;
-    assert_refused(&h, r, 401, "oidc_token_invalid").await;
+    assert_sent_to_web_ui(&h, r, "oidc_token_invalid").await;
 }
 
 #[tokio::test]
@@ -744,7 +765,7 @@ async fn the_token_clock_is_the_servers_clock() {
     let login = h.begin(None).await;
     h.clock.advance(std::time::Duration::from_secs(500));
     let r = h.finish(&login).await;
-    assert_refused(&h, r, 401, "oidc_token_invalid").await;
+    assert_sent_to_web_ui(&h, r, "oidc_token_invalid").await;
 }
 
 #[tokio::test]
@@ -796,7 +817,7 @@ async fn a_configured_claim_names_the_user() {
     // a token without the claim names nobody
     h.claims(json!({"sub": "9f3c-opaque", "preferred_username": null}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
 }
 
 #[tokio::test]
@@ -809,7 +830,7 @@ async fn an_email_claim_must_be_verified() {
     .await;
     h.claims(json!({"email": "mallory@example.test", "email_verified": false}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
     assert!(!h.users().await.contains("mallory"));
     h.claims(json!({"email": "bob@example.test", "email_verified": true}));
     assert_eq!(h.sign_in().await.status(), 200);
@@ -821,7 +842,7 @@ async fn an_unknown_user_is_refused_unless_auto_creation_is_on() {
     let h = harness(Opts::default()).await;
     h.claims(json!({"sub": "sub-newcomer"}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
 
     let h = harness(Opts {
         auto_create: true,
@@ -857,7 +878,7 @@ async fn a_disabled_user_is_refused() {
     .await;
     h.claims(json!({"sub": "dormant"}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
 }
 
 #[tokio::test]
@@ -865,7 +886,7 @@ async fn the_admin_cannot_sign_in_through_oidc() {
     let h = harness(Opts::default()).await;
     h.claims(json!({"sub": "admin"}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
 }
 
 #[tokio::test]
@@ -877,7 +898,7 @@ async fn an_invalid_name_is_not_auto_created() {
     .await;
     h.claims(json!({"sub": " padded "}));
     let r = h.sign_in().await;
-    assert_refused(&h, r, 403, "oidc_user_not_allowed").await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
 }
 
 #[tokio::test]
@@ -965,7 +986,7 @@ async fn the_client_secret_and_tokens_never_reach_the_log() {
     assert_eq!(ok.status(), 200);
     h.set(|t| t.signer = Signer::Other);
     let bad = h.sign_in().await;
-    assert_eq!(bad.status(), 401);
+    assert_eq!(bad.status(), 303);
     let (_, form) = h
         .stub
         .state
@@ -987,7 +1008,7 @@ async fn oidc_sign_ins_are_audited_without_codes_secrets_or_tokens() {
     let h = harness(Opts::default()).await;
     assert_eq!(h.sign_in().await.status(), 200);
     h.set(|t| t.signer = Signer::Other);
-    assert_eq!(h.sign_in().await.status(), 401);
+    assert_eq!(h.sign_in().await.status(), 303);
     let (_, form) = h
         .stub
         .state
@@ -1043,7 +1064,7 @@ async fn an_auto_created_oidc_user_is_audited_once_and_a_refused_name_is_the_act
 
     // a name the provider proved but the Server refuses is the actor
     h.claims(json!({"sub": "admin"}));
-    assert_eq!(h.sign_in().await.status(), 403);
+    assert_eq!(h.sign_in().await.status(), 303);
     let records = h.audit.lock().unwrap().clone();
     let last = records.last().unwrap();
     assert_eq!(last.outcome, Outcome::Failure);
@@ -1080,13 +1101,13 @@ async fn a_provider_that_refuses_the_code_or_sends_no_id_token_is_audited() {
     let login = h.begin(None).await;
     // the token endpoint answers 400 invalid_grant
     h.stub.state.granted.lock().unwrap().clear();
-    assert_eq!(h.finish(&login).await.status(), 502);
+    assert_eq!(h.finish(&login).await.status(), 303);
     let login = h.begin(None).await;
     h.stub
         .state
         .token_without_id_token
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(h.finish(&login).await.status(), 502);
+    assert_eq!(h.finish(&login).await.status(), 303);
 
     let failures: Vec<_> = h
         .audit
@@ -1129,7 +1150,7 @@ async fn an_unreachable_provider_is_not_audited() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 502);
+    assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
     assert_eq!(h.audit.lock().unwrap().len(), before);
     assert!(
         h.log
@@ -1161,7 +1182,7 @@ async fn an_unreachable_provider_is_a_bad_gateway() {
         .send()
         .await
         .unwrap();
-    assert_eq!(code_of(r).await, (502, "oidc_provider_error".into()));
+    assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
 }
 
 #[tokio::test]
@@ -1294,6 +1315,15 @@ async fn a_full_pending_store_refuses_new_logins_and_evicts_nobody() {
     // the earliest pending login expires in 500 s, so wait that long
     h.clock.advance(std::time::Duration::from_secs(100));
     let r = h.login_request("172.16.9.9", None).await;
+    assert_login_sent_to_web_ui(&h, &r, "too_many_logins");
+    // a native client keeps the JSON answer, with its Retry-After
+    let r = h
+        .native_login_request(&[
+            ("loopback", "http://127.0.0.1:9/cb"),
+            ("code_challenge", CHALLENGE),
+            ("state", CLIENT_STATE),
+        ])
+        .await;
     assert_eq!(r.headers()["retry-after"], "500");
     assert_eq!(code_of(r).await, (429, "too_many_logins".into()));
     assert_eq!(h.finish(&first).await.status(), 200);
@@ -1307,7 +1337,7 @@ async fn a_failed_discovery_is_remembered_for_a_few_seconds() {
     state.discovery_down.store(true, SeqCst);
     for _ in 0..3 {
         let r = h.login_request("198.51.100.1", None).await;
-        assert_eq!(code_of(r).await, (502, "oidc_provider_error".into()));
+        assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
     }
     assert_eq!(state.discovery_hits.load(SeqCst), 1);
     state.discovery_down.store(false, SeqCst);
@@ -1327,11 +1357,7 @@ async fn a_discovery_document_cannot_move_an_endpoint_off_https() {
             .unwrap()
             .insert(field.into(), json!("http://idp.example.test/x"));
         let r = h.login_request("198.51.100.1", None).await;
-        assert_eq!(
-            code_of(r).await,
-            (502, "oidc_provider_error".into()),
-            "{field}"
-        );
+        assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
         assert!(h.log.lines().join("\n").contains(field));
     }
 }
@@ -1348,7 +1374,7 @@ async fn a_discovery_document_naming_another_issuer_is_refused() {
         .unwrap()
         .insert("issuer".into(), json!(issuer));
     let r = h.login_request("198.51.100.1", None).await;
-    assert_eq!(code_of(r).await, (502, "oidc_provider_error".into()));
+    assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
 }
 
 #[tokio::test]
@@ -1404,7 +1430,7 @@ async fn a_provider_with_an_untrusted_certificate_is_refused_without_the_ca_file
     })
     .await;
     let r = h.login_request("198.51.100.1", None).await;
-    assert_eq!(code_of(r).await, (502, "oidc_provider_error".into()));
+    assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
 }
 
 #[tokio::test]
@@ -2116,4 +2142,51 @@ async fn the_callback_built_from_the_request_is_https_through_the_tunnel_port() 
     assert!(tunnel.starts_with("https://127.0.0.1:"), "{tunnel}");
     let normal = redirect_uri(h.base.clone()).await;
     assert!(normal.starts_with("http://127.0.0.1:"), "{normal}");
+}
+
+#[tokio::test]
+async fn a_failed_browser_sign_in_redirects_below_the_base_path_and_is_still_logged_and_audited() {
+    let h = harness(Opts {
+        base_path: "/l64",
+        ..Opts::default()
+    })
+    .await;
+    h.claims(json!({"sub": "sub-newcomer"}));
+    let before = h.audit.lock().unwrap().len();
+    let r = h.sign_in().await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
+    assert_eq!(h.audit.lock().unwrap().len(), before + 1);
+    assert!(h.log.lines().iter().any(|l| l.contains("OIDC sign-in refused")));
+}
+
+#[tokio::test]
+async fn a_login_failing_before_the_provider_goes_back_to_the_web_ui_below_the_base_path() {
+    let h = harness(Opts {
+        base_path: "/l64",
+        ..Opts::default()
+    })
+    .await;
+    h.stub
+        .state
+        .discovery_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.login_request("198.51.100.1", None).await;
+    assert_login_sent_to_web_ui(&h, &r, "oidc_provider_error");
+}
+
+#[tokio::test]
+async fn a_native_login_failing_discovery_keeps_its_json_answer() {
+    let h = harness(Opts::default()).await;
+    h.stub
+        .state
+        .discovery_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h
+        .native_login_request(&[
+            ("loopback", "http://127.0.0.1:9/cb"),
+            ("code_challenge", CHALLENGE),
+            ("state", CLIENT_STATE),
+        ])
+        .await;
+    assert_eq!(code_of(r).await, (502, "oidc_provider_error".into()));
 }

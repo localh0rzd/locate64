@@ -4,6 +4,8 @@
   import { accessExpired } from "./lib/access";
   import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session, type SignInKind } from "./lib/bootstrap";
   import { fetchServerInfo } from "./lib/http";
+  import { navigate } from "./lib/navigate";
+  import { SESSION_LOST, clearLoginStarted, loginRecentlyStarted, markLoginStarted, oidcLoginUrl, signInEntry, signInErrorOf, ssoMessageId } from "./lib/oidc-sign-in";
   import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
@@ -46,6 +48,10 @@
   let signInFailure = $state<{ retryAfter: number | null } | null>(null);
   // The Admin has no password yet (`server-info.setup_required`, read each time the sign-in page is about to show).
   let setupRequired = $state(false);
+  // After a sign-out or a failed OIDC sign-in the web UI does not go to the provider by itself (it would sign the User straight back in).
+  let holdRedirect = false;
+  let ssoError = $state<string | null>(null);
+  let ssoButton = $state(false);
   let setupFailure = $state<"token" | "other" | null>(null);
   let view = $state.raw<ViewState | null>(null);
   let notice = $state<{ id: string; text: string } | null>(null);
@@ -86,6 +92,14 @@
 
   async function boot() {
     const id = ++bootId;
+    const failed = signInErrorOf(location.search);
+    if (failed) {
+      // the Server's callback sent the browser back here with the reason; the address is cleaned
+      ssoError = failed.code;
+      clearLoginStarted(sessionStorage); // the login came back: not a loop
+      holdRedirect = true;
+      history.replaceState(history.state, "", location.pathname + failed.search + location.hash);
+    }
     if (routeOf(base, location) === "sign-in-link-invalid") {
       resume = null;
       dropWindow();
@@ -109,10 +123,14 @@
       }
       if (id !== bootId) return;
       // Signed out, the model's route for a Hit link is the sign-in page; the address is left alone, so signing in lands on the Hit.
-      if (result.state === "sign-in") showSignIn(result.setupRequired);
+      if (result.state === "sign-in") showSignIn({ setup: result.setupRequired, oidc: result.oidc });
       else screen = result.state;
       return;
     }
+    if (result.session.viewer === "user") clearLoginStarted(sessionStorage);
+    // a failed sign-in the address told of, for the window that opens (a Guest's)
+    const signInFailed = ssoError;
+    releaseRedirect();
     let followed: FollowedHitLink | null = null;
     const access = result.session.viewer === "guest" ? "guest" : "user";
     // a Guest's link is kept for the sign-in the model may ask for when the search settles without the Hit
@@ -130,6 +148,7 @@
       }
     }
     await open(result.session, id, followed);
+    if (signInFailed !== null && id === bootId) notice = { id: "sso-failed", text: t(ssoMessageId(signInFailed)) };
   }
 
   /** `server-info` with a time limit: a read that hangs counts as a failed one (`null`). */
@@ -144,10 +163,33 @@
   }
 
   /** The sign-in page, or the setup page while the Admin has no password. */
-  function showSignIn(setup: boolean) {
+  /** An explicit sign-in is asked for: the redirect is allowed again. */
+  function releaseRedirect() {
+    holdRedirect = false;
+    ssoError = null;
+  }
+
+  /** Leaves for the OIDC provider, noting it so that a sign-in that does not stick is not retried for ever. */
+  function startOidcLogin() {
+    markLoginStarted(sessionStorage, Date.now());
+    navigate(oidcLoginUrl(base, location));
+  }
+
+  /** `form`: the password form is wanted whatever the Server's methods are (the Admin's, after a setup). */
+  function showSignIn({ setup, oidc = false, form = false }: { setup: boolean; oidc?: boolean; form?: boolean }) {
+    // a login started a moment ago that ends signed out again (the cookie did not stick) must not start another
+    const unstuck = oidc && !holdRedirect && loginRecentlyStarted(sessionStorage, Date.now());
+    const entry = signInEntry({ setupRequired: setup, oidc: oidc && !form, search: location.search, holdRedirect: holdRedirect || unstuck });
+    if (entry === "redirect") {
+      screen = "loading";
+      startOidcLogin();
+      return;
+    }
+    if (unstuck) ssoError ??= SESSION_LOST;
     setupRequired = setup;
     setupFailure = null;
     signInFailure = null;
+    ssoButton = entry === "button";
     screen = setup ? "setup" : "sign-in";
   }
 
@@ -156,7 +198,7 @@
     screen = "loading";
     const info = await readServerInfo();
     if (id !== bootId) return;
-    showSignIn(info?.setupRequired === true);
+    showSignIn({ setup: info?.setupRequired === true, oidc: info?.signInMethods.includes("oidc") === true });
   }
 
   function dropWindow() {
@@ -393,6 +435,7 @@
     // only the sign-in the link asked for leads back to it; the Guest's own "Sign in" does not
     if (forHitLink && heldLink !== null) history.replaceState({}, "", new URL("open" + heldLink, base));
     heldLink = null;
+    releaseRedirect();
     void signInScreen(bootId);
   }
 
@@ -411,6 +454,7 @@
   }
 
   function signedOut() {
+    holdRedirect = true;
     bootId++; // a boot still waiting must not bring the window back
     resume = null;
     dropWindow();
@@ -459,7 +503,7 @@
       if (set.reason === "token") {
         // set elsewhere meanwhile: then the sign-in page, else the page stays with what was typed
         const info = await readServerInfo();
-        if (id === bootId && info?.setupRequired === false) showSignIn(false);
+        if (id === bootId && info?.setupRequired === false) showSignIn({ setup: false, form: true });
       }
       return;
     }
@@ -468,7 +512,7 @@
     if (id !== bootId) return;
     if (result.ok) await boot();
     else {
-      showSignIn(false);
+      showSignIn({ setup: false, form: true });
       signInFailure = { retryAfter: result.retryAfter };
     }
   }
@@ -484,7 +528,7 @@
     <button type="button" onclick={boot}>{t("ui-retry")}</button>
   </main>
 {:else if screen === "sign-in"}
-  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} onsetup={setupRequired ? () => showSignIn(true) : null} onback={canGoBack ? () => void boot() : null} />
+  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} sso={ssoButton ? { error: ssoError, start: startOidcLogin } : null} onsetup={setupRequired ? () => showSignIn({ setup: true, form: true }) : null} onback={canGoBack ? () => void boot() : null} />
 {:else if screen === "access-expired"}
   <main class="card">
     <p role="alert">{t("ui-access-expired")}</p>

@@ -4,7 +4,10 @@
 //!
 //! Routes (under the base path): `GET /api/v1/oidc/login[?return=/path]`
 //! sends the browser to the provider; `GET /api/v1/oidc/callback` is where
-//! the provider sends it back.
+//! the provider sends it back. A failed browser sign-in redirects to
+//! `<base path>/?sign-in-error=<code>` for the web UI to explain (a callback
+//! whose state is missing, unknown or spent keeps its JSON answer). A login
+//! that fails before the provider is reached does the same.
 //!
 //! A native client (the desktop GUI, the CLI) may instead start the login
 //! with `loopback=http://127.0.0.1:<port>/<path>`, its own PKCE
@@ -815,10 +818,19 @@ async fn login(
         return Err(ApiError::invalid_request());
     }
     let now = app.clock.now();
-    let discovery = oidc.discover(now).await.map_err(|f| {
-        let client = app.client_ip(via, peer.ip(), &headers);
-        refuse(&app, client, *f)
-    })?;
+    let browser = native.is_none();
+    let discovery = match oidc.discover(now).await {
+        Ok(found) => found,
+        Err(f) => {
+            let client = app.client_ip(via, peer.ip(), &headers);
+            let error = refuse(&app, client, *f);
+            return if browser {
+                Ok(to_web_ui(&app, error.code()))
+            } else {
+                Err(error)
+            };
+        }
+    };
     let (state, nonce, verifier, binder) = (
         random_token(),
         random_token(),
@@ -850,10 +862,14 @@ async fn login(
         native,
         expires: now + PENDING_TTL,
     };
-    oidc.add_pending(&state, pending, now).map_err(|full| {
-        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_logins")
-            .with_retry_after(full.retry_after)
-    })?;
+    if let Err(full) = oidc.add_pending(&state, pending, now) {
+        return if browser {
+            Ok(to_web_ui(&app, "too_many_logins"))
+        } else {
+            Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_logins")
+                .with_retry_after(full.retry_after))
+        };
+    }
     let cookie = app.cookie_named(
         &binder_name(&state).expect("a generated state is a binder name"),
         &binder,
@@ -911,9 +927,25 @@ async fn sign_in(
     let native = pending.native.take();
     let identified = identify(app, oidc, client, &pending, params, now).await;
     match native {
-        None => start_session(app, client, &pending, identified?, now),
+        None => match identified {
+            Ok(username) => start_session(app, client, &pending, username, now),
+            // the browser goes back to the web UI, which says what went wrong
+            Err(failure) => Ok(back_to_web_ui(app, client, *failure)),
+        },
         Some(native) => Ok(hand_back(app, oidc, client, native, identified, now)),
     }
+}
+
+/// A failed browser sign-in: the same log line and audit record as ever, then
+/// the browser goes to the web UI's start page with the error code.
+fn back_to_web_ui(app: &AppState, client: IpAddr, failure: Refusal) -> Response {
+    let error = refuse(app, client, failure);
+    to_web_ui(app, error.code())
+}
+
+/// The browser's redirect to the web UI's start page, which explains `code`.
+fn to_web_ui(app: &AppState, code: &str) -> Response {
+    handed_back(&format!("{}/?sign-in-error={code}", app.base_path()))
 }
 
 /// A native client's browser always goes back to it, with the handoff code
@@ -966,7 +998,8 @@ fn signed_in(app: &AppState, username: &str, client: IpAddr, detail: Option<&'st
     });
 }
 
-/// The browser's redirect to a native client's loopback URL.
+/// A redirect of the browser away from this response (to a native client's
+/// loopback URL, or back to the web UI), never cached and without a referrer.
 fn handed_back(target: &str) -> Response {
     (
         [

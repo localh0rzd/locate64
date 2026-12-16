@@ -89,12 +89,18 @@ The Server names the User after the `sub` claim by default. Pick one:
   mapping does not, add your own scope mapping (**Customization > Property
   Mappings**) that sets it, and only if users cannot change their address.
 
-The Admin cannot sign in with OIDC; keep using the password for it.
+The Admin cannot sign in with OIDC; it signs in with its password at
+`https://files.example.com/?sign-in=password`.
 
 ## 5. Sign in
 
-- **Browser**: open `https://files.example.com/api/v1/oidc/login`.
+- **Browser**: open `https://files.example.com`. With OIDC on, the web UI has
+  no password form: it sends you to authentik and back. After signing out, or
+  when sign-in failed, it shows a **Sign in** button instead, so authentik does
+  not sign you straight back in. With guest access on you browse as the Guest
+  until you choose **Sign in** in the Account menu; a failed sign-in shows as a
+  notice there.
 - **Desktop app**: **Add Server**, enter the address, **Sign in with SSO**.
 
-If it fails, the Server's log says why (wrong issuer, unknown User, ...);
-authentik's **Events > Logs** shows its side.
+If it fails, the web UI says so briefly; the Server's log says why (wrong
+issuer, unknown User, ...) and authentik's **Events > Logs** shows its side.
