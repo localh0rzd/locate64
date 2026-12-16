@@ -167,10 +167,13 @@ fn thumbnail_settings_are_reported_only_when_they_change() {
     assert_eq!(live.changed(text, None).thumbnails, None);
 }
 
+/// An absolute `scan_path` on this platform: a Root's must be, and `/x` is not on Windows.
+const SCAN_PATH: &str = if cfg!(windows) { r"C:\x" } else { "/x" };
+
 fn databases(names: &[&str]) -> String {
     names
         .iter()
-        .map(|n| format!("[databases.{n}]\n[[databases.{n}.roots]]\nscan_path = '/x'\n"))
+        .map(|n| format!("[databases.{n}]\n[[databases.{n}.roots]]\nscan_path = '{SCAN_PATH}'\n"))
         .collect()
 }
 
