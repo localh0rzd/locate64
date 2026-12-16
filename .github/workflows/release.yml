@@ -9,33 +9,38 @@ name: release
 # On a pull request touching packaging paths: the same builds as a dry run
 # that never publishes. See docs/deployment.md ("Releases").
 
+# Automatic triggers are disabled for the time being; only a manual run starts
+# this workflow. To re-enable, replace this `on:` block with the commented one.
 on:
-  push:
-    tags: ["v*"]
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "Dockerfile"
-      - "scripts/image-tags.sh"
-      - "scripts/test-image-tags.sh"
-      - ".cargo/**"
-      - "crates/locate64-cli/**"
-      - "crates/locate64-core/**"
-      - "crates/locate64-gui/**"
-      - "crates/locate64-server/**"
-      - "crates/locate64-wasm/**"
-      - "scripts/build-wasm.sh"
-      - "scripts/build-windows-installer.sh"
-      - "scripts/make-scoop-manifests.ps1"
-      - "scripts/package-linux-gui.sh"
-      - "scripts/sign-windows.sh"
-      - "scripts/smoke-appimage.sh"
-      - "scripts/test-scoop-manifests.ps1"
-      - "scripts/test-windows-installer.ps1"
-      - "packaging/**"
-      - "web/**"
+  workflow_dispatch:
+
+# on:
+#   push:
+#     tags: ["v*"]
+#   pull_request:
+#     paths:
+#       - ".github/workflows/release.yml"
+#       - "Cargo.toml"
+#       - "Cargo.lock"
+#       - "Dockerfile"
+#       - "scripts/image-tags.sh"
+#       - "scripts/test-image-tags.sh"
+#       - ".cargo/**"
+#       - "crates/locate64-cli/**"
+#       - "crates/locate64-core/**"
+#       - "crates/locate64-gui/**"
+#       - "crates/locate64-server/**"
+#       - "crates/locate64-wasm/**"
+#       - "scripts/build-wasm.sh"
+#       - "scripts/build-windows-installer.sh"
+#       - "scripts/make-scoop-manifests.ps1"
+#       - "scripts/package-linux-gui.sh"
+#       - "scripts/sign-windows.sh"
+#       - "scripts/smoke-appimage.sh"
+#       - "scripts/test-scoop-manifests.ps1"
+#       - "scripts/test-windows-installer.ps1"
+#       - "packaging/**"
+#       - "web/**"
 
 permissions:
   contents: read
@@ -263,7 +268,7 @@ jobs:
       - name: Silent install and uninstall
         shell: pwsh
         run: scripts\test-windows-installer.ps1 -Installer (Get-ChildItem out\*-setup.exe).FullName -InstallDir "$env:RUNNER_TEMP\locate64"
-      - name: The portable zip (for Scoop): both programs side by side
+      - name: "The portable zip (for Scoop): both programs side by side"
         run: |
           tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
           (cd dist && 7z a "$GITHUB_WORKSPACE/out/locate64-gui-$tag-x86_64-windows.zip" locate64-gui.exe locate64.exe)

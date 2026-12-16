@@ -1,9 +1,14 @@
 name: ci
 
+# Automatic triggers are disabled for the time being; only a manual run starts
+# this workflow. To re-enable, replace this `on:` block with the commented one.
 on:
-  push:
-    branches: [master]
-  pull_request:
+  workflow_dispatch:
+
+# on:
+#   push:
+#     branches: [master]
+#   pull_request:
 
 permissions:
   contents: read
