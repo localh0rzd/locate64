@@ -526,6 +526,8 @@ Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 | `LOCATE64_OIDC_CA_FILE` | PEM file of extra CA certificates, for a provider behind a private CA. |
 | `LOCATE64_OIDC_ALLOW_HTTP` | Allow an `http` issuer and endpoints (default false). |
 
+Step by step for authentik: [SSO with authentik](sso-authentik.md).
+
 Register this redirect URL with the provider:
 `<Public URL>/api/v1/oidc/callback`, for example
 `https://files.example.com/locate64/api/v1/oidc/callback` (or exactly the
