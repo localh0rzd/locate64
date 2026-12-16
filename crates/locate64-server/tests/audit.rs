@@ -286,8 +286,8 @@ async fn attempts_blocked_by_the_rate_limit_are_audited_once_not_per_request() {
     assert_eq!(limited.len(), 1, "{records:?}");
     assert_eq!(limited[0].client_ip.as_deref(), Some("127.0.0.1"));
 
-    // after the window a new lock-out is reported again
-    h.clock.advance(Duration::from_secs(16 * 60));
+    // once the failures have aged out, a new lock-out is reported again
+    h.clock.advance(Duration::from_secs(61 * 60));
     for _ in 0..5 {
         assert_eq!(h.sign_in("admin", "bad").await.status(), 401);
     }

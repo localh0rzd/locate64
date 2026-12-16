@@ -354,12 +354,28 @@ async fn repeated_failed_sign_ins_for_a_user_are_rate_limited_and_recover_with_t
         .unwrap()
         .parse()
         .unwrap();
-    assert!(retry > 0 && retry <= 900, "{retry}");
+    // the first lockout is a minute, not long enough to shut a User out
+    assert!(retry > 0 && retry <= 60, "{retry}");
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["code"], "too_many_attempts");
     assert_eq!(body["status"], 429);
 
-    h.clock.advance(Duration::from_secs(899));
+    h.clock.advance(Duration::from_secs(59));
+    assert_eq!(h.sign_in(PASSWORD).await.status(), 429);
+    h.clock.advance(Duration::from_secs(2));
+    assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
+}
+
+#[tokio::test]
+async fn each_further_failed_sign_in_doubles_the_lockout() {
+    let h = Harness::start().await;
+    for _ in 0..5 {
+        assert_eq!(h.sign_in("wrong").await.status(), 401);
+    }
+    h.clock.advance(Duration::from_secs(61));
+    assert_eq!(h.sign_in("wrong").await.status(), 401);
+    // the sixth failure costs two minutes
+    h.clock.advance(Duration::from_secs(119));
     assert_eq!(h.sign_in(PASSWORD).await.status(), 429);
     h.clock.advance(Duration::from_secs(2));
     assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
@@ -373,7 +389,7 @@ async fn failures_against_many_usernames_trip_the_per_address_limit() {
         assert_eq!(r.status(), 401);
     }
     assert_eq!(h.sign_in(PASSWORD).await.status(), 429);
-    h.clock.advance(Duration::from_secs(901));
+    h.clock.advance(Duration::from_secs(61));
     assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
 }
 

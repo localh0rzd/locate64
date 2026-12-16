@@ -5,12 +5,21 @@
 //! So an address the User has recently signed in from is exempt from it:
 //! there only the per-address limit applies, and a flood from elsewhere
 //! cannot keep the User out of their usual places.
+//!
+//! A lockout starts short and doubles with every further failure: the first
+//! costs a minute, so a User who mistyped a few times is soon back in, while
+//! a guesser is held to a few tries an hour.
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
 
 /// How long a failed sign-in counts, in seconds.
-pub const WINDOW: u64 = 15 * 60;
+const WINDOW: u64 = 60 * 60;
+/// The lockout after the failure that reaches a limit, in seconds; each
+/// further failure within the window doubles it.
+const FIRST_LOCKOUT: u64 = 60;
+/// The longest lockout, in seconds.
+const MAX_LOCKOUT: u64 = 15 * 60;
 /// Failures within the window after which a username is locked out.
 const USER_LIMIT: usize = 5;
 /// Failures within the window after which an address is locked out. Higher
@@ -57,9 +66,15 @@ fn prune(times: &mut VecDeque<u64>, now: u64) {
     }
 }
 
-/// Seconds until `times` drops below `limit`, when it is at it.
+/// Seconds left of the lockout `times` has earned, when it is at `limit`:
+/// [`FIRST_LOCKOUT`] after the latest failure, doubled for every failure past
+/// the limit, at most [`MAX_LOCKOUT`]. `None` once it has run out.
 fn wait(times: &VecDeque<u64>, limit: usize, now: u64) -> Option<u64> {
-    (times.len() >= limit).then(|| (times[times.len() - limit] + WINDOW).saturating_sub(now))
+    let over = times.len().checked_sub(limit)?;
+    // past 2^10 the cap applies anyway; the bound keeps the shift in range
+    let lockout = (FIRST_LOCKOUT << over.min(10)).min(MAX_LOCKOUT);
+    let until = times.back()? + lockout;
+    (until > now).then(|| until - now)
 }
 
 impl SignInLimiter {
@@ -115,5 +130,28 @@ impl SignInLimiter {
         drop_one(inner.users.get_mut(&attempt.user));
         drop_one(inner.addrs.get_mut(&attempt.addr));
         inner.known.insert((attempt.user, attempt.addr), attempt.at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    #[test]
+    fn the_lockout_starts_at_a_minute_doubles_and_stops_at_fifteen() {
+        let limiter = SignInLimiter::default();
+        let mut now = 0;
+        for _ in 0..USER_LIMIT {
+            assert!(limiter.begin("u", ADDR, now).is_ok());
+        }
+        // one failure past the limit each time the lockout runs out
+        for expected in [60, 120, 240, 480, 900, 900] {
+            assert_eq!(limiter.begin("u", ADDR, now).err(), Some(expected));
+            now += expected;
+            assert!(limiter.begin("u", ADDR, now).is_ok());
+        }
     }
 }
