@@ -1549,6 +1549,7 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
             let path = paths.config_path.clone();
             Rc::new(move || config_file_changed(&path))
         },
+        main: ui.as_weak(),
     });
     SETTINGS.with(|s| *s.borrow_mut() = Some(env));
     ui.on_open_settings(|| open_settings_at(None));

@@ -631,7 +631,9 @@ pub fn action_cells(items: &[ActionItem]) -> Vec<ActionCell> {
                 Action::Open => "Open",
                 Action::OpenFolder => "Open folder",
                 Action::CopyPath => "Copy path",
-                Action::OpenWith => "Open with \u{25b8}",
+                // U+203A, not U+25B8: Segoe UI has no U+25B8, and the GUI's renderer
+                // falls back to no other font
+                Action::OpenWith => "Open with \u{203a}",
                 Action::CopyAsFile => "Copy as file",
                 Action::ExplorerMenu => "Explorer menu",
                 Action::Download => "Download",

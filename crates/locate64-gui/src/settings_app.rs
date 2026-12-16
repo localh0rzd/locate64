@@ -5,11 +5,11 @@ use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AddServerDialog,
     AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
     CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
-    FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData,
-    PromptData, PromptDialog, ServerRowData, SessionsDialog, SettingsLine, SettingsWindow,
-    SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
-    UserAct as UiUserAct, UserKind as UiUserKind, UserLineData, WebLinkAct as UiWebLinkAct,
-    WebLinkKind as UiWebLinkKind, WebLinkLineData,
+    FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MainWindow, MountLimitData, Preset,
+    PresetData, PromptData, PromptDialog, ServerRowData, SessionsDialog, SettingsLine,
+    SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData,
+    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    WebLinkAct as UiWebLinkAct, WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, FieldId, Platform, Secret, SettingsCategory,
@@ -63,6 +63,7 @@ use locate64_gui::settings_wizard_page as wizard_page;
 use locate64_gui::update_host::ExeRunner;
 use locate64_gui::views::StopStep;
 use locate64_gui::window_bounds;
+use locate64_gui::window_placement::Over;
 use locate64_gui::window_size::{SETTINGS_WINDOW, WIZARD_WINDOW};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
@@ -90,6 +91,8 @@ pub struct Environment {
     /// The config file was written: the search window reads it for what it
     /// follows live (Remap rules, language, thumbnail settings).
     pub config_written: Rc<dyn Fn()>,
+    /// The search window, which Settings opens over the first time.
+    pub main: slint::Weak<MainWindow>,
 }
 
 struct Open {
@@ -326,12 +329,14 @@ pub fn open_at_web_links(env: &Environment, server: String, prefix: String) {
 
 /// Shows the Settings window (the one already open if there is one).
 pub fn open(env: &Environment) {
-    if OPEN.with(|o| {
-        o.borrow()
-            .as_ref()
-            .map(|open| open.ui.show().is_ok())
-            .unwrap_or(false)
-    }) {
+    // Already open: `show()` alone leaves it wherever it is in the Z order, often
+    // behind the search window the gear was clicked in, so it is brought forward too.
+    if let Some(ui) = OPEN.with(|o| o.borrow().as_ref().map(|open| open.ui.clone_strong()))
+        && ui.show().is_ok()
+    {
+        if let Some(main) = env.main.upgrade() {
+            locate64_gui::window_placement::show_over(&ui, &main, Over::FirstTime);
+        }
         return;
     }
     let refuse = |message: String| {
@@ -453,6 +458,9 @@ pub fn open(env: &Environment) {
     CURRENT.store(generation, Ordering::SeqCst);
     SETTINGS_WINDOW.place(&ui, window_bounds!(ui), &env.config_dir);
     let _ = ui.show();
+    if let Some(main) = env.main.upgrade() {
+        locate64_gui::window_placement::show_over(&ui, &main, Over::FirstTime);
+    }
     // a mark may have come back by hand while the window was closed
     let _ = worker().send(Job::ConfigChanged { host: host.clone() });
     let progress_timer = slint::Timer::default();
@@ -1358,13 +1366,14 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 d.set_opened(open.link_serial);
                 // at the size of its content (not the one it was last left with), and the
                 // keyboard on its Close
-                if let Err(e) = show_fitted(
+                match show_fitted(
                     d.window(),
                     d.get_wanted_width(),
                     || d.get_wanted_height(),
                     || d.show(),
                 ) {
-                    tracing::error!("cannot show the sign-in link dialog: {e}");
+                    Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
+                    Err(e) => tracing::error!("cannot show the sign-in link dialog: {e}"),
                 }
             }
             open.link_shown = Some(target);
@@ -1843,6 +1852,7 @@ fn render_wizard(open: &mut Open, view: &model::ViewState) {
         open.wizard_open = true;
         WIZARD_WINDOW.place(d, window_bounds!(d), &open.config_dir);
         let _ = d.show();
+        locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned);
     }
 }
 
@@ -1906,7 +1916,7 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
             || d.get_wanted_height(),
             || d.show(),
         ) {
-            Ok(()) => {}
+            Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
             Err(e) => {
                 tracing::error!("cannot show the Add Server dialog: {e}");
                 // nothing is up: Settings are not blocked, and the model is told after the borrow
@@ -1990,7 +2000,7 @@ fn render_cred_dialog(open: &mut Open, view: &model::ViewState) {
             || d.get_wanted_height(),
             || d.show(),
         ) {
-            Ok(()) => {}
+            Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
             Err(e) => {
                 tracing::error!("cannot show the Sessions and tokens dialog: {e}");
                 // nothing is up: Settings are not blocked, and the model is told after the borrow
@@ -2175,6 +2185,7 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
                 locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
                     d.get_wanted_height()
                 });
+                locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned);
                 // The first fit may have used the one change the window follows (the texts
                 // are measured at the width of a window that was never laid out): the first
                 // layout after showing still says what height the content needs.

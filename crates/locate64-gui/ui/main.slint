@@ -186,7 +186,12 @@ component Segments inherits Rectangle {
     in property <length> font-size: Type.hit-list;
     clip: true;
     lay := HorizontalLayout {
-        alignment: root.centered ? center : start;
+        // Centred only while it fits: a centred row that is too wide was cut at both ends and
+        // lost the start of the name. One that does not fit starts at the left edge and ends in
+        // the ellipsis below.
+        alignment: start;
+        width: self.preferred-width;
+        x: root.centered ? Math.max(0px, (root.width - self.preferred-width) / 2) : 0px;
         for s in root.segments : Rectangle {
             Rectangle {
                 y: (parent.height - self.height) / 2;
@@ -227,6 +232,16 @@ component FoldBadge inherits Rectangle {
     border-radius: 4px;
     background: Pal.accent-weak;
     Text { text: "\u{2248}"; font-size: Type.caption; font-weight: Type.strong-weight; color: Pal.accent; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+/// The warning triangle beside an unreachable Source or a warning line.
+component WarnIcon inherits Image {
+    source: @image-url("icons/warning.svg");
+    width: 14px;
+    image-fit: contain;
+    colorize: Pal.warn;
+    accessible-role: image;
+    accessible-label: "Warning";
 }
 
 /// The globe of a Hit that has a Web link.
@@ -1375,11 +1390,13 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: line.text + (line.unreachable ? " \u{26a0}" : "");
+                                            text: line.text;
                                             font-size: Type.body;
                                             overflow: elide;
                                             vertical-alignment: center;
                                         }
+                                        // An icon: the fonts found on Windows have no U+26A0.
+                                        if line.unreachable : WarnIcon {}
                                     }
                                     if line.detail != "" : HorizontalLayout {
                                         // Lines up under the name, past the 18 px check box.
@@ -1450,11 +1467,22 @@ export component MainWindow inherits Window {
                                 padding-right: Spacing.m;
                                 padding-top: Spacing.xs;
                                 padding-bottom: Spacing.xs;
-                                Text {
-                                    text: (saved.active ? "\u{2605} " : "") + saved.text + (saved.store != "" ? " (" + saved.store + ")" : "");
-                                    font-size: Type.body;
-                                    font-weight: saved.active ? Type.strong-weight : 400;
-                                    overflow: elide;
+                                HorizontalLayout {
+                                    spacing: Spacing.xs;
+                                    // An icon, not U+2605, which the fonts found on Windows lack.
+                                    if saved.active : Image {
+                                        source: @image-url("icons/star.svg");
+                                        width: 14px;
+                                        image-fit: contain;
+                                        colorize: Pal.accent;
+                                    }
+                                    Text {
+                                        text: saved.text + (saved.store != "" ? " (" + saved.store + ")" : "");
+                                        font-size: Type.body;
+                                        font-weight: saved.active ? Type.strong-weight : 400;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
                                 }
                                 Text {
                                     text: saved.tooltip;
@@ -1665,8 +1693,30 @@ export component MainWindow inherits Window {
                                     for l in root.start-sources : HorizontalLayout {
                                         height: 22px;
                                         spacing: Spacing.s;
+                                        // A drawn box and icon, not U+2610/U+2611/U+26A0, which the
+                                        // fonts found on Windows lack.
+                                        if !l.is-header : VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 14px;
+                                                height: 14px;
+                                                border-radius: 3px;
+                                                border-width: 1px;
+                                                border-color: l.checked ? Pal.accent : Pal.muted;
+                                                background: l.checked ? Pal.accent : transparent;
+                                                if l.checked : Image {
+                                                    source: @image-url("icons/check.svg");
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    x: 1px;
+                                                    y: 1px;
+                                                    colorize: Pal.dark ? #000000 : #ffffff;
+                                                }
+                                            }
+                                        }
+                                        if !l.is-header && l.unreachable : WarnIcon {}
                                         Text {
-                                            text: l.is-header ? l.text : (l.checked ? "\u{2611} " : "\u{2610} ") + l.text + (l.unreachable ? " \u{26a0}" : "") + (l.detail != "" ? " \u{00b7} " + l.detail : "");
+                                            text: l.is-header ? l.text : l.text + (l.detail != "" ? " \u{00b7} " + l.detail : "");
                                             font-size: Type.body;
                                             font-weight: l.is-header ? Type.strong-weight : 400;
                                             color: l.is-header ? Pal.muted : l.unreachable ? Pal.warn : Pal.text;
@@ -1765,6 +1815,8 @@ export component MainWindow inherits Window {
                                     }
                                     HorizontalLayout {
                                         height: 24px;
+                                        padding-left: Spacing.xs;
+                                        padding-right: Spacing.xs;
                                         Segments {
                                             segments: tile.name-segments;
                                             horizontal-stretch: 1;
@@ -2127,13 +2179,17 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if root.warning != "" : Text {
-                    text: "\u{26a0} " + root.warning;
-                    font-size: Type.caption;
-                    color: Pal.warn;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
+                if root.warning != "" : HorizontalLayout {
+                    spacing: Spacing.xs;
+                    WarnIcon {}
+                    Text {
+                        text: root.warning;
+                        font-size: Type.caption;
+                        color: Pal.warn;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
                 }
             }
         }

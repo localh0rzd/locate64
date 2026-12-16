@@ -57,6 +57,7 @@ mod sync_http;
 #[path = "../../locate64-server/src/test_log.rs"]
 mod test_log;
 mod tile_thumbs;
+mod ui_glyphs;
 mod update_host;
 mod view_settings;
 mod views;

@@ -155,14 +155,14 @@ export component MoreButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    Text {
-        width: parent.width;
-        height: parent.height;
-        text: "\u{22ef}";
-        color: Pal.text;
-        font-size: Type.body;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    // An icon, not the U+22EF character, which the fonts found on Windows lack.
+    Image {
+        source: @image-url("icons/more.svg");
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: Pal.text;
     }
     area := TouchArea {
         clicked => { root.clicked(); }

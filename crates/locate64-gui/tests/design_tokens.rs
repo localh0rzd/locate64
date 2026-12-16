@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-fn slint_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn slint_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -16,7 +16,7 @@ fn slint_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// `text` with `//` and `/* */` comments blanked out (newlines kept, so line
 /// numbers hold) and string literals left alone.
-fn without_comments(text: &str) -> String {
+pub(crate) fn without_comments(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     let (mut in_string, mut line_comment, mut block_comment) = (false, false, false);

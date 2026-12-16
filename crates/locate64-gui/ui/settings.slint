@@ -245,6 +245,14 @@ component SectionHeader inherits Text {
     font-weight: Type.strong-weight;
 }
 
+/// The heading of a group inside a section (Global exclusions, Public URL, the Server's
+/// Databases): the gap above it sets the group apart from the rows before it.
+component SubHeader inherits VerticalLayout {
+    in property <string> text;
+    padding-top: Spacing.m;
+    SectionHeader { text: root.text; }
+}
+
 /// The mark of a field that is being edited and that the file changed too, with its two answers.
 /// The buttons keep their natural height and sit below the text.
 component ConflictRow inherits VerticalLayout {
@@ -385,11 +393,30 @@ component RefocusEdit inherits LineEdit {
 // The trigger of a row's "more" menu, filling its `MoreSlot`. The `ContextMenuArea` with the
 // `Menu` sits beside it in the slot at each use: Slint takes the `Menu` only as a direct child of
 // the area, so a component cannot hold it.
-component MoreButton inherits FocusButton {
+component MoreButton inherits Rectangle {
     /// What the row is about: the button's accessible label names it.
     in property <string> about;
-    text: "\u{22EF}";
-    accessible-label: "More actions: " + root.about;
+    in property <string> focus-key <=> button.focus-key;
+    in property <string> fallback-key <=> button.fallback-key;
+    callback clicked();
+    forward-focus: button;
+    button := FocusButton {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: "More actions: " + root.about;
+        clicked => { root.clicked(); }
+    }
+    // Dots drawn over the empty button, not the U+22EF character (the fonts the renderer finds
+    // on Windows have no such glyph, and the button showed empty) and not the button's own
+    // `icon`, which the style places left of where a text would go, off the centre.
+    Image {
+        source: @image-url("icons/more.svg");
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: Pal.text;
+    }
 }
 
 // A fixed square, centred in the row, for a `MoreButton`.
@@ -480,7 +507,7 @@ component GlobalHeaderView inherits VerticalLayout {
     in property <string> note;
     in property <string> reason;
     spacing: Spacing.xs;
-    SectionHeader { text: "Global exclusions"; }
+    SubHeader { text: "Global exclusions"; }
     Text { text: root.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
     if root.reason != "" : Text { text: root.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
 }
@@ -548,7 +575,7 @@ component PublicUrlView inherits VerticalLayout {
     in property <bool> editable: true;
     callback accepted(string);
     spacing: Spacing.xs;
-    SectionHeader { text: "Public URL"; }
+    SubHeader { text: "Public URL"; }
     SettingsRow {
         title: "Address of this Server";
         description: root.hint;
@@ -1628,24 +1655,27 @@ export component SettingsWindow inherits Window {
     horizontal-scrollbar-policy: always-off;
     VerticalLayout {
         padding: Spacing.s;
-        spacing: Spacing.xs;
+        spacing: Spacing.s;
         alignment: start;
         // A std Button each (Tab reaches it, Space or Enter chooses it), the note under it:
         // the Server categories differ only by it.
         for c[i] in root.categories : VerticalLayout {
-            spacing: 0px;
+            spacing: Spacing.xs;
             ToggleButton {
                 text: c.label;
                 on: c.selected;
                 description: c.note;
                 clicked => { root.category-chosen(i); }
             }
-            if c.note != "" : Text {
-                text: c.note;
-                font-size: Type.caption;
-                color: Pal.muted;
-                wrap: word-wrap;
-                accessible-role: none;
+            if c.note != "" : HorizontalLayout {
+                padding-left: Spacing.xs;
+                Text {
+                    text: c.note;
+                    font-size: Type.caption;
+                    color: Pal.muted;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
             }
         }
     }
@@ -2202,7 +2232,7 @@ export component SettingsWindow inherits Window {
                             editable: line.enabled;
                             accepted(t) => { root.admin-press(i, AdminAct.add, t); }
                         }
-                        SectionHeader { text: "Databases"; }
+                        SubHeader { text: "Databases"; }
                     }
                     if line.kind == AdminKind.database : ListRow {
                         HorizontalLayout {
@@ -2263,8 +2293,12 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.xs;
                         HorizontalLayout {
                             alignment: start;
+                            // a chevron icon, not the U+25B8/U+25BE characters, which the fonts
+                            // found on Windows lack (the button began with an empty gap)
                             Button {
-                                text: (line.checked ? "\u{25BE} " : "\u{25B8} ") + line.text;
+                                icon: line.checked ? @image-url("icons/chevron.svg") : @image-url("icons/chevron-right.svg");
+                                colorize-icon: true;
+                                text: line.text;
                                 clicked => { root.admin-press(i, AdminAct.toggle-history, ""); }
                             }
                         }

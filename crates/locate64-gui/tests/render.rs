@@ -435,7 +435,7 @@ mod window {
         let copy = cells.iter().find(|c| c.action == Action::CopyPath).unwrap();
         assert!(copy.enabled && copy.tooltip.is_empty());
         let with = cells.iter().find(|c| c.action == Action::OpenWith).unwrap();
-        assert_eq!(with.label, "Open with \u{25b8}");
+        assert_eq!(with.label, "Open with \u{203a}");
         assert!(!with.enabled);
     }
 
