@@ -25,7 +25,7 @@ export type SignInEntry = "setup" | "form" | "redirect" | "button";
 
 /**
  * What the sign-in page does: the setup page while the Admin has no password; the password form when OIDC is off or
- * `?sign-in=password` asks for it (the Admin cannot sign in through OIDC); else the redirect to the provider, or,
+ * `?sign-in=password` asks for it (the Admin signs in through OIDC only by the Server's admin group); else the redirect to the provider, or,
  * `holdRedirect` (after a sign-out or a failed sign-in, where the provider would just sign the User in again), the card
  * with one "Sign in" button.
  */
@@ -58,6 +58,7 @@ const SSO_MESSAGES = new Map([
   [SESSION_LOST, "ui-sso-session-lost"],
   ["oidc_denied", "ui-sso-denied"],
   ["oidc_user_not_allowed", "ui-sso-not-allowed"],
+  ["oidc_setup_required", "ui-sso-setup-required"],
   ["oidc_provider_error", "ui-sso-provider-error"],
   ["too_many_logins", "ui-sso-too-many"],
 ]);

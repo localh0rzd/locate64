@@ -113,6 +113,7 @@ an error. See [OIDC sign-in](deployment.md#oidc-sign-in).
 | `LOCATE64_OIDC_REDIRECT_URL` | the Public URL plus `/api/v1/oidc/callback` | The whole callback URL, when it must differ |
 | `LOCATE64_OIDC_SCOPES` | none | Extra scopes, separated by spaces or commas. `openid` is always requested |
 | `LOCATE64_OIDC_USER_CLAIM` | `sub` | The ID token claim that names the User |
+| `LOCATE64_OIDC_ADMIN_GROUP` | none | A group name: an ID token whose `groups` claim (an array of strings) holds exactly this name signs in as the Admin. Case-sensitive; needs the provider to put `groups` in the ID token |
 | `LOCATE64_OIDC_AUTO_CREATE` | `false` | Switch: create an unknown User on first sign-in instead of refusing |
 | `LOCATE64_OIDC_CA_FILE` | none | PEM file of CA certificates to trust besides the bundled web roots |
 | `LOCATE64_OIDC_ALLOW_HTTP` | `false` | Switch: allow an `http` provider that is not on a loopback host |

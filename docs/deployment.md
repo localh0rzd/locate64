@@ -515,16 +515,16 @@ Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 
 With OIDC on, the web UI sends the browser straight to the provider wherever it
 would show the sign-in page, and the sign-in lands back where the User was (a
-Hit link included). The Admin cannot sign in through OIDC: the address
-`<base path>/?sign-in=password` shows the password form (nothing in the web UI
-links to it). After signing out, and after a failed OIDC sign-in, the web UI
-does not redirect by itself (the provider would sign the User straight back
-in): it shows one "Sign in" button. A browser sign-in that fails (provider
-unreachable, too many sign-ins under way, denied, User not allowed, bad ID
-token) redirects to `<base path>/?sign-in-error=<code>` (for example
-`oidc_user_not_allowed`), and the web UI shows a short message there; the
-failure is logged and audited as before. A callback with a missing, unknown or
-spent state keeps its JSON answer.
+Hit link included). Only the admin group (`LOCATE64_OIDC_ADMIN_GROUP`) signs in
+as the Admin through OIDC; the address `<base path>/?sign-in=password` always
+shows the password form (nothing in the web UI links to it). After signing out,
+and after a failed OIDC sign-in, the web UI does not redirect by itself (the
+provider would sign the User straight back in): it shows one "Sign in" button. A
+browser sign-in that fails (provider unreachable, too many sign-ins under way,
+denied, User not allowed, bad ID token) redirects to
+`<base path>/?sign-in-error=<code>` (for example `oidc_user_not_allowed`), and the web
+UI shows a short message there; the failure is logged and audited as before. A
+callback with a missing, unknown or spent state keeps its JSON answer.
 
 | Variable | Meaning |
 |---|---|
@@ -535,6 +535,7 @@ spent state keeps its JSON answer.
 | `LOCATE64_OIDC_REDIRECT_URL` | The whole redirect URL for the callback alone; wins over the Public URL. |
 | `LOCATE64_OIDC_SCOPES` | Extra scopes, space or comma separated; `openid` is always requested. |
 | `LOCATE64_OIDC_USER_CLAIM` | The ID token claim that names the User: `sub` (default), `email` (accepted only when the provider marks it verified) or `preferred_username`. |
+| `LOCATE64_OIDC_ADMIN_GROUP` | A group name: a sign-in whose verified ID token has a `groups` claim, an array of strings, holding exactly this name is the Admin (see below). Unset or empty: no group does. |
 | `LOCATE64_OIDC_AUTO_CREATE` | Create a User on first sign-in instead of refusing (default false). |
 | `LOCATE64_OIDC_CA_FILE` | PEM file of extra CA certificates, for a provider behind a private CA. |
 | `LOCATE64_OIDC_ALLOW_HTTP` | Allow an `http` issuer and endpoints (default false). |
@@ -558,7 +559,25 @@ Caveats:
 - **Claim choice.** `sub` is stable and cannot be chosen by the User. A verified
   `email` is safe too. Use `preferred_username` only where Users cannot choose
   or change it: whoever holds a name signs in as that User. Names match
-  case-sensitively and the Admin cannot sign in with OIDC.
+  case-sensitively and no *name* signs in as the Admin: an ID token that maps
+  to the name `admin` is refused, whether the admin group is set or not.
+- **Admin group.** With `LOCATE64_OIDC_ADMIN_GROUP` set, a sign-in whose ID
+  token has a `groups` claim (an array of strings) containing exactly that name
+  (case-sensitive) is the Admin, in the web UI and for the desktop app's
+  sign-in (which then gets an Admin API token). The group is not looked up as a
+  User and nothing is created. The provider has to put `groups` in the ID token
+  (in authentik, the `profile` scope; some providers need a mapping or a scope
+  such as `groups`, see `LOCATE64_OIDC_SCOPES`); a token without it, or with
+  another group, is mapped by name as usual. The operator configures the
+  provider, so a group assigned there is trusted: put only the people who may
+  administer locate64 in it. The sign-in is audited and logged as the Admin
+  through OIDC, naming the group, the token's `sub` and its
+  `preferred_username` when present, so it is clear which provider account it
+  was. While the Admin has no password yet, such a sign-in is refused
+  (`oidc_setup_required`, audited and logged; the web UI says to finish the
+  setup first), so the setup token cannot be bypassed. Removing someone from
+  the group does not end an Admin session or API token they already have:
+  revoke them in Settings or change the Admin password.
 - Run with `--insecure-http` (or the image's `LOCATE64_TLS=off`) behind a
   TLS-terminating proxy, the session cookie and the short-lived OIDC binding
   cookie lack `Secure`, because the Server cannot see the HTTPS. The same holds

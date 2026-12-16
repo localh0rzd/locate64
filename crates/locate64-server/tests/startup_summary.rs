@@ -408,3 +408,20 @@ async fn with_debug_each_setting_is_logged_layer_by_layer() {
         "{lines:#?}"
     );
 }
+
+#[tokio::test]
+async fn the_oidc_line_names_the_admin_group_when_one_is_set() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = "bind = \"127.0.0.1:0\"\ntls = \"off\"\n\
+         oidc_issuer = \"http://127.0.0.1:9\"\noidc_allow_http = true\n\
+         oidc_client_id = \"c\"\noidc_admin_group = \"locate64-admins\"\n";
+    let env = vars(&[("LOCATE64_DATA_DIR", state.path().display().to_string())]);
+    let lines = summary(ServerOptions::resolve(Some(seed), &env)).await;
+    assert!(
+        has(
+            &lines,
+            "Authentication: OIDC issuer http://127.0.0.1:9, client id c, client secret: unset, admin group: locate64-admins"
+        ),
+        "{lines:?}"
+    );
+}

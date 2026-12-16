@@ -559,6 +559,13 @@ fn take_oidc(
         "none",
         rd,
     )?;
+    let admin_group = trimmed(
+        table,
+        "oidc_admin_group",
+        "LOCATE64_OIDC_ADMIN_GROUP",
+        "none",
+        rd,
+    )?;
     let auto_create = take_bool(
         table,
         "oidc_auto_create",
@@ -581,6 +588,7 @@ fn take_oidc(
             || redirect_url.is_some()
             || scopes.is_some()
             || user_claim.is_some()
+            || admin_group.is_some()
             || ca_file.is_some()
             || allow_http == Some(true)
             || auto_create == Some(true);
@@ -608,6 +616,7 @@ fn take_oidc(
             })
             .unwrap_or_default(),
         user_claim: user_claim.unwrap_or_default(),
+        admin_group: admin_group.unwrap_or_default(),
         auto_create: auto_create.unwrap_or(false),
         allow_http: allow_http.unwrap_or(false),
         ca_file: ca_file.map(Into::into),
@@ -858,8 +867,12 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `sub`, which is stable and cannot be chosen by the user; `email` is
 ///   accepted when the provider marks it verified; `preferred_username` is
 ///   only safe where users cannot pick or change it, since whoever holds a
-///   name signs in as that User; names match case-sensitively and the Admin
-///   cannot sign in this way), `LOCATE64_OIDC_AUTO_CREATE` /
+///   name signs in as that User; names match case-sensitively and no name
+///   makes the Admin: a token mapping to `admin` is refused),
+///   `LOCATE64_OIDC_ADMIN_GROUP` / `oidc_admin_group` (a group name; an ID
+///   token whose `groups` claim, an array of strings, holds exactly it signs
+///   in as the Admin, audited with the group and the token's `sub`; empty or
+///   unset: no group does), `LOCATE64_OIDC_AUTO_CREATE` /
 ///   `oidc_auto_create` (create a User on first sign-in instead of refusing,
 ///   default false), `LOCATE64_OIDC_ALLOW_HTTP` / `oidc_allow_http` (the
 ///   issuer and the endpoints it announces must be `https` unless they are

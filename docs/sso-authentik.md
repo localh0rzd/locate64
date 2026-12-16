@@ -89,10 +89,36 @@ The Server names the User after the `sub` claim by default. Pick one:
   mapping does not, add your own scope mapping (**Customization > Property
   Mappings**) that sets it, and only if users cannot change their address.
 
-The Admin cannot sign in with OIDC; it signs in with its password at
-`https://files.example.com/?sign-in=password`.
+## 5. Give the Admin role (optional)
 
-## 5. Sign in
+Members of one authentik group sign in as the Admin.
+
+1. **Directory > Groups > Create**: name `locate64-admins`. Open it, **Users >
+   Add existing user**, and add the people who should be Admin.
+2. On the provider, under **Advanced protocol settings**, keep the *profile*
+   scope mapping selected (it puts the `groups` claim in the token) and
+   *Include claims in id_token* on.
+3. On the Server:
+
+   ```yaml
+         LOCATE64_OIDC_SCOPES: profile
+         LOCATE64_OIDC_ADMIN_GROUP: locate64-admins
+   ```
+
+   Add `email` to the scopes if you also use the e-mail claim
+   (`LOCATE64_OIDC_SCOPES: "profile email"`).
+
+The group name must match exactly, case included. Everyone in the group signs in
+as the Admin; the Server's audit log records which authentik user it was. This
+works only once setup is done (the Admin has a password). Removing someone from
+the group does not end an Admin session or API token they already have: revoke
+it in Settings or change the Admin password. A username alone never makes someone Admin: a token that maps to the
+name `admin` is still refused.
+
+The Admin password keeps working as a fallback, for example while authentik is
+down: open `https://files.example.com/?sign-in=password`.
+
+## 6. Sign in
 
 - **Browser**: open `https://files.example.com`. With OIDC on, the web UI has
   no password form: it sends you to authentik and back. After signing out, or
@@ -101,6 +127,9 @@ The Admin cannot sign in with OIDC; it signs in with its password at
   until you choose **Sign in** in the Account menu; a failed sign-in shows as a
   notice there.
 - **Desktop app**: **Add Server**, enter the address, **Sign in with SSO**.
+- **Admin without the admin group**: open
+  `https://files.example.com/?sign-in=password` and sign in with the Admin
+  password.
 
 If it fails, the web UI says so briefly; the Server's log says why (wrong
 issuer, unknown User, ...) and authentik's **Events > Logs** shows its side.

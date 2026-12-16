@@ -97,6 +97,9 @@ pub struct OidcSettings {
     pub scopes: Vec<String>,
     /// The ID token claim that names the User; empty means `sub`.
     pub user_claim: String,
+    /// A `groups` claim entry (compared exactly) that signs in as the Admin;
+    /// empty means no group does.
+    pub admin_group: String,
     /// Create a User on first sign-in when none has the mapped name.
     pub auto_create: bool,
     /// Allow an `http` issuer and endpoints beyond loopback hosts, which
@@ -117,6 +120,7 @@ impl std::fmt::Debug for OidcSettings {
             .field("redirect_url", &self.redirect_url)
             .field("scopes", &self.scopes)
             .field("user_claim", &self.user_claim)
+            .field("admin_group", &self.admin_group)
             .field("auto_create", &self.auto_create)
             .field("allow_http", &self.allow_http)
             .field("ca_file", &self.ca_file)
@@ -866,8 +870,10 @@ async fn login(
         return if browser {
             Ok(to_web_ui(&app, "too_many_logins"))
         } else {
-            Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_logins")
-                .with_retry_after(full.retry_after))
+            Err(
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_logins")
+                    .with_retry_after(full.retry_after),
+            )
         };
     }
     let cookie = app.cookie_named(
@@ -928,7 +934,7 @@ async fn sign_in(
     let identified = identify(app, oidc, client, &pending, params, now).await;
     match native {
         None => match identified {
-            Ok(username) => start_session(app, client, &pending, username, now),
+            Ok(who) => start_session(app, client, &pending, who, now),
             // the browser goes back to the web UI, which says what went wrong
             Err(failure) => Ok(back_to_web_ui(app, client, *failure)),
         },
@@ -955,16 +961,16 @@ fn hand_back(
     oidc: &Oidc,
     client: IpAddr,
     native: Native,
-    identified: Result<String, Failure>,
+    identified: Result<Identified, Failure>,
     now: u64,
 ) -> Response {
     let mut target = native.loopback;
     match identified {
-        Ok(username) => {
-            signed_in(app, &username, client, Some("for a native client"));
+        Ok(who) => {
+            signed_in(app, &who, client, Some("for a native client"));
             let code = oidc.add_handoff(
                 Handoff {
-                    username,
+                    username: who.username,
                     challenge: native.challenge,
                     expires: now + HANDOFF_TTL,
                 },
@@ -982,7 +988,17 @@ fn hand_back(
 }
 
 /// Records a successful OIDC sign-in.
-fn signed_in(app: &AppState, username: &str, client: IpAddr, detail: Option<&'static str>) {
+fn signed_in(app: &AppState, who: &Identified, client: IpAddr, detail: Option<&str>) {
+    let username = who.username.as_str();
+    let sentence = who.by_group.as_ref().map(AdminByGroup::sentence);
+    let detail = match (&sentence, detail) {
+        (Some(by), Some(d)) => Some(format!("{by}; {d}")),
+        (Some(by), None) => Some(by.clone()),
+        (None, d) => d.map(str::to_string),
+    };
+    if let Some(by) = &sentence {
+        tracing::info!("Sign-in: {by}");
+    }
     app.log_sign_in(username, "OIDC");
     let record = app
         .new_record(
@@ -1011,6 +1027,52 @@ fn handed_back(target: &str) -> Response {
         .into_response()
 }
 
+/// Who an OIDC sign-in is.
+struct Identified {
+    username: String,
+    /// Set when the sign-in is the Admin by the admin group.
+    by_group: Option<AdminByGroup>,
+}
+
+/// Which provider account and group made a sign-in the Admin.
+struct AdminByGroup {
+    group: String,
+    sub: String,
+    preferred_username: Option<String>,
+}
+
+impl AdminByGroup {
+    /// One line for the log and the audit; values are quoted and escaped
+    /// (`{:?}`), so a name cannot fake text or break the line.
+    fn sentence(&self) -> String {
+        let mut text = format!(
+            "the Admin through OIDC: member of group {:?}, sub {:?}",
+            self.group, self.sub
+        );
+        if let Some(p) = &self.preferred_username {
+            text.push_str(&format!(", preferred_username {p:?}"));
+        }
+        text
+    }
+}
+
+/// The ID token's text claim `claim`, cut short for the log.
+fn claim_text(claims: &Value, claim: &str) -> Option<String> {
+    claims
+        .get(claim)
+        .and_then(Value::as_str)
+        .map(|v| v.chars().take(100).collect())
+}
+
+/// Whether the token's `groups` claim (an array of strings) names `group`.
+fn in_group(claims: &Value, group: &str) -> bool {
+    !group.is_empty()
+        && claims
+            .get("groups")
+            .and_then(Value::as_array)
+            .is_some_and(|all| all.iter().any(|g| g.as_str() == Some(group)))
+}
+
 /// Everything after the provider's callback up to knowing the User: the
 /// code exchange, the ID token checks and the mapping to a locate64 User
 /// (created on first sign-in when allowed, and recorded as such).
@@ -1021,7 +1083,7 @@ async fn identify(
     pending: &Pending,
     params: CallbackParams,
     now: u64,
-) -> Result<String, Failure> {
+) -> Result<Identified, Failure> {
     if let Some(error) = params.error {
         return Err(fail(
             StatusCode::UNAUTHORIZED,
@@ -1064,6 +1126,31 @@ async fn identify(
         };
         fail(StatusCode::UNAUTHORIZED, "oidc_token_invalid", reason)
     })?;
+    // a group the operator assigned at the provider is trusted; a name never is
+    let group = &oidc.settings.admin_group;
+    if in_group(&claims, group) {
+        let by = AdminByGroup {
+            group: group.clone(),
+            sub: claim_text(&claims, "sub").unwrap_or_default(),
+            preferred_username: claim_text(&claims, "preferred_username"),
+        };
+        // the setup page comes first: no way around the setup token
+        if !app.store.admin_has_password().map_err(store_failed)? {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                "oidc_setup_required",
+                format!(
+                    "the Admin has no password yet, finish the setup first ({})",
+                    by.sentence()
+                ),
+            )
+            .by(ADMIN));
+        }
+        return Ok(Identified {
+            username: ADMIN.to_string(),
+            by_group: Some(by),
+        });
+    }
     let name = mapped_name(&claims, oidc.settings.claim())?;
     let user = app
         .store
@@ -1091,7 +1178,10 @@ async fn identify(
         );
         app.config_changed(ConfigPart::Users, None, Audience::Admins);
     }
-    Ok(username)
+    Ok(Identified {
+        username,
+        by_group: None,
+    })
 }
 
 /// The cookie session of a browser sign-in.
@@ -1099,7 +1189,7 @@ fn start_session(
     app: &AppState,
     client: IpAddr,
     pending: &Pending,
-    username: String,
+    who: Identified,
     now: u64,
 ) -> Result<Response, Failure> {
     app.store
@@ -1107,9 +1197,9 @@ fn start_session(
         .map_err(store_failed)?;
     let secret = random_token();
     app.store
-        .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)
+        .create_session(&who.username, &hash_secret(&secret), now + SESSION_LIFETIME)
         .map_err(store_failed)?;
-    signed_in(app, &username, client, None);
+    signed_in(app, &who, client, None);
     let target = format!("{}{}", app.base_path(), pending.return_path);
     let mut response = landing_page(&target);
     response
@@ -1186,10 +1276,13 @@ fn mapped_name(claims: &Value, claim: &str) -> Result<String, Failure> {
     if claim == "email" && !email_verified(claims) {
         return Err(bad("the email address is not verified".into()).by(name));
     }
-    // the Admin signs in with a password (or the header), never by a name
-    // that a provider's directory may hand out
+    // a name never makes the Admin (only the admin group does): it may be
+    // one that a provider's directory hands out
     if name == ADMIN {
-        return Err(bad("the Admin cannot sign in through OIDC".into()).by(name));
+        return Err(bad(
+            "the name `admin` never signs in as the Admin (only the admin group does)".into(),
+        )
+        .by(name));
     }
     Ok(name.to_string())
 }

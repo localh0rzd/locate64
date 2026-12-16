@@ -110,6 +110,9 @@ struct Opts {
     scopes: &'static [&'static str],
     auto_create: bool,
     claim: &'static str,
+    admin_group: &'static str,
+    /// The Admin has no password yet.
+    setup_pending: bool,
     secret: Option<&'static str>,
     base_path: &'static str,
     /// The tunnel port is on, and the settings name no external address.
@@ -124,6 +127,8 @@ impl Default for Opts {
             scopes: &[],
             auto_create: false,
             claim: "",
+            admin_group: "",
+            setup_pending: false,
             secret: Some(SECRET),
             base_path: "",
             tunnel: false,
@@ -200,6 +205,7 @@ async fn harness(opts: Opts) -> Harness {
                 client_secret: opts.secret.map(str::to_string),
                 external_url: (!opts.tunnel).then(|| "https://files.example.test/".into()),
                 user_claim: opts.claim.into(),
+                admin_group: opts.admin_group.into(),
                 auto_create: opts.auto_create,
                 scopes: opts.scopes.iter().map(|s| s.to_string()).collect(),
                 ca_file,
@@ -214,6 +220,7 @@ async fn harness(opts: Opts) -> Harness {
             ..ServerOptions::new(
                 state.path().to_path_buf(),
                 Seed {
+                    admin_password: (!opts.setup_pending).then(|| "pw".into()),
                     databases: vec![SeedDatabase {
                         name: "main".into(),
                         index_source: Some(index),
@@ -882,7 +889,7 @@ async fn a_disabled_user_is_refused() {
 }
 
 #[tokio::test]
-async fn the_admin_cannot_sign_in_through_oidc() {
+async fn a_token_mapping_to_admin_is_refused() {
     let h = harness(Opts::default()).await;
     h.claims(json!({"sub": "admin"}));
     let r = h.sign_in().await;
@@ -1214,6 +1221,283 @@ fn resolve(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     ServerOptions::resolve(file, &|k| vars.get(k).cloned())
+}
+
+const ADMIN_GROUP: &str = "locate64-admins";
+
+fn admin_opts() -> Opts {
+    Opts {
+        admin_group: ADMIN_GROUP,
+        ..Opts::default()
+    }
+}
+
+/// What the web session of a completed sign-in says about itself and
+/// whether an Admin-only route answers it.
+async fn session_of(h: &Harness, r: reqwest::Response) -> (Value, u16) {
+    assert_eq!(r.status(), 200, "{:?}", r.headers());
+    let cookie = pair_of(&session_cookie(&r).expect("a session cookie"));
+    let me: Value = h
+        .http
+        .get(h.url("/api/v1/user"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let users = h
+        .http
+        .get(h.url("/api/v1/users"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    (me, users)
+}
+
+#[tokio::test]
+async fn a_member_of_the_admin_group_signs_in_as_the_admin_on_the_web() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({"sub": "provider-id-1", "groups": ["staff", ADMIN_GROUP]}));
+    let r = h.sign_in().await;
+    let (me, users) = session_of(&h, r).await;
+    assert_eq!(me["username"], "admin");
+    assert_eq!(me["is_admin"], true);
+    assert_eq!(users, 200);
+}
+
+#[tokio::test]
+async fn a_member_of_the_admin_group_gets_an_admin_api_token_on_the_native_handoff() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP]}));
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["username"], "admin");
+    let token = body["token"].as_str().unwrap();
+    let users = h
+        .http
+        .get(h.url("/api/v1/users"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(users.status(), 200);
+}
+
+#[tokio::test]
+async fn without_the_admin_group_setting_a_groups_claim_changes_nothing() {
+    let h = harness(Opts::default()).await;
+    h.claims(json!({"sub": "alice", "groups": [ADMIN_GROUP]}));
+    let (me, users) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(
+        (me["username"].as_str(), me["is_admin"].as_bool()),
+        (Some("alice"), Some(false))
+    );
+    assert_eq!(users, 403);
+    // and a token that names nobody known is refused as before
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP]}));
+    let r = h.sign_in().await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
+}
+
+#[tokio::test]
+async fn other_groups_or_a_malformed_groups_claim_fall_back_to_the_mapping() {
+    let h = harness(admin_opts()).await;
+    for groups in [
+        json!(["staff", "Locate64-Admins", "locate64-admins "]),
+        json!(ADMIN_GROUP),
+        json!({ADMIN_GROUP: true}),
+        json!([1, null]),
+        json!(null),
+    ] {
+        h.claims(json!({"sub": "alice", "groups": groups}));
+        let (me, users) = session_of(&h, h.sign_in().await).await;
+        assert_eq!(me["username"], "alice", "{groups}");
+        assert_eq!(me["is_admin"], false, "{groups}");
+        assert_eq!(users, 403, "{groups}");
+    }
+    // no groups claim at all
+    h.claims(json!({"sub": "alice"}));
+    let (me, _) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(me["username"], "alice");
+    // a stranger without the group is still refused
+    h.claims(json!({"sub": "provider-id-1", "groups": ["staff"]}));
+    let r = h.sign_in().await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
+}
+
+#[tokio::test]
+async fn the_name_admin_is_still_refused_with_the_group_set_and_not_a_member() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({"sub": "admin", "groups": ["staff"]}));
+    let r = h.sign_in().await;
+    assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
+}
+
+#[tokio::test]
+async fn an_admin_group_sign_in_never_creates_a_user_and_skips_the_claim_lookup() {
+    let h = harness(Opts {
+        auto_create: true,
+        claim: "preferred_username",
+        ..admin_opts()
+    })
+    .await;
+    // the claim names nobody (and would be auto-created) but the group wins
+    h.claims(json!({"sub": "s", "preferred_username": "newcomer", "groups": [ADMIN_GROUP]}));
+    let (me, _) = session_of(&h, h.sign_in().await).await;
+    assert_eq!(me["username"], "admin");
+    assert!(!h.users().await.contains("newcomer"));
+}
+
+#[tokio::test]
+async fn the_admin_group_sign_in_is_audited_and_logged_with_group_and_subject() {
+    let h = harness(admin_opts()).await;
+    h.claims(
+        json!({"sub": "provider-id-1", "preferred_username": "boss", "groups": [ADMIN_GROUP]}),
+    );
+    let r = h.sign_in().await;
+    assert_eq!(r.status(), 200);
+    let records = h.audit.lock().unwrap().clone();
+    let record = records
+        .iter()
+        .find(|r| r.target == "oidc" && r.action == "sign_in")
+        .expect("a sign-in record");
+    assert_eq!(record.actor.as_str(), "admin");
+    assert_eq!(record.outcome, locate64_server::Outcome::Success);
+    let detail = record.detail.clone().unwrap();
+    for needle in ["Admin", ADMIN_GROUP, "provider-id-1", "boss"] {
+        assert!(detail.contains(needle), "{needle} in {detail}");
+    }
+    let log = h.log.lines().join("\n");
+    let line = log
+        .lines()
+        .find(|l| l.contains("Sign-in") && l.contains(ADMIN_GROUP))
+        .unwrap_or_else(|| panic!("a log line naming the group: {log}"));
+    assert!(
+        line.contains("Admin") && line.contains("provider-id-1") && line.contains("boss"),
+        "{line}"
+    );
+    let text: String = records
+        .iter()
+        .map(|r| format!("{}\n", r.to_json_line()))
+        .collect();
+    for secret in [SECRET, "eyJ"] {
+        assert!(!text.contains(secret) && !log.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn while_the_admin_has_no_password_the_admin_group_is_refused_on_the_web() {
+    let h = harness(Opts {
+        setup_pending: true,
+        ..admin_opts()
+    })
+    .await;
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP]}));
+    let r = h.sign_in().await;
+    assert_sent_to_web_ui(&h, r, "oidc_setup_required").await;
+    let records = h.audit.lock().unwrap().clone();
+    let failed = records
+        .iter()
+        .find(|r| r.target == "oidc" && r.outcome == locate64_server::Outcome::Failure)
+        .expect("an audited refusal");
+    assert!(failed.detail.clone().unwrap().contains("setup"));
+    assert!(h.log.lines().join("\n").contains("finish the setup first"));
+}
+
+#[tokio::test]
+async fn while_the_admin_has_no_password_the_admin_group_gets_no_native_token() {
+    let h = harness(Opts {
+        setup_pending: true,
+        ..admin_opts()
+    })
+    .await;
+    h.claims(json!({"sub": "provider-id-1", "groups": [ADMIN_GROUP]}));
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    assert_eq!(seen["error"], "oidc_setup_required");
+    assert!(!seen.contains_key("code"));
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn a_non_member_whose_name_maps_to_admin_is_refused_on_the_native_handoff() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({"sub": "admin", "groups": ["staff"]}));
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    assert_eq!(seen["error"], "oidc_user_not_allowed");
+    assert!(!seen.contains_key("code"));
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn a_subject_with_a_newline_or_backtick_stays_on_one_log_line() {
+    let h = harness(admin_opts()).await;
+    h.claims(json!({
+        "sub": "x`\nFAKE LINE: Admin signed in",
+        "preferred_username": "y\r\nFAKE2",
+        "groups": [ADMIN_GROUP]
+    }));
+    assert_eq!(h.sign_in().await.status(), 200);
+    let lines = h.log.lines();
+    let line = lines
+        .iter()
+        .find(|l| l.contains("Sign-in:") && l.contains(ADMIN_GROUP))
+        .expect("the sign-in line");
+    assert!(
+        line.contains("FAKE LINE") && line.contains("FAKE2"),
+        "{line}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("FAKE")), "{lines:?}");
+    let records = h.audit.lock().unwrap().clone();
+    let record = records.iter().find(|r| r.action == "sign_in").unwrap();
+    assert!(
+        !record.to_json_line().contains('\n')
+            || record.to_json_line().trim_end().lines().count() == 1
+    );
+    assert!(!record.detail.clone().unwrap().contains('\n'));
+}
+
+#[test]
+fn the_admin_group_comes_from_the_variable_or_the_seed_and_empty_is_unset() {
+    let base = [
+        ("LOCATE64_OIDC_ISSUER", "https://idp.example.test"),
+        ("LOCATE64_OIDC_CLIENT_ID", "c"),
+    ];
+    let group = |file: Option<&str>, extra: &[(&str, &str)]| {
+        let vars: Vec<_> = base.iter().chain(extra).copied().collect();
+        resolve(file, &vars).unwrap().oidc.unwrap().admin_group
+    };
+    assert_eq!(group(None, &[]), "");
+    assert_eq!(
+        group(None, &[("LOCATE64_OIDC_ADMIN_GROUP", "locate64-admins")]),
+        "locate64-admins"
+    );
+    assert_eq!(
+        group(Some("oidc_admin_group = \"from-file\""), &[]),
+        "from-file"
+    );
+    assert_eq!(
+        group(
+            Some("oidc_admin_group = \"from-file\""),
+            &[("LOCATE64_OIDC_ADMIN_GROUP", "from-env")]
+        ),
+        "from-env"
+    );
+    assert_eq!(group(None, &[("LOCATE64_OIDC_ADMIN_GROUP", "")]), "");
+    // a group without an issuer is as stray as any other OIDC setting
+    assert!(resolve(None, &[("LOCATE64_OIDC_ADMIN_GROUP", "g")]).is_err());
 }
 
 #[test]
@@ -2156,7 +2440,12 @@ async fn a_failed_browser_sign_in_redirects_below_the_base_path_and_is_still_log
     let r = h.sign_in().await;
     assert_sent_to_web_ui(&h, r, "oidc_user_not_allowed").await;
     assert_eq!(h.audit.lock().unwrap().len(), before + 1);
-    assert!(h.log.lines().iter().any(|l| l.contains("OIDC sign-in refused")));
+    assert!(
+        h.log
+            .lines()
+            .iter()
+            .any(|l| l.contains("OIDC sign-in refused"))
+    );
 }
 
 #[tokio::test]
