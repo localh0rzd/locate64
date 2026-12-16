@@ -721,7 +721,6 @@ mod first_run {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
 
     const TOKEN_LINE: &str = "Admin setup token (one-time): s3cr3t-token";
 
@@ -844,11 +843,12 @@ mod first_run {
         });
         env.seed_for(port, "");
         env.journal_tail("boom: cannot open the database\n");
-        let started = Instant::now();
+        // how long it waits is proven in-process, where a busy machine cannot
+        // stretch it: the wait cuts each ask short (service_first_run) and an
+        // ask honours its budget against a silent Server (healthcheck_cmd);
+        // a wall-clock bound on this whole command failed under load
         let out = env.run_with("true", &["install"], "2");
-        let took = started.elapsed();
         assert_ne!(out.status.code(), Some(0));
-        assert!(took < Duration::from_secs(8), "{took:?}");
         let err = stderr(&out);
         assert!(err.contains("boom: cannot open the database"), "{err}");
         assert!(err.contains("/healthz"), "{err}");

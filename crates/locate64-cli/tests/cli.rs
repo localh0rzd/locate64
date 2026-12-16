@@ -1327,13 +1327,36 @@ fn serve_log_once(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<Vec
     if exited {
         return None;
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    stop_serve(&mut child);
     let mut lines = Vec::new();
     while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
         lines.push(line);
     }
     Some(lines)
+}
+
+/// Stops a spawned Server so that every line it logged is in the pipe: with
+/// SIGTERM it shuts down and exits by itself. A kill as soon as /healthz
+/// answers can beat the "listening on" line, which is logged after the accept
+/// loop has started, so a busy machine lost it now and then. Windows has no
+/// SIGTERM to send, and keeps that race.
+#[cfg(unix)]
+fn stop_serve(child: &mut KillOnDrop) {
+    let sent = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    until("the Server exits after SIGTERM", || {
+        child.try_wait().unwrap().is_some()
+    });
+}
+
+#[cfg(not(unix))]
+fn stop_serve(child: &mut KillOnDrop) {
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 fn has_line(lines: &[String], text: &str) -> bool {
