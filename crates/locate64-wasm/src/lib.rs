@@ -217,11 +217,11 @@ impl SearchWindowModel {
         Ok(SearchWindowModel(model))
     }
 
-    /// Whether the last event's slice of work changed the rows: after a
+    /// Whether the last event's slice of work changed what the view shows: after a
     /// `WorkTick` that did not, the view is as it was.
-    #[wasm_bindgen(js_name = workChangedRows)]
-    pub fn work_changed_rows(&self) -> bool {
-        self.0.window.work_changed_rows()
+    #[wasm_bindgen(js_name = workChangedView)]
+    pub fn work_changed_view(&self) -> bool {
+        self.0.window.work_changed_view()
     }
 
     /// Sends an event, returns the commands it caused (JSON array).

@@ -89,10 +89,10 @@ describe("Host commands", () => {
     expect(t.model.events.slice(1)).toEqual([{ DebounceElapsed: { generation: 4 } }, { ServerPauseElapsed: { generation: 4 } }]);
   });
 
-  it("answers ScheduleWork with a WorkTick once the waiting input is done, and draws only ticks that changed the rows", () => {
+  it("answers ScheduleWork with a WorkTick once the waiting input is done, and draws only ticks that changed the view", () => {
     const t = setup((e) => (e === "Opened" ? [{ ScheduleWork: {} }] : []));
     let changed = false;
-    (t.model as any).workChangedRows = () => changed;
+    (t.model as any).workChangedView = () => changed;
     t.host.send("Opened");
     expect(t.timers.map((x) => x.ms)).toEqual([0]);
     const drawn = (t.deps.onView as any).mock.calls.length;

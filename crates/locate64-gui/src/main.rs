@@ -917,8 +917,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
-        if tick && !app.window.work_changed_rows() {
-            // a slice of work that left the rows as they were: nothing to draw
+        if tick && !app.window.work_changed_view() {
+            // a slice of work that left the view as it was: nothing to draw
             return Step {
                 commands: app.window.drain_commands(),
                 searcher: app.searcher.clone(),

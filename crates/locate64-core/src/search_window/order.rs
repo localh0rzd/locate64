@@ -465,20 +465,49 @@ impl OrderJob {
 pub(super) struct Discarded {
     hits: Vec<Vec<Hit>>,
     keyed: Vec<Keyed>,
+    /// Anything else, let go of an item at a time.
+    rest: Vec<Box<dyn Iterator<Item = ()> + Send + Sync>>,
 }
 
 impl Discarded {
     fn is_empty(&self) -> bool {
-        self.hits.is_empty() && self.keyed.is_empty()
+        self.hits.is_empty() && self.keyed.is_empty() && self.rest.is_empty()
+    }
+
+    /// Lets go of every item of `lists` (maps, say) later.
+    pub(super) fn let_go<L, T>(&mut self, lists: impl IntoIterator<Item = L>)
+    where
+        L: IntoIterator<Item = T>,
+        L::IntoIter: Send + Sync + 'static,
+        T: 'static,
+    {
+        for list in lists {
+            self.rest.push(Box::new(list.into_iter().map(drop)));
+        }
     }
 
     fn free(&mut self, budget: &mut Budget) {
         free_from(&mut self.keyed, budget);
         free_from(&mut self.hits, budget);
+        while let Some(last) = self.rest.last_mut() {
+            loop {
+                if budget.spent() {
+                    return;
+                }
+                let n = last.by_ref().take(256).count();
+                budget.spend(n.max(1) as u64);
+                if n < 256 {
+                    break;
+                }
+            }
+            if let Some(emptied) = self.rest.pop() {
+                drop_elsewhere(emptied);
+            }
+        }
     }
 }
 
-fn free_from<T>(lists: &mut Vec<Vec<T>>, budget: &mut Budget) {
+fn free_from<T: Send + 'static>(lists: &mut Vec<Vec<T>>, budget: &mut Budget) {
     while let Some(last) = lists.last_mut() {
         while !last.is_empty() {
             if budget.spent() {
@@ -488,8 +517,34 @@ fn free_from<T>(lists: &mut Vec<Vec<T>>, budget: &mut Budget) {
             budget.spend((last.len() - keep) as u64);
             last.truncate(keep);
         }
-        lists.pop();
+        if let Some(emptied) = lists.pop() {
+            drop_elsewhere(emptied);
+        }
     }
+}
+
+/// Lets go of `v`, a large allocation on another thread where there is one (native): handing a
+/// hundred megabytes back to the system took milliseconds.
+pub(super) fn drop_elsewhere<T: Send + 'static>(v: T) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{Sender, channel};
+        static DROPPER: OnceLock<Option<Sender<Box<dyn Send>>>> = OnceLock::new();
+        let dropper = DROPPER.get_or_init(|| {
+            let (send, receive) = channel::<Box<dyn Send>>();
+            std::thread::Builder::new()
+                .name("locate64-drop".into())
+                .spawn(move || receive.into_iter().for_each(drop))
+                .ok()
+                .map(|_| send)
+        });
+        if let Some(dropper) = dropper {
+            let _ = dropper.send(Box::new(v));
+            return;
+        }
+    }
+    drop(v);
 }
 
 impl SearchWindow {
@@ -549,14 +604,25 @@ impl SearchWindow {
     }
 
     /// One slice of work: the order, then freeing; asks for another tick while work is left.
-    pub(super) fn work_slice(&mut self) {
-        self.rows_changed_by_work = false;
-        let clock = self.clock.clone();
-        let mut budget = Budget::new(clock.as_deref());
-        let settled = self.narrow_on(&mut budget) && self.settle_order(&mut budget);
+    /// A slice of the work on the rows: narrowing, then ordering. Whether they are done.
+    pub(super) fn rows_slice(&mut self, budget: &mut Budget) -> bool {
+        self.view_changed_by_work = false;
+        self.narrow_on(budget) && self.settle_order(budget)
+    }
+
+    /// The rest of the slice (after [`rows_slice`](Self::rows_slice), which says whether the
+    /// rows are done): the host's answers about paths, a carried Select all, the index of Hits
+    /// by path, the selection's facts, then letting go of what is discarded. Asks for a tick
+    /// while work is left.
+    pub(super) fn work_slice(&mut self, budget: &mut Budget, rows_done: bool) {
+        let settled = rows_done
+            && self.answered_paths(budget)
+            && self.carry_on(budget)
+            && self.index_on(budget)
+            && self.settle_facts(budget);
         if settled {
             let mut discarded = std::mem::take(&mut self.discarded);
-            discarded.free(&mut budget);
+            discarded.free(budget);
             self.discarded = discarded;
         }
         if (!settled || !self.discarded.is_empty()) && !self.work_scheduled {
@@ -650,7 +716,7 @@ impl SearchWindow {
             rows,
         };
         *self.row_order.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(narrowed));
-        self.rows_changed_by_work = true;
+        self.view_changed_by_work = true;
     }
 
     /// Shows a finished order. A merge moves the scroll position by the rows
@@ -671,6 +737,7 @@ impl SearchWindow {
         }
         // what the selection comes to counts the rows: new ones may be selected
         let selection_grows = !self.selection.keys.is_empty()
+            || !self.selection.carried.is_empty()
             || self.selection.all.as_ref().is_some_and(|all| {
                 all.lens
                     .iter()
@@ -680,7 +747,7 @@ impl SearchWindow {
         // new rows count as a batch's do: a few named Hits at once, many when the stream
         // ends (counting them is a pass over all the rows)
         let count_now = selection_grows
-            && (self.selection.keys.len() <= super::FEW_SELECTED
+            && (self.selection.named() <= super::FEW_SELECTED
                 || !self.sources.iter().any(|s| s.streaming));
         if made.resorted || count_now {
             self.selection_gen += 1;
@@ -690,7 +757,7 @@ impl SearchWindow {
         }
         // a linked Hit may have a row now
         self.link_checked_revision = None;
-        self.rows_changed_by_work = true;
+        self.view_changed_by_work = true;
         *self.row_order.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(made.order));
     }
 
@@ -717,16 +784,17 @@ impl SearchWindow {
         selected.or_else(|| (self.scroll_top < order.rows.len()).then_some(self.scroll_top))
     }
 
-    /// Whether the last event's slice of work changed the rows (an order or a narrowing was
-    /// finished). A host may skip drawing after a [`WorkTick`](super::SearchWindowEvent::WorkTick)
-    /// that did not: nothing else changes in one.
-    pub fn work_changed_rows(&self) -> bool {
-        self.rows_changed_by_work
+    /// Whether the last event's slice of work changed what the view shows (an order, a narrowing
+    /// or the selection's facts were finished). A host may skip drawing after a
+    /// [`WorkTick`](super::SearchWindowEvent::WorkTick) that did not: nothing else changes in one.
+    pub fn work_changed_view(&self) -> bool {
+        self.view_changed_by_work
     }
 
     /// Whether work is waiting for a [`WorkTick`](super::SearchWindowEvent::WorkTick).
     pub fn has_pending_work(&self) -> bool {
         self.order_job.is_some()
+            || self.facts_pending()
             || !self.narrowing.is_empty()
             || !self.discarded.is_empty()
             || self.row_order().key != self.order_key()

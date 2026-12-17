@@ -753,12 +753,20 @@ fn a_million_selected_hits_cost_no_more_per_scroll_or_batch_than_none() {
     }
     w.view_window();
     w.send(Ev::SelectAll);
+    assert!(w.view_window().rows.iter().all(|r| r.selected));
+    // what the selection comes to is made over work ticks
+    while w
+        .drain_commands()
+        .iter()
+        .any(|c| matches!(c, Cmd::ScheduleWork {}))
+    {
+        w.send(Ev::WorkTick);
+    }
     let v = w.view_window();
     assert_eq!(v.selection.count, 1_000_000);
-    assert!(v.rows.iter().all(|r| r.selected));
-    // finding the selected Hits is a walk over the rows, made twice for the selection (the path
-    // checks and the summary), not once per event
-    assert_eq!(w.work().picks_walked, 2_000_000);
+    // finding the selected Hits is one walk over the rows (the path checks and the summary
+    // together), not one per event
+    assert_eq!(w.work().picks_walked, 1_000_000);
     let before = w.work();
     for (n, top_row) in [0usize, 500_000, 999_000, 10, 2000].into_iter().enumerate() {
         w.send(Ev::ScrollPositionChanged {

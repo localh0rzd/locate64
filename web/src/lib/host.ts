@@ -184,8 +184,8 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   protected publish(event?: ModelEvent): void {
-    // a slice of work that left the rows as they were changed nothing to show
-    if (event === "WorkTick" && this.model.workChangedRows?.() === false) return;
+    // a slice of work that left the view as it was changed nothing to show
+    if (event === "WorkTick" && this.model.workChangedView?.() === false) return;
     this.deps.onView(this.view());
   }
 

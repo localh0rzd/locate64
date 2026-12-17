@@ -11,6 +11,9 @@ const CHUNK: usize = 4096;
 /// (`live`): the ones left out stay stored until the whole is let go.
 #[derive(Default)]
 pub(super) struct Hits {
+    /// The Hits it was made from, kept where they are (copying half a million
+    /// took tens of milliseconds); those added go to `chunks`.
+    first: Vec<Hit>,
     chunks: Vec<Vec<Hit>>,
     stored: usize,
     /// After narrowing: where each Hit is among those stored.
@@ -71,15 +74,22 @@ impl Hits {
 
     /// The chunks, to be freed a piece at a time.
     pub(super) fn into_chunks(self) -> Vec<Vec<Hit>> {
-        self.chunks
+        let mut chunks = self.chunks;
+        if !self.first.is_empty() {
+            chunks.insert(0, self.first);
+        }
+        chunks
     }
 }
 
 impl From<Vec<Hit>> for Hits {
-    fn from(hits: Vec<Hit>) -> Hits {
-        let mut held = Hits::default();
-        held.extend(hits);
-        held
+    fn from(first: Vec<Hit>) -> Hits {
+        Hits {
+            stored: first.len(),
+            first,
+            chunks: Vec::new(),
+            live: None,
+        }
     }
 }
 
@@ -88,7 +98,10 @@ impl std::ops::Index<usize> for Hits {
 
     fn index(&self, i: usize) -> &Hit {
         let slot = self.slot(i);
-        &self.chunks[slot / CHUNK][slot % CHUNK]
+        match slot.checked_sub(self.first.len()) {
+            None => &self.first[slot],
+            Some(slot) => &self.chunks[slot / CHUNK][slot % CHUNK],
+        }
     }
 }
 

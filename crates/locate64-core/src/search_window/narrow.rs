@@ -193,8 +193,6 @@ impl SearchWindow {
         }
         for (pos, filter) in filters.into_iter().enumerate() {
             let Some(filter) = filter else { continue };
-            // Select all names Hits by index, which the filter shifts
-            self.materialize_source(pos);
             let state = &mut self.sources[pos];
             state.narrow.held = Some(current.clone());
             state.narrow.narrowed_in = Some(self.generation);
@@ -271,6 +269,12 @@ impl SearchWindow {
         let mut now = vec![u32::MAX; self.sources[pos].hits.len()];
         for (new, &old) in pass.kept.iter().enumerate() {
             now[old as usize] = new as u32;
+        }
+        // Select all names Hits by index: those kept of the first `n` are the first now
+        if let Some(all) = &mut self.selection.all
+            && let Some(n) = all.lens.get_mut(pos)
+        {
+            *n = pass.kept.partition_point(|&i| (i as usize) < *n);
         }
         let state = &mut self.sources[pos];
         state.hits.keep_only(&pass.kept);

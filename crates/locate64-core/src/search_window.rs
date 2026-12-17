@@ -4,6 +4,7 @@
 //! [`SearchWindowCommand`]s to execute. Time only enters as events.
 
 mod chips;
+mod facts;
 mod hits;
 mod narrow;
 mod order;
@@ -24,13 +25,14 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub use crate::remap::RemapRule;
 pub use crate::update_control::{ProgressReport, UpdateOutcome, UpdateRowView};
 pub use crate::update_progress::{UpdatePhase, UpdateProgress};
 pub use chips::{Chip, ChipState, ChipView};
+use facts::{Carry, Facts, FactsJob, Known};
 use hits::Hits;
 use narrow::NarrowState;
 use order::{Discarded, OrderJob, RowOrder};
@@ -549,11 +551,17 @@ type Pick = (u32, u32);
 
 /// The selected Hits: the ones named, and after Select all every Hit the checked Sources held
 /// then (no key per Hit, so a million Hits are selected at once). Where a Source's Hits are replaced
-/// or cleared its share is turned into keys first (`materialize_source`): indexes mean other Hits then.
+/// or cleared its share is carried on by the Hits' path hashes (`carry_source`): indexes mean other
+/// Hits then.
 #[derive(Default)]
 struct SelectedSet {
+    /// Tells this selection from those before it (a carry under way belongs to one).
+    serial: u64,
     keys: HashSet<HitKey>,
     all: Option<AllSelected>,
+    /// Per Source, the Published paths' hashes of Hits a Select all held before their Source's
+    /// Hits were replaced: such Hits are selected where they come back.
+    carried: HashMap<SourceId, HashSet<u64>>,
 }
 
 /// Select all: Hit `i` of the Source at `pos` is selected while `i < lens[pos]`, unless in `except`.
@@ -563,15 +571,27 @@ struct AllSelected {
 }
 
 impl SelectedSet {
-    fn only(key: HitKey) -> SelectedSet {
+    fn new(keys: HashSet<HitKey>, all: Option<AllSelected>) -> SelectedSet {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         SelectedSet {
-            keys: HashSet::from([key]),
-            all: None,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            keys,
+            all,
+            carried: HashMap::new(),
         }
     }
 
+    fn only(key: HitKey) -> SelectedSet {
+        SelectedSet::new(HashSet::from([key]), None)
+    }
+
     fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.all.is_none()
+        self.keys.is_empty() && self.all.is_none() && self.carried.is_empty()
+    }
+
+    /// How many Hits are named, by key or carried.
+    fn named(&self) -> usize {
+        self.keys.len() + self.carried.values().map(HashSet::len).sum::<usize>()
     }
 
     fn covers(&self, pos: usize, i: usize) -> bool {
@@ -601,6 +621,31 @@ struct HitIndex {
     epoch: u64,
     /// Per Source position: how many Hits are indexed, and the first Hit of each path hash.
     sources: Vec<(usize, HashMap<u64, u32>)>,
+}
+
+/// [`SearchWindow::pick_path`] under `remap_rules` (Remap rules per Server).
+fn path_with<'a>(
+    remap_rules: &'a HashMap<String, Vec<RemapRule>>,
+    state: &'a SourceState,
+    hit: &'a Hit,
+) -> (Cow<'a, str>, bool) {
+    let rules = match (&state.source.server, state.source.kind) {
+        (Some(server), SourceKind::Server) => remap_rules.get(&server_key(server)),
+        _ => None,
+    };
+    match rules {
+        None => (
+            Cow::Borrowed(hit.published_path()),
+            state.source.kind == SourceKind::Local,
+        ),
+        Some(rules) => {
+            let (path, prefix) = remap_path(rules, hit.published_path());
+            (
+                Cow::Owned(path),
+                state.source.kind == SourceKind::Local || prefix.is_some(),
+            )
+        }
+    }
 }
 
 fn path_hash(path: &str) -> u64 {
@@ -2365,12 +2410,18 @@ pub struct SearchWindow {
     selection: SelectedSet,
     /// Bumped by every event that can change the selection or what its actions say.
     selection_gen: u64,
-    /// What the selection comes to (its summary and Actions) as of `selection_gen`.
-    selection_facts: Mutex<Option<(u64, Selection, Vec<ActionItem>)>>,
+    /// What the selection comes to (its summary and Actions), made a slice at a time.
+    facts: Facts,
+    /// The walk of the selection under way, if one is.
+    facts_job: Option<FactsJob>,
+    /// The selected paths are to be asked about (native): the next walk does.
+    facts_check: bool,
+    /// Select alls carried into new searches, a slice at a time.
+    carrying: Vec<Carry>,
     /// The Hit a Shift-click range starts from.
     range_anchor: Option<HitKey>,
     /// What the host said about local paths of selected Hits (native).
-    existence: HashMap<String, Existence>,
+    known: Known,
     /// Number of the next batch of path checks.
     next_check_batch: u64,
     /// Bumped wherever the held Hits change.
@@ -2392,8 +2443,8 @@ pub struct SearchWindow {
     clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// A slice of work in this event finished an order that changes what the selection comes to.
     order_changed_selection: bool,
-    /// The last event's slice of work changed the rows.
-    rows_changed_by_work: bool,
+    /// The last event's slice of work changed what the view shows.
+    view_changed_by_work: bool,
     /// Finds the Hit of a [`HitKey`].
     hit_index: std::sync::Mutex<HitIndex>,
     work: WorkCounters,
@@ -2648,9 +2699,12 @@ impl SearchWindow {
             query_zone,
             selection: SelectedSet::default(),
             selection_gen: 0,
-            selection_facts: Mutex::new(None),
+            facts: Facts::default(),
+            facts_job: None,
+            facts_check: false,
+            carrying: Vec::new(),
             range_anchor: None,
-            existence: HashMap::new(),
+            known: Known::default(),
             next_check_batch: 0,
             hits_revision: 0,
             order_epoch: 0,
@@ -2661,7 +2715,7 @@ impl SearchWindow {
             work_scheduled: false,
             clock: None,
             order_changed_selection: false,
-            rows_changed_by_work: false,
+            view_changed_by_work: false,
             hit_index: std::sync::Mutex::new(HitIndex::default()),
             work: WorkCounters::default(),
             history: Vec::new(),
@@ -2779,23 +2833,28 @@ impl SearchWindow {
         // replaced it, or by a link) makes it count again: the selection comes to more.
         let batch_has_selected = match &event {
             E::StreamBatchReceived { source, hits, .. } => {
-                !self.selection.keys.is_empty()
+                let carried = self.selection.carried.get(source);
+                (!self.selection.keys.is_empty() || carried.is_some())
                     && hits.iter().any(|h| {
-                        self.selection
-                            .keys
-                            .contains(&HitKey::new(source.clone(), h.published_path()))
+                        carried.is_some_and(|c| c.contains(&path_hash(h.published_path())))
+                            || self
+                                .selection
+                                .keys
+                                .contains(&HitKey::new(source.clone(), h.published_path()))
                     })
             }
             _ => false,
         };
-        // (a large named selection is counted when the stream ends: looking at it costs a pass)
-        let batch_selected = batch_has_selected && self.selection.keys.len() <= FEW_SELECTED;
+        // (a large named selection is counted when the stream ends: each count is a walk)
+        let batch_selected = batch_has_selected && self.selection.named() <= FEW_SELECTED;
         if batch_has_selected && !batch_selected {
             self.existence_owed = true;
         }
         self.handle(event);
-        // every event does a slice of the work left; a tick asks for the next
-        self.work_slice();
+        // every event does a slice of the work left (a tick asks for the next): the rows first
+        let clock = self.clock.clone();
+        let mut budget = order::Budget::new(clock.as_deref());
+        let rows_made = self.rows_slice(&mut budget);
         self.settle_hit_link();
         let stream_ended = self.existence_owed && !self.sources.iter().any(|s| s.streaming);
         if stream_ended {
@@ -2831,7 +2890,8 @@ impl SearchWindow {
             || self.order_changed_selection;
         // Confirmed paths are only good for the search they were found in.
         if self.hits_generation != adopted {
-            self.existence.clear();
+            let known = self.known.take();
+            self.discarded.let_go(known);
             refresh = true;
         }
         if self.hits_revision != revision && !appends_only {
@@ -2847,6 +2907,8 @@ impl SearchWindow {
         if refresh {
             self.refresh_existence(selection_event);
         }
+        // then what the selection comes to
+        self.work_slice(&mut budget, rows_made);
     }
 
     /// The Database the remembered view settings belong to: the only checked
@@ -3059,9 +3121,9 @@ impl SearchWindow {
             SearchWindowEvent::SelectAll => {
                 self.context_menu_open = false;
                 self.selection_touched = true;
-                self.selection = SelectedSet {
-                    keys: HashSet::new(),
-                    all: Some(AllSelected {
+                self.selection = SelectedSet::new(
+                    HashSet::new(),
+                    Some(AllSelected {
                         lens: self
                             .sources
                             .iter()
@@ -3069,7 +3131,7 @@ impl SearchWindow {
                             .collect(),
                         except: HashSet::new(),
                     }),
-                };
+                );
             }
             SearchWindowEvent::ContextMenuRequested { hit } => {
                 if self.row_position(&self.row_order(), &hit).is_none() {
@@ -3115,28 +3177,8 @@ impl SearchWindow {
                 // Only paths still requested in this very batch are touched.
                 // The early return also keeps a stale answer from consuming
                 // `pending_shell_menu`.
-                if !self
-                    .existence
-                    .values()
-                    .any(|e| *e == Existence::Requested(batch))
-                {
-                    return;
-                }
-                for (path, state) in results {
-                    if let Some(e) = self.existence.get_mut(&path)
-                        && *e == Existence::Requested(batch)
-                    {
-                        *e = Existence::Answered(state);
-                    }
-                }
-                for e in self.existence.values_mut() {
-                    if *e == Existence::Requested(batch) {
-                        *e = Existence::Answered(PathState::Unreachable);
-                    }
-                }
-                if std::mem::take(&mut self.pending_shell_menu) {
-                    self.show_shell_menu_or_ours();
-                }
+                // (the answers are applied a slice at a time: `answered_paths`)
+                self.known.receive(batch, results);
             }
             SearchWindowEvent::ContentPermissionChanged(held) => {
                 self.platform.content_permission = held;
@@ -3212,7 +3254,7 @@ impl SearchWindow {
                     self.sources[pos].local_in_flight = false;
                 }
                 if self.is_start_panel() {
-                    self.materialize_all_sources();
+                    self.carry_all_sources();
                     for pos in 0..self.sources.len() {
                         let old = self.sources[pos].clear_result();
                         self.discard(old);
@@ -3267,7 +3309,7 @@ impl SearchWindow {
                 };
                 self.hits_revision += 1;
                 if offset == 0 {
-                    self.materialize_source(pos);
+                    self.carry_source(pos);
                     self.new_epoch();
                 }
                 let state = &mut self.sources[pos];
@@ -3297,7 +3339,7 @@ impl SearchWindow {
                 if self.sources[pos].in_flight_generation != Some(generation) {
                     return;
                 }
-                self.materialize_source(pos);
+                self.carry_source(pos);
                 self.hits_replaced();
                 let old = self.sources[pos].clear_result();
                 self.discard(old);
@@ -3408,7 +3450,7 @@ impl SearchWindow {
                     state.narrow.forget();
                     state.health = SourceHealth::Unreachable;
                     if state.falls_back_to_synced() {
-                        self.materialize_source(pos);
+                        self.carry_source(pos);
                         let old = self.sources[pos].clear_result();
                         self.discard(old);
                         self.hits_replaced();
@@ -3721,7 +3763,7 @@ impl SearchWindow {
                     && let Some(pos) = self.accept_result(generation, &source)
                 {
                     self.note_hits(!hits.is_empty());
-                    self.materialize_source(pos);
+                    self.carry_source(pos);
                     self.hits_replaced();
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
@@ -3765,33 +3807,9 @@ impl SearchWindow {
         self.order_epoch += 1;
     }
 
-    /// Turns the Source's share of a Select all (its Hits not left out) into keys and takes it out of
-    /// the Select all. Called before the Source's Hits are replaced or cleared: Select all names Hits
-    /// by index, and the indexes mean other Hits then. Costs a key per Hit selected that way.
-    fn materialize_source(&mut self, pos: usize) {
-        let Some(all) = &mut self.selection.all else {
-            return;
-        };
-        let n = all.lens.get(pos).copied().unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        all.lens[pos] = 0;
-        let state = &self.sources[pos];
-        for hit in state.hits.iter().take(n) {
-            let key = HitKey::new(state.source.id.clone(), hit.published_path());
-            if !all.except.contains(&key) {
-                self.selection.keys.insert(key);
-            }
-        }
-        if all.lens.iter().all(|&n| n == 0) {
-            self.selection.all = None;
-        }
-    }
-
-    fn materialize_all_sources(&mut self) {
+    fn carry_all_sources(&mut self) {
         for pos in 0..self.sources.len() {
-            self.materialize_source(pos);
+            self.carry_source(pos);
         }
     }
 
@@ -3870,7 +3888,7 @@ impl SearchWindow {
         if sel.is_empty() {
             return Vec::new();
         }
-        if sel.all.is_none() && sel.keys.len() <= FEW_SELECTED {
+        if sel.all.is_none() && sel.carried.is_empty() && sel.keys.len() <= FEW_SELECTED {
             count(&self.work.picks_walked, sel.keys.len());
             let mut at: Vec<usize> = sel
                 .keys
@@ -3902,7 +3920,7 @@ impl SearchWindow {
                 if sel.covers(pick.0 as usize, pick.1 as usize) {
                     !except.contains(&pick)
                 } else {
-                    named.contains(&pick)
+                    named.contains(&pick) || self.carried_has(pick.0 as usize, pick.1 as usize)
                 }
             })
             .collect()
@@ -3967,23 +3985,7 @@ impl SearchWindow {
     /// The path of a Hit as the host opens it (the Published path where no Remap rule applies),
     /// and whether the host can reach it.
     fn pick_path<'a>(&'a self, state: &'a SourceState, hit: &'a Hit) -> (Cow<'a, str>, bool) {
-        let rules = match (&state.source.server, state.source.kind) {
-            (Some(server), SourceKind::Server) => self.remap_rules.get(&server_key(server)),
-            _ => None,
-        };
-        match rules {
-            None => (
-                Cow::Borrowed(hit.published_path()),
-                state.source.kind == SourceKind::Local,
-            ),
-            Some(rules) => {
-                let (path, prefix) = remap_path(rules, hit.published_path());
-                (
-                    Cow::Owned(path),
-                    state.source.kind == SourceKind::Local || prefix.is_some(),
-                )
-            }
-        }
+        path_with(&self.remap_rules, state, hit)
     }
 
     /// The selected rows' action targets, with whether each is reachable.
@@ -4169,10 +4171,10 @@ impl SearchWindow {
                 match anchor {
                     Some(anchor) => {
                         let (lo, hi) = (anchor.min(clicked), anchor.max(clicked));
-                        self.selection = SelectedSet {
-                            keys: (lo..=hi).map(|at| self.row_key(&order, at)).collect(),
-                            all: None,
-                        };
+                        self.selection = SelectedSet::new(
+                            (lo..=hi).map(|at| self.row_key(&order, at)).collect(),
+                            None,
+                        );
                     }
                     None => {
                         self.selection = SelectedSet::only(hit.clone());
@@ -4226,6 +4228,7 @@ impl SearchWindow {
         if before != after {
             self.selection_gen += 1;
         }
+        self.prune_carried();
     }
 
     /// Whether the Hit `key` names is in a checked Source (so it has a row).
@@ -4243,14 +4246,14 @@ impl SearchWindow {
         let covered = sel.covers(pos, i);
         let named = !sel.keys.is_empty() || sel.all.as_ref().is_some_and(|a| !a.except.is_empty());
         if !named {
-            return covered;
+            return covered || self.carried_has(pos, i);
         }
         let state = &self.sources[pos];
         let key = HitKey::new(state.source.id.clone(), state.hits[i].published_path());
         if covered {
             !sel.all.as_ref().is_some_and(|a| a.except.contains(&key))
         } else {
-            sel.keys.contains(&key)
+            sel.keys.contains(&key) || self.carried_has(pos, i)
         }
     }
 
@@ -4258,7 +4261,14 @@ impl SearchWindow {
     fn is_selected(&self, key: &HitKey) -> bool {
         match self.find_hit(key) {
             Some((pos, i)) => self.is_selected_hit(pos, i),
-            None => self.selection.keys.contains(key),
+            None => {
+                self.selection.keys.contains(key)
+                    || self
+                        .selection
+                        .carried
+                        .get(&key.source)
+                        .is_some_and(|c| c.contains(&path_hash(&key.published_path)))
+            }
         }
     }
 
@@ -4275,6 +4285,9 @@ impl SearchWindow {
             }
             (true, false) => {
                 self.selection.keys.remove(key);
+                if let Some(carried) = self.selection.carried.get_mut(&key.source) {
+                    carried.remove(&path_hash(&key.published_path));
+                }
             }
             (false, true) => {
                 if let Some(all) = &mut self.selection.all {
@@ -4291,223 +4304,30 @@ impl SearchWindow {
     /// requested, missing or unreachable), so the User can fix the file and
     /// try again.
     fn forget_missing_paths(&mut self) {
-        self.existence
-            .retain(|_, e| *e == Existence::Answered(PathState::Exists));
+        self.known.retain_exists();
     }
 
-    /// Asks the host, in one batch, about the local paths of the selected
-    /// Hits it has not answered yet (native only; the web cannot open local
-    /// files), and forgets answers for paths no longer selected. The host
-    /// may cache briefly; the model keeps answers only for the current
-    /// search and selection.
+    /// Asks the host about the local paths of the selected Hits it has not answered yet (native
+    /// only; the web cannot open local files), and forgets answers for paths no longer selected:
+    /// the next walk of the selection does (`facts`), a slice at a time. The host may cache
+    /// briefly; the model keeps answers only for the current search and selection.
     fn refresh_existence(&mut self, selection_event: bool) {
         if selection_event {
             self.forget_missing_paths();
         }
-        if self.platform.web {
-            return;
-        }
-        let order = self.row_order();
-        let picks = self.selected_picks(&order);
-        let selected: Vec<(String, bool)> = picks
-            .iter()
-            .map(|&p| {
-                let (state, hit) = self.pick(p);
-                let (path, reachable) = self.pick_path(state, hit);
-                (path.into_owned(), reachable)
-            })
-            .collect();
-        if !self.existence.is_empty() {
-            let paths: HashSet<&str> = selected.iter().map(|(p, _)| p.as_str()).collect();
-            self.existence.retain(|p, _| paths.contains(p.as_str()));
-        }
-        let batch = self.next_check_batch;
-        let mut asking = Vec::new();
-        for (path, reachable) in selected {
-            if reachable && !self.existence.contains_key(&path) {
-                self.existence
-                    .insert(path.clone(), Existence::Requested(batch));
-                asking.push(path);
-            }
-        }
-        if !asking.is_empty() {
-            self.next_check_batch += 1;
-            self.commands.push(SearchWindowCommand::CheckPathsExist {
-                batch,
-                paths: asking,
-            });
+        if !self.platform.web {
+            self.facts_check = true;
         }
     }
 
-    /// Why file actions (and dragging out) cannot run on the selection, if
-    /// they cannot: unmapped, missing, unreachable or not yet checked paths.
-    /// `targets` are the selected Hits' (published path, path, reachable).
-    fn file_reason<'a>(
-        &self,
-        targets: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>, bool)>,
-    ) -> Option<Message> {
-        // The first of each kind, one pass: unmapped beats missing beats unreachable beats
-        // not yet checked.
-        let (mut unmapped, mut missing, mut unreachable, mut unchecked) = (None, None, None, false);
-        for (published, path, reachable) in targets {
-            if !reachable {
-                unmapped = Some(published.into_owned());
-                break;
-            }
-            match self.existence.get(&*path) {
-                Some(Existence::Answered(PathState::Exists)) => {}
-                Some(Existence::Answered(PathState::Missing)) => {
-                    missing.get_or_insert_with(|| path.into_owned());
-                }
-                Some(Existence::Answered(PathState::Unreachable)) => {
-                    unreachable.get_or_insert_with(|| path.into_owned());
-                }
-                _ => unchecked = true,
-            }
-        }
-        let reason =
-            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
-        if let Some(published) = unmapped {
-            return reason(
-                "action-disabled-no-remap",
-                vec![("path", MessageArg::Text(published))],
-            );
-        }
-        for (path, id) in [
-            (missing, "action-disabled-path-missing"),
-            (unreachable, "action-disabled-path-unreachable"),
-        ] {
-            if let Some(path) = path {
-                return reason(id, vec![("path", MessageArg::Text(path))]);
-            }
-        }
-        unchecked.then(|| Message {
-            id: "action-checking-path",
-            args: vec![],
-        })
-    }
-
-    /// `file_reason` for the selected `picks`.
+    /// Why file actions (and dragging out) cannot run on the selected `picks`, if they cannot:
+    /// unmapped, missing, unreachable or not yet checked paths.
     fn file_reason_of(&self, picks: &[Pick]) -> Option<Message> {
-        self.file_reason(picks.iter().map(|&p| {
-            let (state, hit) = self.pick(p);
-            let (path, reachable) = self.pick_path(state, hit);
-            (Cow::Borrowed(hit.published_path()), path, reachable)
-        }))
+        self.tally_of(picks).file_reason()
     }
 
     fn action_items(&self, picks: &[Pick]) -> Vec<ActionItem> {
-        if picks.is_empty() {
-            return Vec::new();
-        }
-        let disabled =
-            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
-        let file_reason = || self.file_reason_of(picks);
-        let kinds: &[Action] = if self.platform.web {
-            &[Action::CopyPath, Action::Download, Action::CopyLink]
-        } else {
-            &[
-                Action::Open,
-                Action::OpenFolder,
-                Action::CopyPath,
-                Action::OpenWith,
-                Action::CopyAsFile,
-            ]
-        };
-        let shell_menu =
-            (!self.platform.web && self.platform.can_shell_menu).then_some(Action::ExplorerMenu);
-        let state_of = |p: &Pick| self.pick(*p).0;
-        let copy_hit_link = (!self.platform.web
-            && picks
-                .iter()
-                .all(|p| state_of(p).source.kind == SourceKind::Server))
-        .then_some(Action::CopyLink);
-        // Open: exactly one selected Hit has the link; Copy: every one has it.
-        let link_actions = |link: fn(&Hit) -> Option<&str>, open, copy| {
-            let has = |p: &Pick| link(self.pick(*p).1).is_some();
-            (
-                (picks.len() == 1 && has(&picks[0])).then_some(open),
-                picks.iter().all(has).then_some(copy),
-            )
-        };
-        let (open_web_link, copy_web_link) =
-            link_actions(Hit::web_link, Action::OpenWebLink, Action::CopyWebLink);
-        let (open_web_folder_link, copy_web_folder_link) = link_actions(
-            Hit::web_folder_link,
-            Action::OpenWebFolderLink,
-            Action::CopyWebFolderLink,
-        );
-        let add_web_link = match picks {
-            [p] => {
-                let (state, hit) = self.pick(*p);
-                (hit.kind() == crate::EntryKind::Dir
-                    && state.source.kind == SourceKind::Server
-                    && !state.source.guest)
-                    .then_some(Action::AddWebLink)
-            }
-            _ => None,
-        };
-        kinds
-            .iter()
-            .copied()
-            .chain(copy_hit_link)
-            .chain(open_web_link)
-            .chain(copy_web_link)
-            .chain(open_web_folder_link)
-            .chain(copy_web_folder_link)
-            .chain(add_web_link)
-            .chain(shell_menu)
-            .map(|action| {
-                let disabled_reason = match action {
-                    Action::CopyAsFile if !self.platform.can_copy_files => {
-                        disabled("action-disabled-unsupported", vec![])
-                    }
-                    Action::Open | Action::OpenFolder | Action::OpenWith | Action::CopyAsFile => {
-                        file_reason()
-                    }
-                    Action::ExplorerMenu => {
-                        // Core's same-folder test (by path text) is stricter than the
-                        // platform's, which is the real guard (it refuses a subset).
-                        let folder = |path: &str| {
-                            let end = path.rfind(['/', '\\']).unwrap_or(0);
-                            path[..end].to_string()
-                        };
-                        let path_of = |p: &Pick| {
-                            let (state, hit) = self.pick(*p);
-                            self.pick_path(state, hit).0.into_owned()
-                        };
-                        let first = folder(&path_of(&picks[0]));
-                        let first_lower = first.to_lowercase();
-                        picks
-                            .iter()
-                            .any(|p| {
-                                let folder = folder(&path_of(p));
-                                folder != first && folder.to_lowercase() != first_lower
-                            })
-                            .then(|| Message {
-                                id: "action-disabled-several-folders",
-                                args: vec![],
-                            })
-                            .or_else(file_reason)
-                    }
-                    Action::Download
-                        if !self.platform.content_permission
-                            || picks.iter().any(|p| {
-                                let (state, hit) = self.pick(*p);
-                                !self.content_allowed(&state.source, hit)
-                            }) =>
-                    {
-                        disabled("action-disabled-no-content-permission", vec![])
-                    }
-                    _ => None,
-                };
-                ActionItem {
-                    action,
-                    enabled: disabled_reason.is_none(),
-                    disabled_reason,
-                }
-            })
-            .collect()
+        self.actions_of(&self.tally_of(picks))
     }
 
     /// Shift+right-click on the selection: the OS menu now when every path is
@@ -4650,29 +4470,10 @@ impl SearchWindow {
         self.platform.language
     }
 
-    /// What the selection comes to: the status bar's count and size, and the Actions. Kept until
-    /// an event that can change them, so a million selected Hits cost nothing per scroll or batch.
-    fn selection_facts(&self, order: &RowOrder) -> (Selection, Vec<ActionItem>) {
-        let mut cache = self
-            .selection_facts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((gen_, selection, actions)) = cache.as_ref()
-            && *gen_ == self.selection_gen
-        {
-            return (selection.clone(), actions.clone());
-        }
-        let picks = self.selected_picks(order);
-        let selection = Selection {
-            count: picks.len() as u64,
-            total_size: picks
-                .iter()
-                .map(|&p| self.pick(p).1.display_size().unwrap_or(0))
-                .sum(),
-        };
-        let actions = self.action_items(&picks);
-        *cache = Some((self.selection_gen, selection.clone(), actions.clone()));
-        (selection, actions)
+    /// What the selection comes to: the status bar's count and size, and the Actions, as last
+    /// made (`facts`): a million selected Hits cost nothing per scroll or batch.
+    fn selection_facts(&self) -> (Selection, Vec<ActionItem>) {
+        (self.facts.selection.clone(), self.facts.actions.clone())
     }
 
     /// The current view state, with every row.
@@ -4696,7 +4497,7 @@ impl SearchWindow {
         let start = self.is_start_panel();
         let order = self.row_order();
         let rows_len = order.rows.len();
-        let (selection, actions) = self.selection_facts(&order);
+        let (selection, actions) = self.selection_facts();
         let scroll_top = self.scroll_top.min(rows_len.saturating_sub(1));
         let window = match margin {
             None => 0..rows_len,
@@ -5186,8 +4987,10 @@ impl SearchWindow {
         self.key_action(key, modifiers, false).is_some()
     }
 
+    /// Whether `action` is enabled, as the selection's facts say (none while they are made).
     fn web_link_key_ready(&self, action: Action) -> bool {
-        self.action_enabled(&self.selected_picks(&self.row_order()), action)
+        self.made_facts()
+            .is_some_and(|f| f.actions.iter().any(|i| i.action == action && i.enabled))
     }
 
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).
@@ -5910,7 +5713,7 @@ impl SearchWindow {
         if self.hits_generation != Some(generation) {
             for pos in 0..self.sources.len() {
                 if self.sources[pos].narrow.narrowed_in != Some(generation) {
-                    self.materialize_source(pos);
+                    self.carry_source(pos);
                     let old = self.sources[pos].clear_result();
                     self.discard(old);
                 }
@@ -5978,7 +5781,7 @@ impl SearchWindow {
         state.refresh_pending = false;
         state.narrow.forget();
         if clear_hits {
-            self.materialize_source(pos);
+            self.carry_source(pos);
             let old = self.sources[pos].clear_result();
             self.discard(old);
             self.hits_replaced();

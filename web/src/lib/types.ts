@@ -306,8 +306,8 @@ export interface Model {
   view(): string;
   /** Whether the model acts on the key of this `KeyPressed` or `KeyPressedOutsideQueryField` event now. */
   claims_key(eventJson: string): boolean;
-  /** Whether the last event's slice of work changed the rows (after a `WorkTick` that did not, the view is as it was). */
-  workChangedRows?(): boolean;
+  /** Whether the last event's slice of work changed what the view shows (after a `WorkTick` that did not, the view is as it was). */
+  workChangedView?(): boolean;
 }
 
 export interface PlatformJson {
