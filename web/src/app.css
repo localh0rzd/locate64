@@ -120,11 +120,15 @@ input::-ms-reveal { display: none; }
 .chip-notice { color: var(--warn); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .toolbar { display: flex; gap: 8px; align-items: center; height: var(--toolbar-h); flex: none; padding: 0 16px; }
 .pane-toggle { flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-height: 36px; }
-.segmented { display: inline-flex; flex: none; }
+.segmented { display: inline-flex; flex: none; isolation: isolate; }
 .segmented button { border-radius: 0; min-height: 36px; }
 .segmented button:first-child { border-radius: 6px 0 0 6px; }
 .segmented button:last-child { border-radius: 0 6px 6px 0; }
 .segmented button + button { margin-left: -1px; }
+/* neighbours share one border; the pressed, hovered or focused one is drawn over both, so all four of its edges show */
+.segmented button { position: relative; }
+.segmented button[aria-pressed="true"] { z-index: 1; }
+.segmented button:hover, .segmented button:focus-visible { z-index: 2; }
 .body { display: flex; flex: 1; min-height: 0; border-top: 1px solid var(--line); }
 .sidebar { width: 240px; flex: none; padding: 12px; border-right: 1px solid var(--line); overflow: auto; background: var(--panel); }
 .sidebar h2, .start-panel h2 { font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); margin: 12px 0 6px; }
