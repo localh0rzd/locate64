@@ -149,6 +149,51 @@ fn the_window_state_follows_the_focused_hit_and_the_viewer() {
     assert_eq!(w.view().window_state, "q=a&hit=media:/srv/a%20b.png");
 }
 
+#[test]
+fn viewer_one_is_not_written_beside_a_hit_the_viewer_cannot_show() {
+    let mut w = window();
+    w.send(Ev::QueryChanged("a".to_string()));
+    let cmds = started(&mut w);
+    answer(&mut w, generation_of(&cmds), &["/srv/a.png", "/srv/b.txt"]);
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(media(), "/srv/a.png"),
+        modifier: ClickModifier::Plain,
+    });
+    w.send(Ev::ViewerOpened);
+    assert_eq!(w.view().window_state, "q=a&hit=media:/srv/a.png&viewer=1");
+    // the Viewer seeks past a Hit it cannot show
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(media(), "/srv/b.txt"),
+        modifier: ClickModifier::Plain,
+    });
+    assert_eq!(w.view().window_state, "q=a&hit=media:/srv/b.txt");
+}
+
+#[test]
+fn viewer_one_of_a_restored_hit_is_not_paired_with_another_hit_the_user_clicked() {
+    let mut w = window();
+    let cmds = restore(&mut w, "q=a&src=media&hit=media:/srv/later.png&viewer=1");
+    let generation = generation_of(&cmds);
+    // an answer without the awaited Hit, the search not finished yet
+    let hits = index_of([file("/srv/other.txt", 1, 1)]).search(&Query::parse("regex:/").unwrap());
+    w.send(Ev::ServerPageReceived {
+        generation,
+        source: media(),
+        offset: 0,
+        total: hits.len() as u64,
+        hits,
+        capped: false,
+    });
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(media(), "/srv/other.txt"),
+        modifier: ClickModifier::Plain,
+    });
+    assert_eq!(
+        w.view().window_state,
+        "q=a&src=media&hit=media:/srv/other.txt"
+    );
+}
+
 // ---- restoring ----
 
 #[test]
@@ -368,6 +413,31 @@ fn restored_settings_win_over_the_load_still_pending_from_opened() {
     });
     cmds.extend(w.drain_commands());
     assert_eq!(w.view().view_mode, ViewMode::Thumbnails);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::PersistViewSettings { .. })),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn restored_settings_win_over_every_databases_stored_answer_even_a_late_one() {
+    let mut w = window();
+    w.drain_commands();
+    w.send(Ev::WindowStateRestored {
+        state: "q=a&src=media,docs&view=thumbs&ts=200".to_string(),
+    });
+    let mut cmds = w.drain_commands();
+    for database in ["media", "docs"] {
+        w.send(Ev::ViewSettingsLoaded {
+            database: SourceId::new(database),
+            settings: Some(stored_list_view()),
+        });
+        cmds.extend(w.drain_commands());
+        assert_eq!(w.view().view_mode, ViewMode::Thumbnails, "{database}");
+    }
+    assert_eq!(w.view().thumbnail_size, Some(200));
     assert!(
         !cmds
             .iter()

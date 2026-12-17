@@ -20,6 +20,7 @@ use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key, hit_f
 use crate::server_token::normalise_server_url;
 use crate::update_control::{UpdateAccess, UpdateControl};
 pub use crate::viewer::Viewer;
+use crate::window_state::WindowState;
 use crate::zone::QueryZone;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -2538,10 +2539,8 @@ pub struct SearchWindow {
     source_gone: Option<Message>,
     /// The names that message is about: a Database that comes back leaves it.
     source_gone_names: Vec<String>,
-    /// A followed Hit link: the Hit to select and preview once it arrives.
-    link_target: Option<HitKey>,
-    /// The `hits_revision` the shown rows were last searched for `link_target` at.
-    link_checked_revision: Option<u64>,
+    /// The Hit a followed link or a restored Window state waits for.
+    awaited: Option<AwaitedHit>,
     /// The Query a followed link put in the field, until it is changed or the message dismissed.
     link_query: Option<String>,
     /// The Sources that were checked before a followed link narrowed them to
@@ -2551,8 +2550,6 @@ pub struct SearchWindow {
     hit_link_gone: bool,
     /// See `ViewState::viewer_open`.
     viewer_open: bool,
-    /// Where the Hit `link_target` waits for came from.
-    awaited_hit: AwaitedHit,
     /// The view settings a restored Window state holds: they win over the
     /// answer to the pending load of the Database's stored ones.
     restored_settings: Option<ViewSettings>,
@@ -2589,16 +2586,25 @@ impl ColumnOp {
     }
 }
 
-/// Where the Hit a window waits for (`SearchWindow::link_target`) came from.
+/// The Hit a window waits to see among its rows.
+#[derive(Clone, Debug)]
+struct AwaitedHit {
+    key: HitKey,
+    kind: AwaitedKind,
+    /// The `hits_revision` the shown rows were last searched for `key` at.
+    checked_revision: Option<u64>,
+}
+
+/// Where an awaited Hit came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AwaitedHit {
+enum AwaitedKind {
     /// A followed Hit link: the Preview opens, and a Hit that does not
     /// arrive is reported.
     Link,
     /// A restored Window state: the restored Preview state stands, nothing is
-    /// said about a Hit that does not arrive, and `viewer` asks for the
+    /// said about a Hit that does not arrive, and `viewer_open` asks for the
     /// Viewer once the Hit is focused.
-    Restored { viewer: bool },
+    Restored { viewer_open: bool },
 }
 
 /// The user's changes during a pending load: for each setting, its latest
@@ -2794,13 +2800,11 @@ impl SearchWindow {
             preview_start_closed: false,
             source_gone: None,
             source_gone_names: Vec::new(),
-            link_target: None,
+            awaited: None,
             link_query: None,
-            link_checked_revision: None,
             link_unchecked: Vec::new(),
             hit_link_gone: false,
             viewer_open: false,
-            awaited_hit: AwaitedHit::Link,
             restored_settings: None,
             link_preview: false,
             saved_search_notice: None,
@@ -2906,7 +2910,7 @@ impl SearchWindow {
         let clock = self.clock.clone();
         let mut budget = order::Budget::new(clock.as_deref());
         let rows_made = self.rows_slice(&mut budget);
-        self.settle_hit_link();
+        self.settle_awaited_hit();
         self.settle_viewer();
         let stream_ended = self.existence_owed && !self.sources.iter().any(|s| s.streaming);
         if stream_ended {
@@ -3173,7 +3177,7 @@ impl SearchWindow {
                 let restore = std::mem::take(&mut self.link_unchecked);
                 let query = self.link_query.take();
                 self.hit_link_gone = false;
-                self.link_target = None;
+                self.awaited = None;
                 if let Some(query) = query
                     && self.typed == query
                 {
@@ -4122,11 +4126,10 @@ impl SearchWindow {
     /// A user's own change of Query or Sources ends what a followed Hit link
     /// was waiting for, and takes its message down.
     fn forget_hit_link(&mut self) {
-        self.link_target = None;
+        self.awaited = None;
         self.link_query = None;
         self.link_unchecked.clear();
         self.hit_link_gone = false;
-        self.awaited_hit = AwaitedHit::Link;
     }
 
     /// Checks the Sources in `keep` and unchecks all others (the Sources
@@ -4153,11 +4156,13 @@ impl SearchWindow {
         self.start_server();
     }
 
-    /// Waits for `key` to show; `settle_hit_link` takes it from there.
-    fn await_hit(&mut self, key: HitKey, origin: AwaitedHit) {
-        self.link_target = Some(key);
-        self.link_checked_revision = None;
-        self.awaited_hit = origin;
+    /// Waits for `key` to show; `settle_awaited_hit` takes it from there.
+    fn await_hit(&mut self, key: HitKey, kind: AwaitedKind) {
+        self.awaited = Some(AwaitedHit {
+            key,
+            kind,
+            checked_revision: None,
+        });
     }
 
     /// The Window state of the window as it is now.
@@ -4171,21 +4176,26 @@ impl SearchWindow {
                 .collect()
         });
         // a restored Hit still on its way stays in the state
+        let restored = self
+            .awaited
+            .as_ref()
+            .filter(|a| matches!(a.kind, AwaitedKind::Restored { .. }));
         let hit = if hit_shown {
             self.focused_hit.clone()
-        } else if matches!(self.awaited_hit, AwaitedHit::Restored { .. }) {
-            self.link_target.clone()
         } else {
-            None
+            restored.map(|a| a.key.clone())
         };
-        crate::window_state::WindowState {
+        // `viewer=1` only beside a Hit the Viewer can show, or a restored one
+        // still on its way
+        let viewer_open = (self.viewer_open && self.focused_hit_viewable())
+            || (!hit_shown
+                && restored.is_some_and(|a| a.kind == AwaitedKind::Restored { viewer_open: true }));
+        WindowState {
             query: self.typed.clone(),
             sources,
             hit: hit.map(|k| crate::HitLink::new(k.source.as_str(), k.published_path)),
             view_settings: self.settings.clone(),
-            viewer: self.viewer_open
-                || (self.link_target.is_some()
-                    && self.awaited_hit == AwaitedHit::Restored { viewer: true }),
+            viewer_open,
             category: None,
         }
         .to_fragment()
@@ -4193,7 +4203,7 @@ impl SearchWindow {
 
     /// Restores a Window state after `Opened`; see `WindowStateRestored`.
     fn restore_window_state(&mut self, fragment: &str) {
-        let state = crate::window_state::WindowState::from_fragment(fragment);
+        let state = WindowState::from_fragment(fragment);
         // the settings first: the Source toggles below ask for the stored ones
         self.apply_view_settings(state.view_settings.clone());
         self.change_is_not_an_edit = true;
@@ -4229,8 +4239,8 @@ impl SearchWindow {
                 let key = HitKey::new(source, hit.published_path());
                 self.await_hit(
                     key,
-                    AwaitedHit::Restored {
-                        viewer: state.viewer,
+                    AwaitedKind::Restored {
+                        viewer_open: state.viewer_open,
                     },
                 );
             }
@@ -4256,7 +4266,7 @@ impl SearchWindow {
         self.search_now();
         self.await_hit(
             HitKey::new(database, link.published_path()),
-            AwaitedHit::Link,
+            AwaitedKind::Link,
         );
         self.link_query = Some(query);
         // after the toggles above: they end what a link was waiting for
@@ -4267,30 +4277,31 @@ impl SearchWindow {
     /// Window state's) is shown it is selected, and a link's is previewed;
     /// once the search has settled without it, a link leads nowhere (said) and
     /// a restored Hit is dropped (quietly).
-    fn settle_hit_link(&mut self) {
-        let Some(key) = self.link_target.clone() else {
+    fn settle_awaited_hit(&mut self) {
+        let Some(awaited) = self.awaited.as_mut() else {
             return;
         };
+        let (key, kind) = (awaited.key.clone(), awaited.kind);
         // the rows only change with the Hits: look again only then
-        let shown = if self.link_checked_revision == Some(self.hits_revision) {
+        let shown = if awaited.checked_revision == Some(self.hits_revision) {
             false
         } else {
-            self.link_checked_revision = Some(self.hits_revision);
+            awaited.checked_revision = Some(self.hits_revision);
             let order = self.row_order();
             self.row_position(&order, &key).is_some()
         };
         if shown {
-            self.link_target = None;
+            self.awaited = None;
             self.select(key, ClickModifier::Plain);
             self.selection_touched = true;
-            match std::mem::replace(&mut self.awaited_hit, AwaitedHit::Link) {
-                AwaitedHit::Restored { viewer } => {
+            match kind {
+                AwaitedKind::Restored { viewer_open } => {
                     // the restored Preview state stands
-                    if viewer {
+                    if viewer_open {
                         self.viewer_open = self.focused_hit_viewable();
                     }
                 }
-                AwaitedHit::Link => {
+                AwaitedKind::Link => {
                     if self.platform.phone {
                         if self.sheet != Some(Sheet::Preview) {
                             self.toggle_sheet(Sheet::Preview);
@@ -4311,9 +4322,9 @@ impl SearchWindow {
                     && !state.unauthorized
             })
         {
-            self.link_target = None;
+            self.awaited = None;
             // nothing is said about a Hit the Window state remembered
-            if std::mem::replace(&mut self.awaited_hit, AwaitedHit::Link) == AwaitedHit::Link {
+            if kind == AwaitedKind::Link {
                 if self.platform.viewer.is_guest() {
                     // what the Guest cannot see may be seen after signing in
                     self.commands.push(SearchWindowCommand::SignInForHitLink {});

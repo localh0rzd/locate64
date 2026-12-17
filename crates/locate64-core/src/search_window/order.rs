@@ -756,7 +756,9 @@ impl SearchWindow {
             self.order_changed_selection = true;
         }
         // a linked Hit may have a row now
-        self.link_checked_revision = None;
+        if let Some(awaited) = &mut self.awaited {
+            awaited.checked_revision = None;
+        }
         self.view_changed_by_work = true;
         *self.row_order.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(made.order));
     }

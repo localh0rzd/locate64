@@ -53,7 +53,7 @@ export interface HostDeps {
   /** The session is over: signed out, or the Server answered 401. */
   onSignedOut(): void;
   /** The User chose Sign out (before anything is deleted): the page forgets the window's state in the address. */
-  onSignOut?(): void;
+  beforeSignOut?(): void;
   /** How `GET /api/v1/user` said the User is signed in. Only `cloudflare_access` and `session` change what the Host does. */
   signIn?: SignInKind | null;
   /** Leaves the page for `url` (the Cloudflare Access logout). */
@@ -671,7 +671,7 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   private async signOut(): Promise<void> {
-    this.deps.onSignOut?.();
+    this.deps.beforeSignOut?.();
     this.signingOut = true; // the sign-out always ends in `signedOut()`, so the flag never needs to go back
     if (this.deps.signIn === "cloudflare_access") return this.signOutOfAccess();
     let logoutUrl: string | null = null;

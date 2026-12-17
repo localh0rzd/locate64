@@ -29,7 +29,7 @@ pub struct WindowState {
     /// The view settings: view mode, optional columns, sort, Preview and thumbnail size.
     pub view_settings: ViewSettings,
     /// The Viewer is open on the focused Hit.
-    pub viewer: bool,
+    pub viewer_open: bool,
     /// The Settings dialog's category; `None` when it is not part of the state.
     pub category: Option<SettingsCategory>,
 }
@@ -42,23 +42,22 @@ fn dec(s: &str) -> Option<String> {
     percent_decode(s, Decoding::QueryValue)
 }
 
-const VIEWS: [(&str, ViewMode); 3] = [
-    ("details", ViewMode::Details),
-    ("list", ViewMode::List),
-    ("thumbs", ViewMode::Thumbnails),
+const ALL_VIEWS: [ViewMode; 3] = [ViewMode::Details, ViewMode::List, ViewMode::Thumbnails];
+
+const ALL_CATEGORIES: [SettingsCategory; 7] = [
+    SettingsCategory::General,
+    SettingsCategory::IndexedFolders,
+    SettingsCategory::WebLinks,
+    SettingsCategory::Account,
+    SettingsCategory::Server,
+    SettingsCategory::WhatYouCanSearch,
+    SettingsCategory::SignIn,
 ];
 
-const CATEGORIES: [(&str, SettingsCategory); 7] = [
-    ("general", SettingsCategory::General),
-    ("indexed-folders", SettingsCategory::IndexedFolders),
-    ("web-links", SettingsCategory::WebLinks),
-    ("account", SettingsCategory::Account),
-    ("server", SettingsCategory::Server),
-    ("what-you-can-search", SettingsCategory::WhatYouCanSearch),
-    ("sign-in", SettingsCategory::SignIn),
-];
-
-fn view_name(view: ViewMode) -> &'static str {
+/// The view's name in the fragment. Not `wire::view_name`: this is the short
+/// form (`thumbs`). An exhaustive `match`, so a new variant is a compile error;
+/// `ALL_VIEWS` must list it too for parsing.
+fn fragment_view_name(view: ViewMode) -> &'static str {
     match view {
         ViewMode::Details => "details",
         ViewMode::List => "list",
@@ -66,7 +65,8 @@ fn view_name(view: ViewMode) -> &'static str {
     }
 }
 
-fn category_name(category: SettingsCategory) -> &'static str {
+/// The category's name in the fragment; see `fragment_view_name`.
+fn fragment_category_name(category: SettingsCategory) -> &'static str {
     match category {
         SettingsCategory::General => "general",
         SettingsCategory::IndexedFolders => "indexed-folders",
@@ -78,8 +78,8 @@ fn category_name(category: SettingsCategory) -> &'static str {
     }
 }
 
-fn value_of<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+fn value_of<T: Copy>(all: &[T], name_of: fn(T) -> &'static str, name: &str) -> Option<T> {
+    all.iter().copied().find(|v| name_of(*v) == name)
 }
 
 fn sort_text(order: Order) -> String {
@@ -125,7 +125,7 @@ impl WindowState {
             ));
         }
         if v.view != d.view {
-            pairs.push(format!("view={}", view_name(v.view)));
+            pairs.push(format!("view={}", fragment_view_name(v.view)));
         }
         let cols: Vec<&str> = v
             .optional_columns
@@ -148,11 +148,11 @@ impl WindowState {
         if v.thumbnail_size != d.thumbnail_size {
             pairs.push(format!("ts={}", v.thumbnail_size));
         }
-        if self.viewer {
+        if self.viewer_open {
             pairs.push("viewer=1".to_string());
         }
         if let Some(category) = self.category {
-            pairs.push(format!("cat={}", category_name(category)));
+            pairs.push(format!("cat={}", fragment_category_name(category)));
         }
         pairs.join("&")
     }
@@ -196,7 +196,7 @@ impl WindowState {
                 }
             }
             "view" => {
-                if let Some(v) = value_of(&VIEWS, value) {
+                if let Some(v) = value_of(&ALL_VIEWS, fragment_view_name, value) {
                     self.view_settings.view = v;
                 }
             }
@@ -231,12 +231,12 @@ impl WindowState {
                 }
             }
             "viewer" => match value {
-                "0" => self.viewer = false,
-                "1" => self.viewer = true,
+                "0" => self.viewer_open = false,
+                "1" => self.viewer_open = true,
                 _ => {}
             },
             "cat" => {
-                if let Some(c) = value_of(&CATEGORIES, value) {
+                if let Some(c) = value_of(&ALL_CATEGORIES, fragment_category_name, value) {
                     self.category = Some(c);
                 }
             }
@@ -249,4 +249,30 @@ fn parse_hit(value: &str) -> Option<HitLink> {
     let (database, path) = value.split_once(':')?;
     let (database, path) = (dec(database)?, dec(path)?);
     (!database.is_empty() && !path.is_empty()).then(|| HitLink::new(database, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_view_and_category_round_trips() {
+        for view in ALL_VIEWS {
+            let state = WindowState {
+                view_settings: ViewSettings {
+                    view,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(WindowState::from_fragment(&state.to_fragment()), state);
+        }
+        for category in ALL_CATEGORIES {
+            let state = WindowState {
+                category: Some(category),
+                ..Default::default()
+            };
+            assert_eq!(WindowState::from_fragment(&state.to_fragment()), state);
+        }
+    }
 }

@@ -26,7 +26,7 @@ fn every_key() -> WindowState {
             preview_width: 512,
             thumbnail_size: 200,
         },
-        viewer: true,
+        viewer_open: true,
         category: Some(SettingsCategory::WhatYouCanSearch),
     }
 }
@@ -56,7 +56,7 @@ fn the_fragment_is_readable_key_value_pairs() {
             preview_width: 400,
             thumbnail_size: 96,
         },
-        viewer: true,
+        viewer_open: true,
         category: Some(SettingsCategory::IndexedFolders),
     };
     assert_eq!(
@@ -67,14 +67,7 @@ fn the_fragment_is_readable_key_value_pairs() {
 }
 
 #[test]
-fn every_view_sort_and_category_round_trips() {
-    for view in [ViewMode::Details, ViewMode::List, ViewMode::Thumbnails] {
-        let s = with_view_settings(ViewSettings {
-            view,
-            ..Default::default()
-        });
-        assert_eq!(WindowState::from_fragment(&s.to_fragment()), s);
-    }
+fn every_sort_round_trips() {
     let keys = [
         SortKey::Name,
         SortKey::Path,
@@ -93,22 +86,6 @@ fn every_view_sort_and_category_round_trips() {
     }
     let s = with_view_settings(ViewSettings::default());
     assert_eq!(s.to_fragment(), "");
-    use SettingsCategory::*;
-    for c in [
-        General,
-        IndexedFolders,
-        WebLinks,
-        Account,
-        Server,
-        WhatYouCanSearch,
-        SignIn,
-    ] {
-        let s = WindowState {
-            category: Some(c),
-            ..Default::default()
-        };
-        assert_eq!(WindowState::from_fragment(&s.to_fragment()), s);
-    }
 }
 
 #[test]

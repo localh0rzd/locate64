@@ -265,8 +265,9 @@
   async function open(session: Session, id: number, followed: FollowedHitLink | null = null) {
     // the Window state the address holds, for a window that is not the one a Hit link leads to
     const mine = hashOwner === null || samePrincipal(hashOwner, session);
-    const restoring = followed === null && mine ? restorableFragment(routeOf(base, location), location.hash) : "";
-    const onSettingsRoute = routeOf(base, location) === "settings";
+    const route = routeOf(base, location);
+    const restoring = followed === null && mine ? restorableFragment(route, location.hash) : "";
+    const onSettingsRoute = route === "settings";
     // nothing of the window before (another principal's Hits, Saved searches, History) stays on screen
     view = null;
     settingsView = null;
@@ -362,7 +363,7 @@
           settingsHost?.send({ ServerAdminChanged: { server, admin: now } });
         },
         onSignedOut: signedOut,
-        onSignOut: forgetWindow,
+        beforeSignOut: forgetWindow,
         signIn: session.signIn,
         navigate,
         accessExpired: () => accessExpired(doFetch, base),

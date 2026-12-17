@@ -5,10 +5,14 @@ export function joinFragments(...parts: string[]): string {
   return parts.filter((p) => p !== "").join("&");
 }
 
+function stripHash(hash: string): string {
+  return hash.replace(/^#/, "");
+}
+
 /** The hash a page loaded on `route` hands to the models (without `#`); only the search window and Settings routes have a Window state. */
 export function restorableFragment(route: string, hash: string): string {
   if (route !== "" && route !== "settings") return "";
-  return hash.replace(/^#/, "");
+  return stripHash(hash);
 }
 
 export interface HashEnv {
@@ -58,6 +62,6 @@ export class HashWriter {
   }
 
   private current(): string {
-    return this.env.location.hash.replace(/^#/, "");
+    return stripHash(this.env.location.hash);
   }
 }
