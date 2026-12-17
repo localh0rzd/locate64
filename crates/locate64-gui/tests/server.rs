@@ -161,6 +161,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             Cmd::ScheduleDebounce { generation, .. } => {
                 events.push(Ev::DebounceElapsed { generation })
             }
+            Cmd::ScheduleWork {} => events.push(Ev::WorkTick),
             Cmd::ScheduleServerPause { generation, .. } => {
                 events.push(Ev::ServerPauseElapsed { generation })
             }

@@ -13,8 +13,8 @@ export abstract class ModelRunner<Command> {
 
   /** What the host does for one command. */
   protected abstract execute(command: Command): void;
-  /** The view after the outermost `send`. */
-  protected abstract publish(): void;
+  /** The view after the outermost `send` (of `event`, when one was sent). */
+  protected abstract publish(event?: ModelEvent): void;
   /** The model refused an event (stored state it cannot read, say): the page must not blank. */
   protected refused(): void {}
 
@@ -30,7 +30,7 @@ export abstract class ModelRunner<Command> {
     } finally {
       this.depth--;
     }
-    this.publishIfDone();
+    this.publishIfDone(event);
   }
 
   /** Runs `work` (commands the model queued before the first event) as one step. */
@@ -44,7 +44,7 @@ export abstract class ModelRunner<Command> {
     this.publishIfDone();
   }
 
-  private publishIfDone(): void {
-    if (this.depth === 0 && !this.closed) this.publish();
+  private publishIfDone(event?: ModelEvent): void {
+    if (this.depth === 0 && !this.closed) this.publish(event);
   }
 }

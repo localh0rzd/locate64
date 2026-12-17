@@ -43,6 +43,7 @@ mod search_window_views;
 mod search_window_web;
 mod search_window_web_links;
 mod search_window_wire;
+mod search_window_work;
 mod server_token;
 mod settings_categories;
 mod settings_window;

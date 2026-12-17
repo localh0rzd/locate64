@@ -89,6 +89,21 @@ describe("Host commands", () => {
     expect(t.model.events.slice(1)).toEqual([{ DebounceElapsed: { generation: 4 } }, { ServerPauseElapsed: { generation: 4 } }]);
   });
 
+  it("answers ScheduleWork with a WorkTick once the waiting input is done, and draws only ticks that changed the rows", () => {
+    const t = setup((e) => (e === "Opened" ? [{ ScheduleWork: {} }] : []));
+    let changed = false;
+    (t.model as any).workChangedRows = () => changed;
+    t.host.send("Opened");
+    expect(t.timers.map((x) => x.ms)).toEqual([0]);
+    const drawn = (t.deps.onView as any).mock.calls.length;
+    t.timers[0].fn();
+    expect(t.model.events.at(-1)).toBe("WorkTick");
+    expect((t.deps.onView as any).mock.calls.length).toBe(drawn);
+    changed = true;
+    t.host.send("WorkTick");
+    expect((t.deps.onView as any).mock.calls.length).toBe(drawn + 1);
+  });
+
   it("publishes the view once after a send, including events the commands caused", () => {
     const t = setup((e) => (e === "Opened" ? [{ LoadViewSettings: { database: "media" } }] : []));
     t.host.send("Opened");

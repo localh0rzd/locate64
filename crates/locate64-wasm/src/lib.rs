@@ -189,6 +189,13 @@ fn row_display(hit: &Hit) -> Value {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+}
+
 /// The model as JavaScript sees it. Every argument and result is a JSON
 /// string; errors throw.
 #[wasm_bindgen]
@@ -199,9 +206,22 @@ impl SearchWindowModel {
     /// `new SearchWindowModel(sourcesJson, platformJson)`.
     #[wasm_bindgen(constructor)]
     pub fn new(sources_json: &str, platform_json: &str) -> Result<SearchWindowModel, JsError> {
-        Model::new(sources_json, platform_json)
-            .map(SearchWindowModel)
-            .map_err(|e| JsError::new(&e))
+        let model = Model::new(sources_json, platform_json).map_err(|e| JsError::new(&e))?;
+        // slices of work (ordering many rows, say) last a few milliseconds each
+        #[cfg(target_arch = "wasm32")]
+        let model = {
+            let mut model = model;
+            model.window.set_clock(performance_now);
+            model
+        };
+        Ok(SearchWindowModel(model))
+    }
+
+    /// Whether the last event's slice of work changed the rows: after a
+    /// `WorkTick` that did not, the view is as it was.
+    #[wasm_bindgen(js_name = workChangedRows)]
+    pub fn work_changed_rows(&self) -> bool {
+        self.0.window.work_changed_rows()
     }
 
     /// Sends an event, returns the commands it caused (JSON array).

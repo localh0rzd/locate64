@@ -259,6 +259,7 @@ export type ModelEvent = string | Record<string, unknown>;
 /** The commands the host executes (`SearchWindowCommand`); the model emits others only on platforms this app is not. */
 export type ModelCommand =
   | { LoadAccountSavedSearches: { server: string } }
+  | { ScheduleWork: Record<string, never> }
   | { ScheduleDebounce: { generation: number; delay_ms: number } }
   | { ScheduleServerPause: { generation: number; delay_ms: number } }
   | { ScheduleHistoryPause: { generation: number; delay_ms: number } }
@@ -305,6 +306,8 @@ export interface Model {
   view(): string;
   /** Whether the model acts on the key of this `KeyPressed` or `KeyPressedOutsideQueryField` event now. */
   claims_key(eventJson: string): boolean;
+  /** Whether the last event's slice of work changed the rows (after a `WorkTick` that did not, the view is as it was). */
+  workChangedRows?(): boolean;
 }
 
 export interface PlatformJson {

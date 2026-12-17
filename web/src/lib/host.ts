@@ -183,7 +183,9 @@ export class Host extends ModelRunner<ModelCommand> {
     return view;
   }
 
-  protected publish(): void {
+  protected publish(event?: ModelEvent): void {
+    // a slice of work that left the rows as they were changed nothing to show
+    if (event === "WorkTick" && this.model.workChangedRows?.() === false) return;
     this.deps.onView(this.view());
   }
 
@@ -498,6 +500,8 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   protected execute(command: ModelCommand): void {
+    // the model works through many rows a slice at a time, after the input waiting
+    if ("ScheduleWork" in command) return this.after(0, "WorkTick");
     if ("ScheduleDebounce" in command) {
       return this.after(command.ScheduleDebounce.delay_ms, { DebounceElapsed: { generation: command.ScheduleDebounce.generation } });
     }

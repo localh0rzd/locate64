@@ -66,14 +66,14 @@ impl NarrowState {
 
 /// The terms a narrowing Query adds to its predecessor, decided by the
 /// engine's own evaluation so client and Server cannot disagree.
-struct NarrowingFilter<'q> {
-    added: Vec<&'q Expr>,
+pub(super) struct NarrowingFilter {
+    added: Vec<Expr>,
     matcher: HitMatcher,
     /// The new Query's `size:` matches directories by Folder size.
     dir_scope: bool,
 }
 
-impl NarrowingFilter<'_> {
+impl NarrowingFilter {
     fn keeps(&self, hit: &Hit) -> bool {
         self.added
             .iter()
@@ -86,11 +86,11 @@ impl NarrowingFilter<'_> {
 /// `HitMatcher`); otherwise `None`.
 /// Terms are compared by their text, so only an AND of the old terms with
 /// more qualifies: a removed term, an `OR` or a regrouped term does not.
-fn narrowing_filter<'q>(
+fn narrowing_filter(
     old: &SearchedQuery,
-    new: &'q SearchedQuery,
+    new: &SearchedQuery,
     zone: &QueryZone,
-) -> Option<NarrowingFilter<'q>> {
+) -> Option<NarrowingFilter> {
     let old_expr = old.parsed.expr()?;
     let new_expr = new.parsed.expr()?;
     if old.parsed.is_case_sensitive() != new.parsed.is_case_sensitive()
@@ -129,7 +129,7 @@ fn narrowing_filter<'q>(
         return None;
     }
     Some(NarrowingFilter {
-        added,
+        added: added.into_iter().cloned().collect(),
         matcher,
         dir_scope,
     })
@@ -191,20 +191,110 @@ impl SearchWindow {
         if filters.iter().all(Option::is_none) {
             return;
         }
-        let mut any_hits = false;
         for (pos, filter) in filters.into_iter().enumerate() {
             let Some(filter) = filter else { continue };
             // Select all names Hits by index, which the filter shifts
             self.materialize_source(pos);
             let state = &mut self.sources[pos];
-            state.hits.retain(|h| filter.keeps(h));
-            state.total = state.hits.len() as u64;
             state.narrow.held = Some(current.clone());
             state.narrow.narrowed_in = Some(self.generation);
-            any_hits |= !state.hits.is_empty();
+            // The Hits are filtered a slice at a time (see `order`); until then the
+            // rows are those of the Query before, as while a search runs.
+            let (serial, epoch) = (state.serial, state.hits_epoch);
+            let generation = self.generation;
+            match self
+                .narrowing
+                .iter_mut()
+                .find(|p| p.serial == serial && p.epoch == epoch)
+            {
+                // narrowed again before the last was done: both filters, from the start
+                Some(pass) => {
+                    pass.filters.push(filter);
+                    pass.next = 0;
+                    pass.kept.clear();
+                    pass.generation = generation;
+                }
+                None => {
+                    self.narrowing.retain(|p| p.serial != serial);
+                    self.narrowing.push(NarrowPass {
+                        serial,
+                        epoch,
+                        generation,
+                        filters: vec![filter],
+                        next: 0,
+                        kept: Vec::new(),
+                    });
+                }
+            }
         }
-        self.hits_replaced();
         self.adopt_generation();
-        self.note_hits(any_hits);
     }
+
+    /// Filters held Hits for the narrowings under way, as far as `budget`
+    /// goes; a Source whose Hits are all filtered shows the narrowed rows.
+    /// Whether all are done.
+    pub(super) fn narrow_on(&mut self, budget: &mut super::order::Budget) -> bool {
+        // a Source cleared or replaced since has nothing to narrow
+        let sources = &self.sources;
+        self.narrowing.retain(|p| {
+            sources
+                .iter()
+                .any(|s| s.serial == p.serial && s.hits_epoch == p.epoch)
+        });
+        while let Some(pass) = self.narrowing.first_mut() {
+            let Some(state) = self.sources.iter().find(|s| s.serial == pass.serial) else {
+                return true; // (kept above)
+            };
+            let hits = &state.hits;
+            while pass.next < hits.len() {
+                if budget.spent() {
+                    return false;
+                }
+                budget.spend(pass.filters.len() as u64);
+                if pass.filters.iter().all(|f| f.keeps(&hits[pass.next])) {
+                    pass.kept.push(pass.next as u32);
+                }
+                pass.next += 1;
+            }
+            let pass = self.narrowing.remove(0);
+            self.narrowed(pass);
+        }
+        true
+    }
+
+    /// Shows the Hits `pass` kept, and their rows in the order shown (still sorted).
+    fn narrowed(&mut self, pass: NarrowPass) {
+        let order = self.row_order();
+        let Some(pos) = self.sources.iter().position(|s| s.serial == pass.serial) else {
+            return;
+        };
+        let mut now = vec![u32::MAX; self.sources[pos].hits.len()];
+        for (new, &old) in pass.kept.iter().enumerate() {
+            now[old as usize] = new as u32;
+        }
+        let state = &mut self.sources[pos];
+        state.hits.keep_only(&pass.kept);
+        state.hits_epoch += 1;
+        state.unshifted = state.hits.len();
+        state.total = state.hits.len() as u64;
+        let any_hits = !state.hits.is_empty();
+        let mut moved: Vec<Option<Vec<u32>>> = vec![None; self.sources.len()];
+        moved[pos] = Some(now);
+        self.install_narrowed(&order, &moved);
+        self.hits_replaced();
+        if pass.generation == self.generation {
+            self.note_hits(any_hits);
+        }
+    }
+}
+
+/// A narrowing under way: the Hits of a Source (by its serial, as they were
+/// at `epoch`) filtered up to `next`.
+pub(super) struct NarrowPass {
+    serial: u64,
+    epoch: u64,
+    generation: u64,
+    filters: Vec<NarrowingFilter>,
+    next: usize,
+    kept: Vec<u32>,
 }

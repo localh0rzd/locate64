@@ -38,6 +38,7 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
     while let Some(cmd) = pending.pop() {
         let event = match cmd {
             Cmd::ScheduleDebounce { generation, .. } => Some(Ev::DebounceElapsed { generation }),
+            Cmd::ScheduleWork {} => Some(Ev::WorkTick),
             Cmd::RunLocalSearch {
                 generation,
                 source,

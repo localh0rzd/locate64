@@ -903,6 +903,7 @@ fn dispatch_from_field(event: SearchWindowEvent) {
 }
 
 fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
+    let tick = matches!(event, SearchWindowEvent::WorkTick);
     let Step {
         commands,
         searcher,
@@ -916,6 +917,19 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
+        if tick && !app.window.work_changed_rows() {
+            // a slice of work that left the rows as they were: nothing to draw
+            return Step {
+                commands: app.window.drain_commands(),
+                searcher: app.searcher.clone(),
+                servers: app.servers.clone(),
+                actions: app.actions.clone(),
+                checks: app.checks.clone(),
+                storage: app.storage.clone(),
+                rendered: None,
+                preview_changed: false,
+            };
+        }
         let mut view = app.window.view_window();
         let mut now = Shown::of(&view);
         let chips_changed = now.chips != app.shown.chips;
@@ -1017,6 +1031,10 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
     }
     for command in commands {
         match command {
+            SearchWindowCommand::ScheduleWork {} => {
+                // after the input waiting: the model works in slices between events
+                slint::Timer::single_shot(Duration::ZERO, || dispatch(SearchWindowEvent::WorkTick));
+            }
             SearchWindowCommand::ScheduleDebounce {
                 generation,
                 delay_ms,
@@ -1731,6 +1749,9 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     ..Platform::default()
                 },
             );
+            // slices of work (ordering a million rows, say) last a few milliseconds each
+            let started = std::time::Instant::now();
+            window.set_clock(move || started.elapsed().as_secs_f64() * 1000.0);
             // A Server that did not answer: its Synced Databases show as unreachable
             for event in servers.unreachable_events() {
                 window.send(event);

@@ -4,7 +4,9 @@
 //! [`SearchWindowCommand`]s to execute. Time only enters as events.
 
 mod chips;
+mod hits;
 mod narrow;
+mod order;
 mod saved;
 mod web;
 mod wire;
@@ -29,7 +31,9 @@ pub use crate::remap::RemapRule;
 pub use crate::update_control::{ProgressReport, UpdateOutcome, UpdateRowView};
 pub use crate::update_progress::{UpdatePhase, UpdateProgress};
 pub use chips::{Chip, ChipState, ChipView};
+use hits::Hits;
 use narrow::NarrowState;
+use order::{Discarded, OrderJob, RowOrder};
 pub use saved::{
     CheatSheetEntry, MAX_SAVED_SEARCH_NAME_CHARS, START_PANEL_HISTORY, SavedSearch, SavedSearchKey,
     SavedSearchStore, StartPanel,
@@ -590,23 +594,6 @@ pub const VIEW_WINDOW_MARGIN: usize = 2;
 /// How many rows [`SearchWindow::view_window`] adds on either side besides those screens.
 pub const VIEW_WINDOW_MIN_MARGIN: usize = 100;
 
-/// What the display order depends on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RowOrderKey {
-    /// Bumped wherever Hits are replaced or removed (not where they are only added).
-    epoch: u64,
-    sort: Order,
-    /// Each Source's checked state and Hit count.
-    sources: Vec<(bool, usize)>,
-}
-
-/// The display order: (Source position, Hit index) per row.
-#[derive(Debug)]
-struct RowOrder {
-    key: RowOrderKey,
-    rows: Vec<(u32, u32)>,
-}
-
 /// Where the Hits of each Source are, by the hash of their Published path: what finds a [`HitKey`]'s Hit
 /// without a pass over all of them. It follows the Hits being added and starts again when they change.
 #[derive(Default)]
@@ -984,6 +971,10 @@ pub enum SearchWindowEvent {
     },
     /// Enter was pressed in the Query field: start pending searches now.
     EnterPressed,
+    /// The host's answer to [`SearchWindowCommand::ScheduleWork`]: the model
+    /// does another slice of the work it has left (ordering the rows,
+    /// freeing discarded Hits), a few milliseconds' worth.
+    WorkTick,
     /// A Server-search pause timer requested earlier has elapsed.
     ServerPauseElapsed {
         /// Search counter of the request that scheduled the timer (not an Index version).
@@ -1593,6 +1584,11 @@ pub enum SearchWindowCommand {
         /// How long to wait, in milliseconds.
         delay_ms: u32,
     },
+    /// Send [`SearchWindowEvent::WorkTick`] back soon, after the input that
+    /// is waiting has been handled (a zero timer): the model has work left
+    /// that it does in slices so as not to hold up the UI thread. Emitted
+    /// once per tick asked for.
+    ScheduleWork {},
     /// Send `DebounceElapsed` back after `delay_ms`.
     ScheduleDebounce {
         /// Search counter to echo back (not an Index version).
@@ -1833,13 +1829,6 @@ impl StorageProblem {
             StorageProblem::Unavailable => "warning-storage-unavailable",
         }
     }
-}
-
-/// The Hit that stays fixed on screen while a stream inserts Hits.
-struct Anchor {
-    hit: Hit,
-    /// Position of the Hit's Source, the tiebreak of equal Hits.
-    source_pos: usize,
 }
 
 /// The Streaming part of the status bar.
@@ -2088,7 +2077,7 @@ struct SourceState {
     /// Name for the Source column.
     column_name: Arc<str>,
     /// Hits received for the current search.
-    hits: Vec<Hit>,
+    hits: Hits,
     /// Hits the Server reports in all; only meaningful for Server Sources.
     total: u64,
     /// The Server capped the current result.
@@ -2140,6 +2129,13 @@ struct SourceState {
     rate_limited: Option<u64>,
     /// The last Server search was refused with 401.
     unauthorized: bool,
+    /// This state's identity in the display order, which outlives its position.
+    serial: u64,
+    /// Bumped whenever `hits` are replaced or removed (not when Hits are added).
+    hits_epoch: u64,
+    /// The Hits from this one on came from a stream's batches: those that
+    /// are ordered above the row the view holds on to move it down.
+    unshifted: usize,
 }
 
 impl SourceState {
@@ -2153,7 +2149,7 @@ impl SourceState {
             }),
             source,
             checked: true,
-            hits: Vec::new(),
+            hits: Hits::default(),
             total: 0,
             capped: false,
             elapsed: None,
@@ -2177,19 +2173,33 @@ impl SourceState {
             index_replaced_in_update: false,
             rate_limited: None,
             unauthorized: false,
+            serial: order::next_serial(),
+            hits_epoch: 0,
+            unshifted: 0,
         }
     }
 
-    fn clear_result(&mut self) {
+    /// Puts `hits` in place of the Hits held, which it returns (to be discarded).
+    #[must_use]
+    fn replace_hits(&mut self, hits: Hits) -> Hits {
+        self.hits_epoch += 1;
+        self.unshifted = hits.len();
+        std::mem::replace(&mut self.hits, hits)
+    }
+
+    /// Forgets the result; returns its Hits (to be discarded).
+    #[must_use]
+    fn clear_result(&mut self) -> Hits {
         self.rate_limited = None;
         self.unauthorized = false;
-        self.hits.clear();
+        let hits = self.replace_hits(Hits::default());
         self.total = 0;
         self.capped = false;
         self.incomplete = false;
         self.streamed = false;
         self.streaming = false;
         self.narrow.forget();
+        hits
     }
 
     /// Whether a re-sort must search this Source again: its capped result
@@ -2367,8 +2377,23 @@ pub struct SearchWindow {
     hits_revision: u64,
     /// Bumped wherever Hits are replaced or removed; Hits that are only added keep it.
     order_epoch: u64,
-    /// The display order, sorted once per change of what it depends on; added Hits are merged in.
+    /// The last display order made (see [`order`]): sorted once per change of what it depends
+    /// on; added Hits are merged in.
     row_order: std::sync::Mutex<Option<Arc<RowOrder>>>,
+    /// The order being made, a slice at a time.
+    order_job: Option<OrderJob>,
+    /// Narrowings whose Hits are being filtered, a slice at a time.
+    narrowing: Vec<narrow::NarrowPass>,
+    /// Hits let go of, freed a slice at a time.
+    discarded: Discarded,
+    /// A `ScheduleWork` is out and its `WorkTick` has not come back.
+    work_scheduled: bool,
+    /// The host's clock, in milliseconds, if it gave one: a slice of work then lasts [`order::SLICE_MS`].
+    clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    /// A slice of work in this event finished an order that changes what the selection comes to.
+    order_changed_selection: bool,
+    /// The last event's slice of work changed the rows.
+    rows_changed_by_work: bool,
     /// Finds the Hit of a [`HitKey`].
     hit_index: std::sync::Mutex<HitIndex>,
     work: WorkCounters,
@@ -2630,6 +2655,13 @@ impl SearchWindow {
             hits_revision: 0,
             order_epoch: 0,
             row_order: std::sync::Mutex::new(None),
+            order_job: None,
+            narrowing: Vec::new(),
+            discarded: Discarded::default(),
+            work_scheduled: false,
+            clock: None,
+            order_changed_selection: false,
+            rows_changed_by_work: false,
             hit_index: std::sync::Mutex::new(HitIndex::default()),
             work: WorkCounters::default(),
             history: Vec::new(),
@@ -2707,6 +2739,7 @@ impl SearchWindow {
             self.pending_shell_menu = false;
         }
         self.selection_touched = false;
+        self.order_changed_selection = false;
         self.change_is_not_an_edit = false;
         self.saved_search_notice = None;
         let answers_load = matches!(event, E::ViewSettingsLoaded { .. });
@@ -2738,6 +2771,8 @@ impl SearchWindow {
                 | E::ExportSizeReceived { .. }
                 | E::SearchLocallyListOpened
                 | E::SearchLocallyListClosed
+                // a finished order says so itself (`order_changed_selection`)
+                | E::WorkTick
         );
         let appends_only = matches!(event, E::StreamBatchReceived { .. });
         // A batch holding a Hit that is selected by name (it was selected before this search
@@ -2759,6 +2794,8 @@ impl SearchWindow {
             self.existence_owed = true;
         }
         self.handle(event);
+        // every event does a slice of the work left; a tick asks for the next
+        self.work_slice();
         self.settle_hit_link();
         let stream_ended = self.existence_owed && !self.sources.iter().any(|s| s.streaming);
         if stream_ended {
@@ -2787,7 +2824,11 @@ impl SearchWindow {
         }
         // A key counts as a selection event only if it moved the selection.
         let selection_event = selection_event || self.selection_touched;
-        let mut refresh = selection_event || remap_event || batch_selected || stream_ended;
+        let mut refresh = selection_event
+            || remap_event
+            || batch_selected
+            || stream_ended
+            || self.order_changed_selection;
         // Confirmed paths are only good for the search they were found in.
         if self.hits_generation != adopted {
             self.existence.clear();
@@ -3172,7 +3213,10 @@ impl SearchWindow {
                 }
                 if self.is_start_panel() {
                     self.materialize_all_sources();
-                    self.sources.iter_mut().for_each(SourceState::clear_result);
+                    for pos in 0..self.sources.len() {
+                        let old = self.sources[pos].clear_result();
+                        self.discard(old);
+                    }
                     self.hits_replaced();
                     self.hits_generation = None;
                 } else {
@@ -3186,6 +3230,7 @@ impl SearchWindow {
                     }
                 }
             }
+            SearchWindowEvent::WorkTick => self.work_scheduled = false,
             SearchWindowEvent::DebounceElapsed { generation } => {
                 if self.is_current(generation) {
                     self.start_local();
@@ -3228,18 +3273,21 @@ impl SearchWindow {
                 let state = &mut self.sources[pos];
                 state.health = SourceHealth::Reachable;
                 state.narrow.forget();
-                if offset == 0 {
-                    state.hits = hits;
+                let old = if offset == 0 {
                     // the answer replaces what the earlier one lacked
                     state.incomplete = false;
+                    state.replace_hits(hits.into())
                 } else if offset == state.hits.len() as u64 {
                     state.hits.extend(hits);
+                    state.unshifted = state.hits.len();
+                    Hits::default()
                 } else {
                     return; // duplicate or out-of-order page
-                }
+                };
                 state.total = total;
                 state.capped |= capped;
                 let any = !state.hits.is_empty();
+                self.discard(old);
                 self.note_hits(any);
             }
             SearchWindowEvent::StreamStarted { generation, source } => {
@@ -3251,8 +3299,9 @@ impl SearchWindow {
                 }
                 self.materialize_source(pos);
                 self.hits_replaced();
+                let old = self.sources[pos].clear_result();
+                self.discard(old);
                 let state = &mut self.sources[pos];
-                state.clear_result();
                 state.streaming = true;
                 state.streamed = true;
                 state.health = SourceHealth::Reachable;
@@ -3265,29 +3314,7 @@ impl SearchWindow {
                 let Some(pos) = self.accept_stream(generation, &source) else {
                     return;
                 };
-                let anchor = self.anchor();
-                if let Some(anchor) = &anchor {
-                    // Rows only arrive, so the anchor only moves down: by the
-                    // batch's Hits that sort before it.
-                    let order = self.settings.sort;
-                    let anchor_key = hit_fold_key(order, &anchor.hit);
-                    let above = hits
-                        .iter()
-                        .filter(|h| {
-                            compare_hits(
-                                order,
-                                h,
-                                &hit_fold_key(order, h),
-                                &anchor.hit,
-                                &anchor_key,
-                            )
-                            .then(pos.cmp(&anchor.source_pos))
-                            .is_lt()
-                        })
-                        .count();
-                    self.scroll_top += above;
-                    self.new_above += above as u64;
-                }
+                // the rows come in when they are ordered, and move the view then (`order::install`)
                 self.sources[pos].narrow.forget();
                 self.sources[pos].hits.extend(hits);
                 self.sources[pos].total = self.sources[pos].hits.len() as u64;
@@ -3366,6 +3393,7 @@ impl SearchWindow {
                         self.new_above = 0;
                         self.prune_selection();
                     } else if !was_checked {
+                        self.sources[pos].unshifted = self.sources[pos].hits.len();
                         self.start_checked_source(pos);
                     }
                 }
@@ -3381,7 +3409,8 @@ impl SearchWindow {
                     state.health = SourceHealth::Unreachable;
                     if state.falls_back_to_synced() {
                         self.materialize_source(pos);
-                        self.sources[pos].clear_result();
+                        let old = self.sources[pos].clear_result();
+                        self.discard(old);
                         self.hits_replaced();
                         self.run_local(pos);
                     }
@@ -3696,10 +3725,11 @@ impl SearchWindow {
                     self.hits_replaced();
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
-                    state.hits = hits;
+                    let old = state.replace_hits(hits.into());
                     state.capped = capped;
                     state.local_in_flight = false;
                     state.narrow.settle_answer(state.refresh_pending);
+                    self.discard(old);
                     self.rerun_if_refresh_pending(pos);
                 }
             }
@@ -3765,138 +3795,6 @@ impl SearchWindow {
         }
     }
 
-    /// The display order of the checked Sources' Hits. Sorting a million Hits
-    /// is slow, so the order is kept until the Hits are replaced, the Sort or
-    /// the checked Sources change; Hits that were only added (a stream's
-    /// batches, a Server's next page) are sorted among themselves and merged
-    /// into it.
-    fn row_order(&self) -> Arc<RowOrder> {
-        let key = RowOrderKey {
-            epoch: self.order_epoch,
-            sort: self.settings.sort,
-            sources: self
-                .sources
-                .iter()
-                .map(|s| (s.checked, s.hits.len()))
-                .collect(),
-        };
-        let mut cache = self.row_order.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(order) = cache.as_ref().filter(|o| o.key == key) {
-            return order.clone();
-        }
-        let order = Arc::new(
-            match cache.as_ref().filter(|o| Self::only_added(&o.key, &key)) {
-                Some(_) => {
-                    let before = cache.take().expect("the order checked");
-                    // In place when nobody else holds the order (the view of the last event
-                    // is gone by now); a copy when one does.
-                    let before = Arc::try_unwrap(before).unwrap_or_else(|held| RowOrder {
-                        key: held.key.clone(),
-                        rows: held.rows.clone(),
-                    });
-                    self.merged_order(before, key)
-                }
-                None => self.sorted_order(key),
-            },
-        );
-        *cache = Some(order.clone());
-        order
-    }
-
-    /// Whether `now` differs from `before` only by Hits added to Sources.
-    fn only_added(before: &RowOrderKey, now: &RowOrderKey) -> bool {
-        before.epoch == now.epoch
-            && before.sort == now.sort
-            && before.sources.len() == now.sources.len()
-            && before
-                .sources
-                .iter()
-                .zip(&now.sources)
-                .all(|((was, was_len), (is, len))| was == is && was_len <= len)
-    }
-
-    /// The Hits of the checked Sources from `skip[pos]` on, with the text they sort by, in order.
-    fn sorted_hits(&self, sort: Order, skip: impl Fn(usize) -> usize) -> Vec<(String, u32, u32)> {
-        let mut keyed: Vec<(String, u32, u32)> = self
-            .sources
-            .iter()
-            .enumerate()
-            .filter(|(_, state)| state.checked)
-            .flat_map(|(pos, state)| {
-                state
-                    .hits
-                    .iter()
-                    .enumerate()
-                    .skip(skip(pos))
-                    .map(move |(i, hit)| (hit_fold_key(sort, hit), pos as u32, i as u32))
-            })
-            .collect();
-        count(&self.work.hits_ordered, keyed.len());
-        // Stable: equal Hits keep their Source's order, then the order they arrived in.
-        keyed.sort_by(|(fa, pa, ia), (fb, pb, ib)| {
-            let a = &self.sources[*pa as usize].hits[*ia as usize];
-            let b = &self.sources[*pb as usize].hits[*ib as usize];
-            compare_hits(sort, a, fa, b, fb)
-                .then(pa.cmp(pb))
-                .then(ia.cmp(ib))
-        });
-        keyed
-    }
-
-    fn sorted_order(&self, key: RowOrderKey) -> RowOrder {
-        count(&self.work.orders_sorted, 1);
-        let rows = self
-            .sorted_hits(key.sort, |_| 0)
-            .into_iter()
-            .map(|(_, pos, i)| (pos, i))
-            .collect();
-        RowOrder { key, rows }
-    }
-
-    /// `before` with the Hits added since: each new Hit goes where a search for its place in
-    /// `before` (by the same comparison as the sort, then Source, then arrival) ends.
-    fn merged_order(&self, mut before: RowOrder, key: RowOrderKey) -> RowOrder {
-        count(&self.work.orders_merged, 1);
-        let sort = key.sort;
-        let added = self.sorted_hits(sort, |pos| before.key.sources[pos].1);
-        // The places the added Hits go to, among the rows before (a search for each one,
-        // beginning where the last one ended; one reused buffer for the text the sort compares).
-        let mut other_fold = String::new();
-        let mut places = Vec::with_capacity(added.len());
-        let mut from = 0;
-        for (fold, pos, i) in &added {
-            let hit = &self.sources[*pos as usize].hits[*i as usize];
-            let at = from
-                + before.rows[from..].partition_point(|&(p, j)| {
-                    let other = &self.sources[p as usize].hits[j as usize];
-                    hit_fold_key_into(&mut other_fold, sort, other);
-                    compare_hits(sort, other, &other_fold, hit, fold)
-                        .then(p.cmp(pos))
-                        .then(j.cmp(i))
-                        .is_lt()
-                });
-            places.push(at);
-            from = at;
-        }
-        // Made room at the end and filled from the back: the rows are moved once, in place,
-        // not copied into a new list of a million rows for every batch.
-        let old_len = before.rows.len();
-        before.rows.resize(old_len + added.len(), (0, 0));
-        let mut end = before.rows.len();
-        let mut copied_to = old_len;
-        for (k, (_, pos, i)) in added.iter().enumerate().rev() {
-            let at = places[k];
-            let moved = copied_to - at;
-            before.rows.copy_within(at..copied_to, end - moved);
-            end -= moved;
-            end -= 1;
-            before.rows[end] = (*pos, *i);
-            copied_to = at;
-        }
-        before.key = key;
-        before
-    }
-
     /// The Source position and index of the Hit `key` names, if held.
     fn find_hit(&self, key: &HitKey) -> Option<(usize, usize)> {
         let pos = self.position_of(&key.source)?;
@@ -3911,7 +3809,11 @@ impl SearchWindow {
             *indexed = 0;
             by_hash.clear();
         }
-        for (i, hit) in hits.iter().enumerate().skip(*indexed) {
+        for (i, hit) in hits
+            .iter_from(*indexed)
+            .enumerate()
+            .map(|(k, h)| (*indexed + k, h))
+        {
             by_hash
                 .entry(path_hash(hit.published_path()))
                 .or_insert(i as u32);
@@ -4848,7 +4750,8 @@ impl SearchWindow {
                 Some(self.row_data(pos as usize, i as usize).row)
             })
             .flatten();
-        let rows_empty = rows_len == 0;
+        // Hits not yet ordered are not shown yet, but they are there
+        let rows_empty = checked().all(|s| s.hits.is_empty());
         let focused_row = self
             .focused_hit
             .as_ref()
@@ -6008,7 +5911,8 @@ impl SearchWindow {
             for pos in 0..self.sources.len() {
                 if self.sources[pos].narrow.narrowed_in != Some(generation) {
                     self.materialize_source(pos);
-                    self.sources[pos].clear_result();
+                    let old = self.sources[pos].clear_result();
+                    self.discard(old);
                 }
             }
             self.hits_replaced();
@@ -6033,37 +5937,6 @@ impl SearchWindow {
         state.incomplete = true;
         state.streaming = false;
         state.refresh_pending = false;
-    }
-
-    /// The Hit that stays fixed on screen while a stream inserts Hits, with
-    /// its Source's position: the selected row (the one last clicked, else
-    /// the topmost) if it is visible, otherwise the top visible row.
-    fn anchor(&self) -> Option<Anchor> {
-        let order = self.row_order();
-        let visible = self.scroll_top..self.scroll_top + self.visible_rows;
-        // the Hit last clicked if it is selected and shown, else the topmost selected row in view
-        let selected = self
-            .range_anchor
-            .as_ref()
-            .filter(|k| self.is_selected(k))
-            .and_then(|k| self.row_position(&order, k))
-            .filter(|i| visible.contains(i))
-            .or_else(|| {
-                visible
-                    .clone()
-                    .take_while(|&at| at < order.rows.len())
-                    .find(|&at| {
-                        let (pos, i) = order.rows[at];
-                        self.is_selected_hit(pos as usize, i as usize)
-                    })
-            });
-        let at =
-            selected.or_else(|| (self.scroll_top < order.rows.len()).then_some(self.scroll_top))?;
-        let (pos, i) = order.rows[at];
-        Some(Anchor {
-            hit: self.sources[pos as usize].hits[i as usize].clone(),
-            source_pos: pos as usize,
-        })
     }
 
     /// A Server search for the current Query is waiting to start or still running.
@@ -6106,7 +5979,8 @@ impl SearchWindow {
         state.narrow.forget();
         if clear_hits {
             self.materialize_source(pos);
-            self.sources[pos].clear_result();
+            let old = self.sources[pos].clear_result();
+            self.discard(old);
             self.hits_replaced();
         }
     }
