@@ -12,10 +12,13 @@ See spec story 5 and "The Viewer moves into the model".
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Model: open on a focused Hit, close on `ViewerClosed`, on the focus leaving Results and on the focused Hit going away
 - [ ] Model: `ViewerOpened` without a focused Hit (or one the Viewer cannot show) leaves it closed
 - [ ] Existing `web/tests/viewer.test.ts` and `app.test.ts` Viewer tests pass against the model-driven Viewer
 
 ## Comments
+
+- The viewerKind check moved into core: `ViewerOpened` opens only when `search_window::viewer_shows` (picture, SVG or video by extension, the same kinds as the web's `viewerKind`) holds for a file the viewer may see (`content_allowed`). The model has to decide this itself so that a restored `viewer=1` (ticket on restoring) can open the Viewer without a host. `viewer_shows` is `by_extension(name)` being Image, Svg or Video: `ContentKind` and `by_extension` now live in the ungated `content_kind.rs`, which `content.rs` re-exports, so Rust has one list; the web keeps `viewerKind` only to tell image from video in `MediaViewer`, to pick the Enter key and for stepping past Hits the Viewer cannot show.
+- The close rule is in `settle_viewer` (after each event): closed when the Query is empty (start panel) or the focused Hit is no longer among the rows. A Hit that comes back does not reopen it.

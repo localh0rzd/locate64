@@ -69,7 +69,7 @@
   // The Viewer: the focused picture or video, large, in a dialog over the window (Enter on the Hit, or a click on
   // its picture once it has the focus). On the web Enter on a Hit opens nothing else (the model has no Open there), so the page takes it.
   // While it is open it is the window's dialog: it has the keys and the focus, the window is inert.
-  let viewer = $state(false);
+  const viewer = $derived(view.viewer_open);
   const blocked = $derived(modal || viewer);
   // While the results come in the focused Hit may move out of the rows the view holds for a moment: the Viewer
   // keeps showing it rather than go blank.
@@ -85,14 +85,23 @@
   // the direction the Viewer goes past Hits it cannot show, while the focus moves one by one beyond the rows the view holds
   let seeking: 1 | -1 | 0 = 0;
   function openViewer(row: Row) {
-    if (viewerKind(row)) viewer = true;
+    if (viewerKind(row)) send("ViewerOpened");
   }
   function closeViewer() {
-    viewer = false;
-    seeking = 0;
-    // the Hit seen last keeps the focus, in the list it came from
-    setTimeout(() => results?.focus(), 0);
+    send("ViewerClosed");
   }
+  // However the Viewer closes (Escape, or the model: the Hit went away), the Hit seen last keeps the focus, in the list it came from.
+  let wasViewer = false;
+  $effect(() => {
+    const open = viewer;
+    untrack(() => {
+      if (wasViewer && !open) {
+        seeking = 0;
+        setTimeout(() => results?.focus(), 0);
+      }
+      wasViewer = open;
+    });
+  });
   function step(direction: 1 | -1) {
     const target = neighbour(view, direction);
     if (target === null) {
@@ -112,8 +121,7 @@
   $effect(() => {
     if (!viewer) return;
     const row = focusedRow(view);
-    // the Hits went away (another Query, the Source unchecked): nothing is left to view
-    if (view.focused_hit === null || view.mode !== "Results") return untrack(closeViewer);
+    // the model closes the Viewer when the Hits went away (another Query, the Source unchecked)
     if (seeking === 0 || !row) return;
     if (viewerKind(row)) {
       seeking = 0;

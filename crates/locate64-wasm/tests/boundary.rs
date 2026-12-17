@@ -663,3 +663,35 @@ fn a_hit_link_is_routed_and_its_event_drives_the_window() {
     dispatch(&mut m, json!("HitLinkGone"));
     assert_eq!(view(&m)["hit_link_gone"], true);
 }
+
+#[test]
+fn the_viewer_events_and_field_cross_the_boundary() {
+    let mut m = Model::new(
+        SOURCES,
+        r#"{"web": true, "content_permission": true, "time_zone": "Europe/Berlin"}"#,
+    )
+    .expect("model");
+    dispatch(
+        &mut m,
+        json!({"SourceToggled": {"source": "docs", "checked": false}}),
+    );
+    let hit = json!({
+        "database": "Media", "path": "/srv/media/beach.png", "type": "file",
+        "size": 12, "folder_size": null, "entry_count": null, "mtime": 1700000000,
+        "btime": null, "name_match_ranges": [], "path_match_ranges": [],
+        "rank_class": "prefix"
+    });
+    show_hits(&mut m, json!([hit]), 1);
+    assert_eq!(view(&m)["viewer_open"], false);
+    // nothing is focused yet, so the Viewer stays closed
+    dispatch(&mut m, json!("ViewerOpened"));
+    assert_eq!(view(&m)["viewer_open"], false);
+    dispatch(
+        &mut m,
+        json!({"HitClicked": {"hit": {"source": "media", "published_path": "/srv/media/beach.png"}, "modifier": "Plain"}}),
+    );
+    dispatch(&mut m, json!("ViewerOpened"));
+    assert_eq!(view(&m)["viewer_open"], true);
+    dispatch(&mut m, json!("ViewerClosed"));
+    assert_eq!(view(&m)["viewer_open"], false);
+}

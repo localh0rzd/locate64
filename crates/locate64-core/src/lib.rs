@@ -13,6 +13,7 @@ mod civil;
 mod config;
 #[cfg(feature = "content")]
 pub mod content;
+mod content_kind;
 mod databases;
 mod display;
 mod exclude;

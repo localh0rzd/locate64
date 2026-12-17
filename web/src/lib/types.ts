@@ -190,6 +190,8 @@ export interface ViewState {
   history_requestable: boolean;
   /** A followed Hit link leads nowhere the viewer can see (`HitLinkGoneDismissed` takes the message down). */
   hit_link_gone: boolean;
+  /** The Viewer is open on the focused Hit (`ViewerOpened` / `ViewerClosed`; the model closes it when the Hit goes away). */
+  viewer_open: boolean;
   warning: Message | null;
   /** A checked Source's last search was refused with 429 (`status-rate-limited`). */
   rate_limited: Message | null;

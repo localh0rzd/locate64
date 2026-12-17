@@ -803,6 +803,14 @@ pub enum SearchWindowEvent {
     /// A Hit link was followed and the route said `Gone`: the window opens
     /// as usual with `ViewState::hit_link_gone` set.
     HitLinkGone,
+    /// The Viewer was asked for (Enter on a picture or video, a click on it).
+    /// It opens only on the focused Hit when the Viewer can show it (a
+    /// picture or a video whose content the signed-in User or Guest may see); otherwise
+    /// nothing happens.
+    ViewerOpened,
+    /// The Viewer was closed. It also closes by itself when the focused Hit
+    /// goes away or the results give way to the start panel.
+    ViewerClosed,
     /// The "This Hit no longer exists or you can't see it" message was
     /// dismissed ("Back to search"): it goes, and so does the exact
     /// Query a followed link left in the field.
@@ -2002,6 +2010,8 @@ pub struct ViewState {
     /// normal search window (`HitLinkGoneDismissed`). The same for a missing
     /// Permission and a Hit that is not there.
     pub hit_link_gone: bool,
+    /// The Viewer is open on the focused Hit (`ViewerOpened`).
+    pub viewer_open: bool,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Set while a checked Source's last search was refused with 429, either
@@ -2520,6 +2530,8 @@ pub struct SearchWindow {
     link_unchecked: Vec<SourceId>,
     /// See `ViewState::hit_link_gone`.
     hit_link_gone: bool,
+    /// See `ViewState::viewer_open`.
+    viewer_open: bool,
     /// The Preview a followed link opened: for this session only, the stored
     /// `preview_open` stays as it was.
     link_preview: bool,
@@ -2751,6 +2763,7 @@ impl SearchWindow {
             link_checked_revision: None,
             link_unchecked: Vec::new(),
             hit_link_gone: false,
+            viewer_open: false,
             link_preview: false,
             saved_search_notice: None,
             skipped_seen: Vec::new(),
@@ -2856,6 +2869,7 @@ impl SearchWindow {
         let mut budget = order::Budget::new(clock.as_deref());
         let rows_made = self.rows_slice(&mut budget);
         self.settle_hit_link();
+        self.settle_viewer();
         let stream_ended = self.existence_owed && !self.sources.iter().any(|s| s.streaming);
         if stream_ended {
             self.existence_owed = false;
@@ -3101,6 +3115,8 @@ impl SearchWindow {
             }
             SearchWindowEvent::HitLinkFollowed { link } => self.follow_hit_link(link),
             SearchWindowEvent::HitLinkGone => self.hit_link_gone = true,
+            SearchWindowEvent::ViewerOpened => self.viewer_open = self.focused_hit_viewable(),
+            SearchWindowEvent::ViewerClosed => self.viewer_open = false,
             SearchWindowEvent::HitLinkGoneDismissed => {
                 let restore = std::mem::take(&mut self.link_unchecked);
                 let query = self.link_query.take();
@@ -4143,6 +4159,42 @@ impl SearchWindow {
         }
     }
 
+    /// Where the focused Hit is among the shown rows: `None` on the start
+    /// panel, without a focused Hit, or when it is not shown. Also the row
+    /// order the position is in.
+    fn focused_position(&self) -> Option<(Arc<RowOrder>, usize)> {
+        if self.is_start_panel() {
+            return None;
+        }
+        let key = self.focused_hit.as_ref()?;
+        let order = self.row_order();
+        let at = self.row_position(&order, key)?;
+        Some((order, at))
+    }
+
+    /// Whether the focused Hit is shown and is one the Viewer can show: a
+    /// picture or a video, a file whose content the signed-in User or Guest
+    /// may see.
+    fn focused_hit_viewable(&self) -> bool {
+        let Some((order, at)) = self.focused_position() else {
+            return false;
+        };
+        let (pos, i) = order.rows[at];
+        let state = &self.sources[pos as usize];
+        let hit = &state.hits[i as usize];
+        hit.kind() == crate::EntryKind::File
+            && viewer_shows(hit.name())
+            && self.content_allowed(&state.source, hit)
+    }
+
+    /// The Viewer closes when there is nothing left to view: the results gave
+    /// way to the start panel, or the focused Hit is no longer shown.
+    fn settle_viewer(&mut self) {
+        if self.viewer_open && self.focused_position().is_none() {
+            self.viewer_open = false;
+        }
+    }
+
     fn click(&mut self, hit: HitKey, modifier: ClickModifier) {
         if self.select(hit, modifier) {
             self.record_history();
@@ -4632,6 +4684,7 @@ impl SearchWindow {
             history_highlight: self.history_highlight(),
             history_requestable: self.history_requestable(),
             hit_link_gone: self.hit_link_gone,
+            viewer_open: self.viewer_open,
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: focused_row.and(self.focused_hit.clone()),
@@ -5929,6 +5982,16 @@ impl SearchWindow {
     fn is_start_panel(&self) -> bool {
         self.query.trim().is_empty()
     }
+}
+
+/// Whether the Viewer can show a file with this `name`, by its extension: a
+/// picture (SVG included) or a video.
+fn viewer_shows(name: &str) -> bool {
+    use crate::content_kind::{ContentKind, by_extension};
+    matches!(
+        by_extension(name),
+        ContentKind::Image | ContentKind::Svg | ContentKind::Video
+    )
 }
 
 /// "Database '<name>' is no longer available" for the removed Sources; with

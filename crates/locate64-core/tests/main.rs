@@ -39,6 +39,7 @@ mod search_window_saved;
 mod search_window_selection;
 mod search_window_sort;
 mod search_window_stream;
+mod search_window_viewer;
 mod search_window_views;
 mod search_window_web;
 mod search_window_web_links;

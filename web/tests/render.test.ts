@@ -861,6 +861,19 @@ describe.skipIf(!built)("the Viewer shows a picture or a video large, over the w
     expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(false);
   });
 
+  it("closes when a new Query's answer lacks the focused Hit, and the focus goes back to the results list", async () => {
+    const hits: object[] = [...HITS];
+    const opened = await searched(hits);
+    await fireEvent.click(rowOf("beach-a.png"));
+    await view("beach-a.png");
+    await screen.findByRole("dialog", { name: "beach-a.png" });
+    hits.length = 0;
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "nothing" } });
+    await opened.runTimers();
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector(".scroller")));
+  });
+
   it("closes with Escape wherever the focus is, and the window takes the keys again", async () => {
     await searched();
     await fireEvent.click(rowOf("beach-a.png"));

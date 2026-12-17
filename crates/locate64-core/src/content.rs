@@ -5,6 +5,9 @@
 //! no access checks: callers hand it bytes.
 use std::io::Read;
 
+pub use crate::content_kind::ContentKind;
+use crate::content_kind::by_extension;
+
 mod archive;
 mod thumbnail;
 pub use archive::{ArchiveEntry, ArchiveError, ArchiveLimits, ArchiveListing, archive_listing};
@@ -12,19 +15,6 @@ pub use thumbnail::{
     Pixels, THUMBNAIL_BUCKETS, Thumbnail, ThumbnailError, ThumbnailFormat, ThumbnailLimits,
     decode_rgba, svg_thumbnail, thumbnail,
 };
-
-/// What a file is, from its extension and magic bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContentKind {
-    Text,
-    Image,
-    Svg,
-    Pdf,
-    Audio,
-    Video,
-    Archive,
-    Other,
-}
 
 /// How a text preview was decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,28 +176,6 @@ pub fn mime_for(name: &str, head: &[u8]) -> Option<&'static str> {
         "otf" => "font/otf",
         _ => return None,
     })
-}
-
-fn by_extension(name: &str) -> ContentKind {
-    use ContentKind::*;
-    let ext = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
-        _ => return Other,
-    };
-    match ext.as_str() {
-        "txt" | "log" | "md" | "markdown" | "rst" | "csv" | "tsv" | "json" | "yaml" | "yml"
-        | "toml" | "ini" | "cfg" | "conf" | "xml" | "html" | "htm" | "css" | "js" | "ts" | "rs"
-        | "py" | "c" | "h" | "cpp" | "hpp" | "java" | "go" | "rb" | "sh" | "sql" | "tex" => Text,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "avif" => Image,
-        "svg" => Svg,
-        "pdf" => Pdf,
-        "zip" | "rar" | "tar" | "gz" | "tgz" | "xz" | "txz" | "zst" | "bz2" | "tbz2" | "7z" => {
-            Archive
-        }
-        "mp3" | "ogg" | "oga" | "wav" | "flac" | "m4a" | "aac" | "opus" => Audio,
-        "mp4" | "m4v" | "webm" | "mkv" | "avi" | "mov" => Video,
-        _ => Other,
-    }
 }
 
 /// The first `max_bytes` of what `reader` yields, decoded as text, or `None`
