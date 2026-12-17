@@ -103,3 +103,13 @@ fn a_normalised_link_server_finds_the_config_spelling_and_the_draft_uses_it() {
     w.send(Ev::RemapRuleDraftConfirmed);
     assert_eq!(w.view().remap.servers[0].rules.len(), 1);
 }
+
+#[test]
+fn a_draft_opens_the_category_that_holds_the_remap_rules() {
+    let mut w = window();
+    w.send(draft_request());
+    assert_eq!(
+        w.view().category,
+        locate64_core::settings_window::SettingsCategory::WebLinks
+    );
+}

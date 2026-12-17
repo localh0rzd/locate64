@@ -101,6 +101,15 @@ pub struct RemapServerView {
     pub rules: Vec<RemapRuleView>,
     /// Why the last edit was refused (`settings-remap-error-*`).
     pub error: Option<Message>,
+    /// The rule whose refused edit `error` is about; `None` when the error is
+    /// of an add (or there is none).
+    pub error_row: Option<usize>,
+    /// The rule the last move put at this position: the window keeps the
+    /// keyboard on it, so that a repeated Alt+Up moves the same rule.
+    pub moved_row: Option<usize>,
+    /// Counts the moves: a rule moved to the same position again is a new
+    /// move, which the window follows with the keyboard again.
+    pub move_serial: u64,
     /// What the "add a rule" row holds: the Published-path prefix typed so far.
     pub new_from: String,
     /// What the "add a rule" row holds: the target typed so far.
@@ -173,6 +182,9 @@ enum Import {
 #[derive(Default)]
 struct ServerUi {
     error: Option<Message>,
+    error_row: Option<usize>,
+    moved_row: Option<usize>,
+    move_serial: u64,
     new_from: String,
     new_to: String,
     test_path: String,
@@ -308,6 +320,14 @@ impl RemapSection {
         change: RemapChange,
     ) -> bool {
         let ui = self.servers.entry(server.to_string()).or_default();
+        let edited = match &change {
+            RemapChange::Edit(i, _) => Some(*i),
+            _ => None,
+        };
+        let moved = match &change {
+            RemapChange::Move(_, to) => Some(*to),
+            _ => None,
+        };
         let result = match change {
             RemapChange::Add(rule) => check_rule(&rule).map(|rule| rules.push(rule)),
             RemapChange::Edit(i, rule) if i < rules.len() => {
@@ -327,10 +347,16 @@ impl RemapSection {
         match result {
             Ok(()) => {
                 ui.error = None;
+                ui.error_row = None;
+                ui.moved_row = moved;
+                if moved.is_some() {
+                    ui.move_serial += 1;
+                }
                 true
             }
             Err(e) => {
                 ui.error = Some(e);
+                ui.error_row = edited;
                 false
             }
         }
@@ -518,6 +544,9 @@ impl RemapSection {
                 })
                 .collect(),
             error: ui.error.clone(),
+            error_row: ui.error.as_ref().and(ui.error_row),
+            moved_row: ui.moved_row,
+            move_serial: ui.move_serial,
             new_from: ui.new_from.clone(),
             new_to: ui.new_to.clone(),
             config_error,

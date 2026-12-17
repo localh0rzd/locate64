@@ -943,6 +943,46 @@ pub fn message_text(message: &Message) -> String {
         "settings-servers-error-revoke-failed" => {
             "Could not revoke the API token on the Server.".into()
         }
+        "settings-remap-first-match-wins" => "The first matching rule wins".into(),
+        "settings-remap-error-from-empty" => "The Published path is empty".into(),
+        "settings-remap-error-from-not-absolute" => "The Published path must start with /".into(),
+        "settings-remap-error-to-empty" => "The target is empty".into(),
+        "settings-remap-error-to-malformed" => {
+            "The target must be an absolute path on this machine".into()
+        }
+        "settings-remap-warning-target-missing" => {
+            "This folder does not exist on this computer".into()
+        }
+        "settings-remap-warning-target-unreachable" => {
+            "This folder could not be checked".into()
+        }
+        "ui-settings-remap" => "Remap rules".into(),
+        "ui-settings-remap-from" => "Published path".into(),
+        "ui-settings-remap-to" => "Target on this machine".into(),
+        "ui-settings-remap-add" => "Add rule".into(),
+        "ui-settings-remap-test" => "Test a path".into(),
+        "ui-settings-remap-no-match" => "No rule matches".into(),
+        "ui-settings-remap-import" => "Import suggested rules".into(),
+        "ui-settings-remap-suggestions" => "Suggested rules".into(),
+        "ui-settings-remap-present" => "already a rule".into(),
+        "ui-settings-remap-no-suggestions" => "The Server suggests no rules".into(),
+        "ui-settings-remap-remove" => "Remove".into(),
+        "ui-settings-remap-move-up" => "Move up".into(),
+        "ui-settings-remap-move-down" => "Move down".into(),
+        "ui-settings-remap-cancel" => "Cancel".into(),
+        "ui-settings-remap-from-example" => "/mnt/tank/media".into(),
+        "ui-settings-remap-test-placeholder" => "/published/path/to/file.txt".into(),
+        "ui-settings-remap-matched" => "matched".into(),
+        "ui-settings-remap-fetching" => "Fetching the suggested rules\u{2026}".into(),
+        "ui-settings-remap-matched-rule" => {
+            format!("Matched rule {}", arg_text(&message.args, "number"))
+        }
+        "ui-settings-remap-config-error" => format!(
+            "Rule {} in the config file: {}",
+            arg_text(&message.args, "number"),
+            arg_text(&message.args, "reason")
+        ),
+        "ui-settings-remap-import-selected" => "Add the selected rules".into(),
         "settings-remap-error-suggestions-not-signed-in" => {
             "You are not signed in to this Server: sign in again.".into()
         }

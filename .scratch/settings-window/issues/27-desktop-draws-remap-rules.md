@@ -14,13 +14,14 @@ The model side is done and tested (settings-window/10, `crates/locate64-core/src
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] GUI tests for the rows module: lines for no Server, one Server with rules, an error, a target warning, a test match and no match, import in progress / failed / listing; each control sends its model event
-- [ ] An add, edit, remove and reorder from the window changes `config.toml` (`[[servers."<url>".remap]]`) and the search window's Path column follows
-- [ ] `open_at_remap` opens on the section with the draft
+- [x] GUI tests for the rows module: lines for no Server, one Server with rules, an error, a target warning, a test match and no match, import in progress / failed / listing; each control sends its model event
+- [x] An add, edit, remove and reorder from the window changes `config.toml` (`[[servers."<url>".remap]]`) and the search window's Path column follows
+- [x] `open_at_remap` opens on the section with the draft
 - [ ] Hand check on Linux (nested Xwayland); hand check on Windows with a `Z:\` target
 
 ## Comments
 
 - 2026-12-17: filed at the user's request (they need drive-letter targets in the Windows GUI). Taken out of settings-window/26, which keeps the other missing sections.
+- 2026-12-18, close-out: implemented, two review rounds. Rows module `settings_remap_rows.rs`, section on the Web links page below Web links. Move up / Move down buttons and Alt+Up / Alt+Down instead of drag (no Slint list here offers drag). Rule fields save on Return or blur; a refused edit's reason and the target warning sit in a caption line each row always reserves. Model additions: `RemapServerView.error_row`, `moved_row`, `move_serial` (focus follows a moved rule); `RemapRuleDraftRequested` now opens the Web links category. Left for a person: the hand checks (layout, Alt+Up / Alt+Down focus, a `Z:\` target on Windows). Known limit: focus after a move lands on the Published-path field even when the target field had it.

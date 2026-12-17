@@ -81,6 +81,46 @@ export struct WebLinkLineData {
     saving: bool,
 }
 
+// Which controls a line of the Remap rules section has (see settings_remap_rows.rs).
+export enum RemapKind { intro, draft, server, config-error, row, add-form, error, test-path, test-result, import-tools, suggestion, import-actions, suggestions-heading }
+
+// What a button of a Remap rules line asks for.
+export enum RemapAct { remove, move-up, move-down, import, toggle, confirm-import, cancel-import, draft-confirm, draft-cancel }
+
+export struct RemapLineData {
+    kind: RemapKind,
+    text: string,
+    from: string,
+    to: string,
+    note: string,
+    warning: string,
+    matched: bool,
+    can-up: bool,
+    can-down: bool,
+    enabled: bool,
+    selected: bool,
+    busy: bool,
+    focus-serial: int,
+}
+
+// The fixed texts of the Remap rules section (settings_remap_rows.rs `RemapLabels`).
+export struct RemapLabelsData {
+    title: string,
+    from: string,
+    to: string,
+    add: string,
+    test: string,
+    import-selected: string,
+    remove: string,
+    move-up: string,
+    move-down: string,
+    cancel: string,
+    placeholder-from: string,
+    placeholder-test: string,
+    matched: string,
+    placeholder-to: string,
+}
+
 export struct CredLineData {
     kind: CredKind,
     text: string,
@@ -282,6 +322,37 @@ global RowControl {
     /// The width of a row's More button (`MoreSlot`), kept empty by rows that have none
     /// so their buttons line up with those of rows that do.
     out property <length> more: 36px;
+}
+
+/// The two fields of a Remap rule. A change is sent when a field is done (Return or the focus
+/// leaving), never per key: a half-typed target must not be written, checked or followed by the
+/// search window. The first field takes the keyboard when `focus-serial` changes to a number
+/// other than 0 (the rule a move just put on this line), so a repeated Alt+Up keeps moving it.
+component RemapFields inherits HorizontalLayout {
+    in property <string> from;
+    in property <string> to;
+    in property <string> placeholder-from;
+    in property <string> placeholder-to;
+    in property <int> focus-serial;
+    callback committed(string, string);
+    spacing: Spacing.s;
+    changed focus-serial => { if self.focus-serial != 0 { row-from.focus(); } }
+    // The texts as they are now, for a command that must not lose them.
+    public function commit() { root.committed(row-from.text, row-to.text); }
+    row-from := SyncedEdit {
+        horizontal-stretch: 1;
+        min-width: 60px;
+        placeholder-text: root.placeholder-from;
+        value: root.from;
+        committed => { root.committed(row-from.text, row-to.text); }
+    }
+    row-to := SyncedEdit {
+        horizontal-stretch: 1;
+        min-width: 60px;
+        placeholder-text: root.placeholder-to;
+        value: root.to;
+        committed => { root.committed(row-from.text, row-to.text); }
+    }
 }
 
 /// A button of a list row or an add row: at least `RowControl.button` wide.
@@ -1583,6 +1654,8 @@ export component SettingsWindow inherits Window {
     in property <[AccessLineData]> access-lines;
     in property <[SyncLineData]> sync-lines;
     in property <[WebLinkLineData]> web-link-lines;
+    in property <[RemapLineData]> remap-lines;
+    in property <RemapLabelsData> remap-labels;
     // what the empty Web links page says (settings_web_links_rows.rs `empty_note`)
     in property <string> web-links-note;
     // the category list, and which sections the open category shows (settings_page.rs)
@@ -1673,6 +1746,12 @@ export component SettingsWindow inherits Window {
     callback web-link-url-edited(int, string);
     callback web-link-added(int, string, string);
     callback web-link-test-edited(int, string);
+    callback remap-press(int, RemapAct);
+    callback remap-committed(int, string, string);
+    callback remap-new-edited(int, string, string);
+    callback remap-added(int, string, string);
+    callback remap-test-edited(int, string);
+    callback remap-draft-target-edited(int, string);
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
@@ -2220,6 +2299,139 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.xs;
                         Text { text: line.text; wrap: word-wrap; }
                         if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                    }
+                }
+            }
+            if root.remap-lines.length > 0 : VerticalLayout {
+                spacing: Spacing.s;
+                SectionHeader { text: root.remap-labels.title; }
+                for line[i] in root.remap-lines : VerticalLayout {
+                    spacing: Spacing.xs;
+                    if line.kind == RemapKind.intro : Text { text: line.text; wrap: word-wrap; color: Pal.muted; }
+                    if line.kind == RemapKind.draft : ListRow {
+                        Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; }
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            Text { text: line.from; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            SyncedEdit {
+                                horizontal-stretch: 2;
+                                min-width: 60px;
+                                placeholder-text: root.remap-labels.placeholder-to;
+                                value: line.to;
+                                take-focus: true;
+                                edited(t) => { root.remap-draft-target-edited(i, t); }
+                            }
+                            RowButton { text: root.remap-labels.add; clicked => { root.remap-press(i, RemapAct.draft-confirm); } }
+                            RowButton { text: root.remap-labels.cancel; clicked => { root.remap-press(i, RemapAct.draft-cancel); } }
+                        }
+                        if line.note != "" : Text { text: line.note; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
+                    }
+                    if line.kind == RemapKind.server : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; }
+                    if line.kind == RemapKind.config-error : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
+                    if line.kind == RemapKind.row : ListRow {
+                        // Alt+Up / Alt+Down in either field moves the rule (no list here offers drag). What is
+                        // typed is committed first, to this rule, before it moves.
+                        FocusScope {
+                            focus-on-click: false;
+                            focus-on-tab-navigation: false;
+                            capture-key-pressed(e) => {
+                                if e.modifiers.alt && (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                                    fields.commit();
+                                    root.remap-press(i, e.text == Key.UpArrow ? RemapAct.move-up : RemapAct.move-down);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                fields := RemapFields {
+                                    horizontal-stretch: 1;
+                                    from: line.from;
+                                    to: line.to;
+                                    placeholder-from: root.remap-labels.placeholder-from;
+                                    placeholder-to: root.remap-labels.placeholder-to;
+                                    focus-serial: line.focus-serial;
+                                    committed(f, t) => { root.remap-committed(i, f, t); }
+                                }
+                                RowButton { text: root.remap-labels.move-up; enabled: line.can-up; clicked => { root.remap-press(i, RemapAct.move-up); } }
+                                RowButton { text: root.remap-labels.move-down; enabled: line.can-down; clicked => { root.remap-press(i, RemapAct.move-down); } }
+                                RowButton { text: root.remap-labels.remove; clicked => { root.remap-press(i, RemapAct.remove); } }
+                                // beside the fields, always there, so a match moves nothing
+                                Text { text: line.matched ? "\u{2190} " + root.remap-labels.matched : ""; min-width: 80px; font-size: Type.caption; color: Pal.accent; vertical-alignment: center; }
+                            }
+                        }
+                        // The refused edit's reason, or the target's warning: always one line, so nothing below moves when it comes.
+                        note-line := Text {
+                            text: line.note != "" ? line.note : line.warning;
+                            font-size: Type.caption;
+                            color: line.note != "" ? Pal.error : Pal.muted;
+                            overflow: elide;
+                            wrap: no-wrap;
+                            min-height: Type.caption * 1.4;
+                            max-height: Type.caption * 1.4;
+                            if note-line.text != "" : Tooltip { text: @markdown("\{note-line.text}"); }
+                        }
+                    }
+                    if line.kind == RemapKind.add-form : HorizontalLayout {
+                        spacing: Spacing.s;
+                        new-from := SyncedEdit {
+                            horizontal-stretch: 1;
+                            min-width: 60px;
+                            placeholder-text: root.remap-labels.from + " " + root.remap-labels.placeholder-from;
+                            value: line.from;
+                            edited(t) => { root.remap-new-edited(i, t, new-to.text); }
+                        }
+                        new-to := SyncedEdit {
+                            horizontal-stretch: 1;
+                            min-width: 60px;
+                            placeholder-text: root.remap-labels.to + " " + root.remap-labels.placeholder-to;
+                            value: line.to;
+                            edited(t) => { root.remap-new-edited(i, new-from.text, t); }
+                        }
+                        RowButton { text: root.remap-labels.add; clicked => { root.remap-added(i, new-from.text, new-to.text); } }
+                    }
+                    if line.kind == RemapKind.error : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
+                    if line.kind == RemapKind.test-path : HorizontalLayout {
+                        spacing: Spacing.m;
+                        Text { text: root.remap-labels.test; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { placeholder-text: root.remap-labels.placeholder-test; value: line.text; edited(t) => { root.remap-test-edited(i, t); } }
+                    }
+                    if line.kind == RemapKind.test-result : VerticalLayout {
+                        spacing: Spacing.xs;
+                        Text { text: line.text; wrap: word-wrap; }
+                        if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                    }
+                    if line.kind == RemapKind.import-tools : VerticalLayout {
+                        spacing: Spacing.xs;
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            alignment: start;
+                            RowButton { text: line.text; enabled: line.enabled; clicked => { root.remap-press(i, RemapAct.import); } }
+                            if line.busy : Spinner { indeterminate: true; width: RowControl.height; height: RowControl.height; }
+                        }
+                        if line.note != "" : Text { text: line.note; color: line.busy ? Pal.muted : Pal.error; wrap: word-wrap; }
+                    }
+                    if line.kind == RemapKind.suggestions-heading : Text { text: line.text; font-weight: Type.strong-weight; }
+                    if line.kind == RemapKind.suggestion : HorizontalLayout {
+                        spacing: Spacing.s;
+                        SyncedCheck {
+                            text: line.from + " \u{2192} " + line.to;
+                            value: line.selected;
+                            enabled: line.enabled;
+                            horizontal-stretch: 1;
+                            toggled => { root.remap-press(i, RemapAct.toggle); }
+                        }
+                        if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
+                    }
+                    if line.kind == RemapKind.import-actions : VerticalLayout {
+                        spacing: Spacing.xs;
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            alignment: start;
+                            RowButton { text: root.remap-labels.import-selected; enabled: line.enabled; clicked => { root.remap-press(i, RemapAct.confirm-import); } }
+                            RowButton { text: root.remap-labels.cancel; clicked => { root.remap-press(i, RemapAct.cancel-import); } }
+                        }
+                        if line.note != "" : Text { text: line.note; color: Pal.muted; wrap: word-wrap; }
                     }
                 }
             }

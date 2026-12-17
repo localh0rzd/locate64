@@ -6,10 +6,11 @@ use crate::{
     AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
     CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
     FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MainWindow, MountLimitData, Preset,
-    PresetData, PromptData, PromptDialog, ServerRowData, SessionsDialog, SettingsLine,
-    SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData,
-    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
-    WebLinkAct as UiWebLinkAct, WebLinkKind as UiWebLinkKind, WebLinkLineData,
+    PresetData, PromptData, PromptDialog, RemapAct as UiRemapAct, RemapKind as UiRemapKind,
+    RemapLabelsData, RemapLineData, ServerRowData, SessionsDialog, SettingsLine, SettingsWindow,
+    SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
+    UserAct as UiUserAct, UserKind as UiUserKind, UserLineData, WebLinkAct as UiWebLinkAct,
+    WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, FieldId, Platform, Secret, SettingsCategory,
@@ -42,6 +43,10 @@ use locate64_gui::settings_prefs_rows::{
 };
 use locate64_gui::settings_prompt::{
     Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
+};
+use locate64_gui::settings_remap_rows::{
+    RemapAct, RemapKind, RemapLabels, RemapLine, RemapRef, event as remap_event,
+    lines as remap_lines_of,
 };
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
@@ -162,8 +167,10 @@ struct Open {
     /// The deletion offer the prompt shows.
     sync_prompt: Option<DeletionPrompt>,
     web_link_lines: Rc<VecModel<WebLinkLineData>>,
+    remap_lines: Rc<VecModel<RemapLineData>>,
     /// What each line of the Web links section stands for.
     web_link_shown: Vec<(WebLinkRef, WebLinkLine)>,
+    remap_shown: Vec<(RemapRef, RemapLine)>,
     categories: Rc<VecModel<CategoryRowData>>,
     /// The add-folder wizard's own window, owned by this one.
     wizard: FolderWizardDialog,
@@ -312,9 +319,7 @@ fn deliver(generation: u64, host: &Arc<SettingsHost>, event: Ev) {
 }
 
 /// Shows the Settings window with a Remap rule for `prefix` on `server`
-/// half-filled (`RemapView::draft`).
-// TODO(settings-window): the window draws only the Databases section so far,
-// so the draft is in the model but not on screen yet.
+/// half-filled (`RemapView::draft`); the model opens its category.
 pub fn open_at_remap(env: &Environment, server: String, prefix: String) {
     open(env);
     dispatch(Some(Ev::RemapRuleDraftRequested { server, prefix }));
@@ -413,6 +418,9 @@ pub fn open(env: &Environment) {
     ui.set_sync_lines(sync_lines.clone().into());
     let web_link_lines = Rc::new(VecModel::default());
     ui.set_web_link_lines(web_link_lines.clone().into());
+    let remap_lines = Rc::new(VecModel::default());
+    ui.set_remap_lines(remap_lines.clone().into());
+    ui.set_remap_labels(remap_labels_data(&RemapLabels::new(cfg!(windows))));
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
     let categories = Rc::new(VecModel::default());
@@ -516,6 +524,8 @@ pub fn open(env: &Environment) {
             sync_prompt: None,
             web_link_lines,
             web_link_shown: Vec::new(),
+            remap_lines,
+            remap_shown: Vec::new(),
             categories,
             wizard,
             wizard_open: false,
@@ -804,6 +814,53 @@ fn wire(ui: &SettingsWindow) {
             WebLinkAct::Add {
                 prefix: prefix.into(),
                 url: url.into(),
+            },
+        )
+    });
+    ui.on_remap_press(|i, act| {
+        remap_act(
+            i,
+            match act {
+                UiRemapAct::Remove => RemapAct::Remove,
+                UiRemapAct::MoveUp => RemapAct::MoveUp,
+                UiRemapAct::MoveDown => RemapAct::MoveDown,
+                UiRemapAct::Import => RemapAct::Import,
+                UiRemapAct::Toggle => RemapAct::Toggle,
+                UiRemapAct::ConfirmImport => RemapAct::ConfirmImport,
+                UiRemapAct::CancelImport => RemapAct::CancelImport,
+                UiRemapAct::DraftConfirm => RemapAct::DraftConfirm,
+                UiRemapAct::DraftCancel => RemapAct::DraftCancel,
+            },
+        )
+    });
+    ui.on_remap_committed(|i, from, to| {
+        remap_act(
+            i,
+            RemapAct::Commit {
+                from: from.into(),
+                to: to.into(),
+            },
+        )
+    });
+    ui.on_remap_test_edited(|i, text| remap_act(i, RemapAct::TestEdited(text.into())));
+    ui.on_remap_draft_target_edited(|i, text| {
+        remap_act(i, RemapAct::DraftTargetEdited(text.into()))
+    });
+    ui.on_remap_new_edited(|i, from, to| {
+        remap_act(
+            i,
+            RemapAct::NewEdited {
+                from: from.into(),
+                to: to.into(),
+            },
+        )
+    });
+    ui.on_remap_added(|i, from, to| {
+        remap_act(
+            i,
+            RemapAct::Add {
+                from: from.into(),
+                to: to.into(),
             },
         )
     });
@@ -1327,6 +1384,19 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .collect(),
     );
     open.web_link_shown = web_link_shown;
+    let remap_shown = if page::shows(view, Sec::Remap) {
+        remap_lines_of(view)
+    } else {
+        Vec::new()
+    };
+    sync_rows(
+        &open.remap_lines,
+        remap_shown
+            .iter()
+            .map(|(_, l)| remap_line_data(l))
+            .collect(),
+    );
+    open.remap_shown = remap_shown;
     let cred_shown: Vec<_> = open
         .cred
         .lines(view)
@@ -1733,6 +1803,67 @@ fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
         can_save: l.can_save,
         saving: l.saving,
     }
+}
+
+fn remap_labels_data(l: &RemapLabels) -> RemapLabelsData {
+    RemapLabelsData {
+        title: l.title.clone().into(),
+        from: l.from.clone().into(),
+        to: l.to.clone().into(),
+        add: l.add.clone().into(),
+        test: l.test.clone().into(),
+        import_selected: l.import_selected.clone().into(),
+        remove: l.remove.clone().into(),
+        move_up: l.move_up.clone().into(),
+        move_down: l.move_down.clone().into(),
+        cancel: l.cancel.clone().into(),
+        placeholder_from: l.placeholder_from.clone().into(),
+        placeholder_test: l.placeholder_test.clone().into(),
+        matched: l.matched.clone().into(),
+        placeholder_to: l.placeholder_to.clone().into(),
+    }
+}
+
+fn remap_line_data(l: &RemapLine) -> RemapLineData {
+    RemapLineData {
+        kind: match l.kind {
+            RemapKind::Intro => UiRemapKind::Intro,
+            RemapKind::Draft => UiRemapKind::Draft,
+            RemapKind::Server => UiRemapKind::Server,
+            RemapKind::ConfigError => UiRemapKind::ConfigError,
+            RemapKind::Row => UiRemapKind::Row,
+            RemapKind::AddForm => UiRemapKind::AddForm,
+            RemapKind::Error => UiRemapKind::Error,
+            RemapKind::TestPath => UiRemapKind::TestPath,
+            RemapKind::TestResult => UiRemapKind::TestResult,
+            RemapKind::ImportTools => UiRemapKind::ImportTools,
+            RemapKind::Suggestion => UiRemapKind::Suggestion,
+            RemapKind::ImportActions => UiRemapKind::ImportActions,
+            RemapKind::SuggestionsHeading => UiRemapKind::SuggestionsHeading,
+        },
+        text: l.text.clone().into(),
+        from: l.from.clone().into(),
+        to: l.to.clone().into(),
+        note: l.note.clone().into(),
+        warning: l.warning.clone().into(),
+        matched: l.matched,
+        can_up: l.can_up,
+        can_down: l.can_down,
+        enabled: l.enabled,
+        selected: l.selected,
+        busy: l.busy,
+        focus_serial: i32::try_from(l.focus_serial).unwrap_or(i32::MAX),
+    }
+}
+
+/// Sends the model event the control of Remap rules line `i` stands for.
+fn remap_act(i: i32, act: RemapAct) {
+    let event = OPEN.with(|o| {
+        let o = o.borrow();
+        let target = o.as_ref()?.remap_shown.get(usize::try_from(i).ok()?)?;
+        remap_event(target, act)
+    });
+    dispatch(event);
 }
 
 /// Sends the model event the control of Web links line `i` stands for.

@@ -3813,6 +3813,7 @@ impl SettingsWindow {
                     .find(|url| wanted.is_some() && normalise_server_url(url) == wanted);
                 if let Some(url) = listed {
                     self.remap.start_draft(url, prefix);
+                    self.wanted_category = Some((SettingsCategory::WebLinks, None));
                 }
             }
             SettingsWindowEvent::RemapRuleDraftTargetEdited { to } => {

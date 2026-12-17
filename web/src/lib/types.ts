@@ -382,6 +382,12 @@ export interface RemapServerView {
   new_to: string;
   rules: { from: string; to: string; target_warning: Message | null }[];
   error: Message | null;
+  /** The rule a refused edit was of; `null` for an add. */
+  error_row: number | null;
+  /** The position the last move put a rule at. */
+  moved_row: number | null;
+  /** Counts the moves. */
+  move_serial: number;
   test_path: string;
   test: { matched: number | null; result: string } | null;
   /** Suggested rules are being fetched from the Server. */

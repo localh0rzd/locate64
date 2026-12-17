@@ -598,3 +598,56 @@ fn a_rule_moved_by_us_keeps_the_rules_the_file_added_in_place() {
     assert!(at("/mnt/tank") < at("/mnt/tank/media"), "{got:?}");
     assert!(got.contains(&pair("/mnt/new", "/new")));
 }
+
+#[test]
+fn a_refused_edit_names_its_row_and_a_refused_add_names_none() {
+    let mut w = native();
+    w.send(Ev::RemapRuleEdited {
+        server: SRV.into(),
+        index: 1,
+        from: "nope".into(),
+        to: "/x".into(),
+    });
+    let s = server(&w);
+    assert!(s.error.is_some());
+    assert_eq!(s.error_row, Some(1));
+    w.send(add("nope", "/x"));
+    assert_eq!(server(&w).error_row, None);
+    assert!(server(&w).error.is_some());
+    w.send(add("/ok", "/x"));
+    assert_eq!(server(&w).error, None);
+    assert_eq!(server(&w).error_row, None);
+}
+
+#[test]
+fn a_move_names_the_position_the_rule_went_to_until_the_next_change() {
+    let mut w = native();
+    assert_eq!(server(&w).moved_row, None);
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    assert_eq!(server(&w).moved_row, Some(0));
+    w.send(add("/b", "/b"));
+    assert_eq!(server(&w).moved_row, None);
+}
+
+#[test]
+fn every_move_counts_so_the_same_position_twice_is_a_new_move() {
+    let mut w = native();
+    let before = server(&w).move_serial;
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    let first = server(&w).move_serial;
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    assert!(first > before && server(&w).move_serial > first);
+    assert_eq!(server(&w).moved_row, Some(0));
+}
