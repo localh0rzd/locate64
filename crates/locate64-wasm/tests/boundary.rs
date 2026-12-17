@@ -456,6 +456,21 @@ fn settings_view(m: &SettingsModel) -> Value {
 }
 
 #[test]
+fn the_settings_window_state_crosses_the_boundary() {
+    let mut m = settings_model();
+    assert_eq!(settings_view(&m)["window_state"], "");
+    settings_dispatch(
+        &mut m,
+        json!({"WindowStateRestored": {"state": "q=a&cat=web-links"}}),
+    );
+    let view = settings_view(&m);
+    assert_eq!(view["category"], "WebLinks");
+    assert_eq!(view["window_state"], "cat=web-links");
+    settings_dispatch(&mut m, json!("SettingsClosed"));
+    assert_eq!(settings_view(&m)["window_state"], "");
+}
+
+#[test]
 fn a_new_web_settings_model_asks_the_host_for_its_stored_state() {
     let mut m = unstarted_settings_model();
     let first: Value = serde_json::from_str(&m.drain_commands().unwrap()).unwrap();

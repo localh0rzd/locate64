@@ -32,6 +32,7 @@ use crate::update_control::{
     ProgressReport, UpdateControl, UpdateField, UpdateOutcome, UpdateRowView,
 };
 pub use crate::viewer::Viewer;
+use crate::window_state::WindowState;
 use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
@@ -1017,6 +1018,14 @@ pub enum SettingsWindowEvent {
     SettingsOpened {
         /// The category asked for.
         category: Option<SettingsCategory>,
+    },
+    /// The page loaded on `/settings` with this fragment (the address's hash,
+    /// the whole of it): the dialog opens on its `cat` category, or the first
+    /// when there is none or this viewer does not have it. Other keys are
+    /// for the search window and ignored.
+    WindowStateRestored {
+        /// The fragment, without the `#`.
+        state: String,
     },
     /// The web page closed the Settings dialog (the model stays): no category
     /// is open any more, so losing Admin rights says nothing about a page.
@@ -2490,6 +2499,9 @@ pub struct ViewState {
     pub category: SettingsCategory,
     /// The Server of the open category, when it is a Server's.
     pub category_server: Option<String>,
+    /// The Settings part of the Window state: `cat=<category>` while the
+    /// dialog is open, empty while it is closed (or was never opened).
+    pub window_state: String,
     /// Native thumbnail settings; `None` on the web.
     pub thumbnails: Option<ThumbnailsView>,
     /// Server administration; `None` unless the User is an Admin.
@@ -2808,6 +2820,9 @@ pub struct SettingsWindow {
     viewer: Viewer,
     /// The category asked for (and the Server's, for a Server category).
     wanted_category: Option<(SettingsCategory, Option<String>)>,
+    /// The dialog is open (since `SettingsOpened`, `CategoryChosen` or a
+    /// restored Window state, until `SettingsClosed`).
+    dialog_open: bool,
     /// The web's stored preferences were answered, or the user chose one.
     preferences_answered: bool,
     chosen: preferences::Chosen,
@@ -2993,6 +3008,7 @@ impl SettingsWindow {
             local_search: platform.local_search,
             viewer: platform.viewer,
             wanted_category: None,
+            dialog_open: false,
             preferences_answered: false,
             chosen: preferences::Chosen::default(),
             own_tokens: OwnTokens::default(),
@@ -3130,9 +3146,14 @@ impl SettingsWindow {
                 // it may reach a window that is open (a category asked for): a limit waiting
                 // for "Use the file's value / Keep mine" stays
                 self.wanted_category = category.map(|c| (c, None));
+                self.dialog_open = true;
                 self.pending_wizard = None;
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
+            }
+            SettingsWindowEvent::WindowStateRestored { state } => {
+                let category = WindowState::from_fragment(&state).category;
+                self.handle(SettingsWindowEvent::SettingsOpened { category });
             }
             SettingsWindowEvent::SettingsClosed => {
                 // a valid limit nobody decided on is kept (the focus would have kept it); an
@@ -3141,9 +3162,11 @@ impl SettingsWindow {
                 self.handle(SettingsWindowEvent::ThumbnailNetworkLimitCommitted);
                 self.drop_typed_limits();
                 self.wanted_category = None;
+                self.dialog_open = false;
             }
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
+                self.dialog_open = true;
                 self.pending_wizard = None;
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
@@ -7304,6 +7327,15 @@ impl SettingsWindow {
                     }
                 }
                 all
+            },
+            window_state: if self.dialog_open {
+                WindowState {
+                    category: Some(open.0),
+                    ..Default::default()
+                }
+                .to_fragment()
+            } else {
+                String::new()
             },
             category: open.0,
             category_server: open.1,

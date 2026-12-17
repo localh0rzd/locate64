@@ -22,3 +22,5 @@ See spec stories 1–12 and "Web app".
 - [ ] Hand check against a running Server: reload on a focused picture in the Viewer, on a phone-sized window, and in Settings › Server
 
 ## Comments
+
+- From 04: on boot on `/settings` the web app always sends `WindowStateRestored { state: <hash, possibly empty> }` to the settings model (instead of relying on `SettingsOpened`), and must not also send `SettingsOpened { category: null }` afterwards, since that resets the restored category.

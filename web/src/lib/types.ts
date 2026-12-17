@@ -394,6 +394,7 @@ export interface SettingsViewState {
   categories: { category: SettingsCategory; server: string | null; label: Message; note: Message; sections: SettingsSection[] }[];
   category: SettingsCategory;
   category_server: string | null;
+  window_state: string;
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; limit_conflict: string | null; clear_pending: boolean };
