@@ -37,6 +37,7 @@ mod search_window_phone;
 mod search_window_rows;
 mod search_window_saved;
 mod search_window_selection;
+mod search_window_state;
 mod search_window_sort;
 mod search_window_stream;
 mod search_window_viewer;

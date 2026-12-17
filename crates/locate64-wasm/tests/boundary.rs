@@ -710,3 +710,25 @@ fn the_viewer_events_and_field_cross_the_boundary() {
     dispatch(&mut m, json!("ViewerClosed"));
     assert_eq!(view(&m)["viewer_open"], false);
 }
+
+#[test]
+fn the_window_state_event_and_field_cross_the_boundary() {
+    let mut m = Model::new(SOURCES, r#"{"web": true}"#).expect("model");
+    dispatch(&mut m, json!("Opened"));
+    assert_eq!(view(&m)["window_state"], "");
+    dispatch(
+        &mut m,
+        json!({"WindowStateRestored": {"state": "q=beach&src=media&view=list"}}),
+    );
+    let v = view(&m);
+    assert_eq!(v["query"], "beach");
+    assert_eq!(v["window_state"], "q=beach&src=media&view=list");
+    let checked: Vec<&Value> = v["sidebar"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["checked"] == true)
+        .map(|r| &r["source"])
+        .collect();
+    assert_eq!(checked, [&json!("media")]);
+}

@@ -18,7 +18,7 @@ The Window state is: the Query, the checked Sources, the focused Hit, the view s
 
 1. As a User, I want a reload to bring back my Query, so that I don't retype it.
 2. As a User, I want a reload to keep the Sources I checked, so that the search covers the same Databases.
-3. As a User, I want a reload to select, preview and scroll to the Hit I had focused, so that I continue where I was, even if the Index has a new Index version by then.
+3. As a User, I want a reload to select and scroll to the Hit I had focused, and preview it if the Preview was open, so that I continue where I was, even if the Index has a new Index version by then.
 4. As a User with two tabs on the same Database, I want each tab to keep its own view mode, sort and columns over a reload, so that one tab's change doesn't show up in the other.
 5. As a User looking at a picture in the Viewer, I want a reload to show the same picture in the Viewer, so that browsing a folder of photos survives the phone dropping the tab.
 6. As an Admin in Settings, I want a reload to stay on the category I was on, so that I don't hunt for it again.
@@ -46,7 +46,7 @@ The Window state is: the Query, the checked Sources, the focused Hit, the view s
   - Sources named in `src` that the viewer can see are checked, all others unchecked. If none of them is visible, the default Sources stay checked and the existing `source_gone` notice says so. Missing Sources are otherwise dropped quietly.
   - The Query is set and run without `EnterPressed`: it does not go into the History (as a followed Hit link).
   - The restored view settings win over the `ViewSettingsLoaded` answer to the `LoadViewSettings` the Source toggles cause, and are not persisted (no `PersistViewSettings` for them, as for any restored settings). A later change by the User persists as today.
-  - The focused Hit is settled as a followed Hit link's is: once it shows, it is focused, selected, previewed and scrolled into view; once the search settles without it, nothing is focused and nothing is said (no `hit_link_gone`). `viewer=1` opens the Viewer once the Hit is focused, if the Viewer can show it.
+  - The focused Hit is settled as a followed Hit link's is: once it shows, it is focused, selected and scrolled into view (and previewed if the restored Preview state is open: the restore does not open the Preview, nor the phone's Preview sheet); once the search settles without it, nothing is focused and nothing is said (no `hit_link_gone`). `viewer=1` opens the Viewer once the Hit is focused, if the Viewer can show it.
 - **Restoring (settings model).** `SettingsOpened`'s category comes from `cat` when the page loads on `/settings`. A category the viewer does not have (a Guest, a non-Admin) falls back to the first, as an unknown one does today.
 - **Web app.**
   - After each view, the app compares the joined fragment with `location.hash` and, once the window has been quiet for about 300 ms, writes it with `history.replaceState` (same pathname and search, no new history entry). A reload in the middle of typing may lose the last characters; that is accepted.

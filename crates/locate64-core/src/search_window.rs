@@ -811,6 +811,20 @@ pub enum SearchWindowEvent {
     /// The Viewer was closed. It also closes by itself when the focused Hit
     /// goes away or the results give way to the start panel.
     ViewerClosed,
+    /// The page was reloaded with a Window state in its address (the
+    /// fragment [`ViewState::window_state`] gave); hosts send it after
+    /// `Opened`. The Sources it names that the viewer can see are checked and
+    /// all others unchecked (when none is visible the defaults stay checked
+    /// and `source_gone` says so); the Query is set and run without entering
+    /// the History; the view settings are the ones it holds, whatever
+    /// `ViewSettingsLoaded` answers, and are not persisted; the focused Hit
+    /// is focused, selected and scrolled into view once it arrives, and shown
+    /// in the Preview only if the restored Preview state is open (nothing is
+    /// said when it does not arrive), and `viewer=1` then opens the Viewer on it if it can show it.
+    WindowStateRestored {
+        /// The fragment, without `#`.
+        state: String,
+    },
     /// The "This Hit no longer exists or you can't see it" message was
     /// dismissed ("Back to search"): it goes, and so does the exact
     /// Query a followed link left in the field.
@@ -2012,6 +2026,10 @@ pub struct ViewState {
     pub hit_link_gone: bool,
     /// The Viewer is open on the focused Hit (`ViewerOpened`).
     pub viewer_open: bool,
+    /// The Window state: the fragment (without `#`) of the Query, the checked
+    /// Sources, the focused Hit, the view settings and the Viewer. Empty for
+    /// an untouched window. The web app keeps it in the address.
+    pub window_state: String,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Set while a checked Source's last search was refused with 429, either
@@ -2469,7 +2487,8 @@ pub struct SearchWindow {
     history_highlight: Option<usize>,
     /// Search counter whose Query was already added to History.
     history_recorded: Option<u64>,
-    /// Search counter a History pause timer was scheduled for.
+    /// Search counter a History pause timer was scheduled for (a restored
+    /// Window state's search is marked too, so that none is).
     history_pause_scheduled: Option<u64>,
     /// Index of the top visible row, as last reported or adjusted.
     scroll_top: usize,
@@ -2532,6 +2551,11 @@ pub struct SearchWindow {
     hit_link_gone: bool,
     /// See `ViewState::viewer_open`.
     viewer_open: bool,
+    /// Where the Hit `link_target` waits for came from.
+    awaited_hit: AwaitedHit,
+    /// The view settings a restored Window state holds: they win over the
+    /// answer to the pending load of the Database's stored ones.
+    restored_settings: Option<ViewSettings>,
     /// The Preview a followed link opened: for this session only, the stored
     /// `preview_open` stays as it was.
     link_preview: bool,
@@ -2563,6 +2587,18 @@ impl ColumnOp {
             ColumnOp::Removed(c) => columns.retain(|x| *x != c),
         }
     }
+}
+
+/// Where the Hit a window waits for (`SearchWindow::link_target`) came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwaitedHit {
+    /// A followed Hit link: the Preview opens, and a Hit that does not
+    /// arrive is reported.
+    Link,
+    /// A restored Window state: the restored Preview state stands, nothing is
+    /// said about a Hit that does not arrive, and `viewer` asks for the
+    /// Viewer once the Hit is focused.
+    Restored { viewer: bool },
 }
 
 /// The user's changes during a pending load: for each setting, its latest
@@ -2764,6 +2800,8 @@ impl SearchWindow {
             link_unchecked: Vec::new(),
             hit_link_gone: false,
             viewer_open: false,
+            awaited_hit: AwaitedHit::Link,
+            restored_settings: None,
             link_preview: false,
             saved_search_notice: None,
             skipped_seen: Vec::new(),
@@ -2892,6 +2930,10 @@ impl SearchWindow {
                 .record(&settings_before, &self.settings, user_sort);
         }
         self.track_view_settings(settings_before, scope_before, answers_load);
+        if self.pending_load.is_none() {
+            // no stored settings left to win over
+            self.restored_settings = None;
+        }
         if self.in_use.is_some() && self.saved_in_use().is_none_or(|s| s.query != self.typed) {
             self.end_saved_search();
         }
@@ -3005,8 +3047,17 @@ impl SearchWindow {
         self.pending_load = None;
         let edits = std::mem::take(&mut self.edits_during_load);
         let stored = settings.clone().sanitized();
-        let merged = edits.merge(settings).normalised();
-        let changed = merged != stored;
+        // what the merge is laid over, and what it must differ from to be written
+        let (base, baseline) = match self.restored_settings.take() {
+            // the Window state's settings win; only the user's later edits differ from them
+            Some(restored) => {
+                let restored = restored.normalised();
+                (restored.clone(), restored)
+            }
+            None => (settings, stored),
+        };
+        let merged = edits.merge(base).normalised();
+        let changed = merged != baseline;
         if let Some(in_use) = &mut self.in_use {
             // Not shown now: the Database's settings come back with the
             // Database when the Saved search ends.
@@ -3117,6 +3168,7 @@ impl SearchWindow {
             SearchWindowEvent::HitLinkGone => self.hit_link_gone = true,
             SearchWindowEvent::ViewerOpened => self.viewer_open = self.focused_hit_viewable(),
             SearchWindowEvent::ViewerClosed => self.viewer_open = false,
+            SearchWindowEvent::WindowStateRestored { state } => self.restore_window_state(&state),
             SearchWindowEvent::HitLinkGoneDismissed => {
                 let restore = std::mem::take(&mut self.link_unchecked);
                 let query = self.link_query.take();
@@ -4074,6 +4126,115 @@ impl SearchWindow {
         self.link_query = None;
         self.link_unchecked.clear();
         self.hit_link_gone = false;
+        self.awaited_hit = AwaitedHit::Link;
+    }
+
+    /// Checks the Sources in `keep` and unchecks all others (the Sources
+    /// that go first, so they are not searched).
+    fn check_only(&mut self, keep: &[SourceId]) {
+        let ids: Vec<SourceId> = self.sources.iter().map(|s| s.source.id.clone()).collect();
+        for id in ids.iter().filter(|id| !keep.contains(id)) {
+            self.handle(SearchWindowEvent::SourceToggled {
+                source: id.clone(),
+                checked: false,
+            });
+        }
+        for id in keep {
+            self.handle(SearchWindowEvent::SourceToggled {
+                source: id.clone(),
+                checked: true,
+            });
+        }
+    }
+
+    /// Runs the Query now, without Enter: the History is for what people typed.
+    fn search_now(&mut self) {
+        self.start_local();
+        self.start_server();
+    }
+
+    /// Waits for `key` to show; `settle_hit_link` takes it from there.
+    fn await_hit(&mut self, key: HitKey, origin: AwaitedHit) {
+        self.link_target = Some(key);
+        self.link_checked_revision = None;
+        self.awaited_hit = origin;
+    }
+
+    /// The Window state of the window as it is now.
+    fn window_state_fragment(&self, hit_shown: bool) -> String {
+        let all_checked = self.sources.iter().all(|s| s.checked);
+        let sources = (!all_checked).then(|| {
+            self.sources
+                .iter()
+                .filter(|s| s.checked)
+                .map(|s| s.source.id.clone())
+                .collect()
+        });
+        // a restored Hit still on its way stays in the state
+        let hit = if hit_shown {
+            self.focused_hit.clone()
+        } else if matches!(self.awaited_hit, AwaitedHit::Restored { .. }) {
+            self.link_target.clone()
+        } else {
+            None
+        };
+        crate::window_state::WindowState {
+            query: self.typed.clone(),
+            sources,
+            hit: hit.map(|k| crate::HitLink::new(k.source.as_str(), k.published_path)),
+            view_settings: self.settings.clone(),
+            viewer: self.viewer_open
+                || (self.link_target.is_some()
+                    && self.awaited_hit == AwaitedHit::Restored { viewer: true }),
+            category: None,
+        }
+        .to_fragment()
+    }
+
+    /// Restores a Window state after `Opened`; see `WindowStateRestored`.
+    fn restore_window_state(&mut self, fragment: &str) {
+        let state = crate::window_state::WindowState::from_fragment(fragment);
+        // the settings first: the Source toggles below ask for the stored ones
+        self.apply_view_settings(state.view_settings.clone());
+        self.change_is_not_an_edit = true;
+        self.restored_settings = Some(state.view_settings.clone());
+        let mut missing = Vec::new();
+        if let Some(names) = &state.sources {
+            let visible: Vec<SourceId> = names
+                .iter()
+                .filter(|n| self.position_of(n).is_some())
+                .cloned()
+                .collect();
+            if visible.is_empty() {
+                missing = names.iter().map(|n| n.as_str().to_string()).collect();
+            } else {
+                self.check_only(&visible);
+            }
+        }
+        // (not `QueryChanged`: a phone's keyboard stays down on a reload)
+        self.replace_query(state.query.clone(), usize::MAX);
+        if !missing.is_empty() {
+            self.source_gone_names = missing;
+            self.source_gone = Some(source_gone_message(self.source_gone_names.clone()));
+        }
+        if state.query.trim().is_empty() || self.query_error.is_some() {
+            return;
+        }
+        self.search_now();
+        // what a reload runs is not "used": the History pause stays unscheduled
+        self.history_pause_scheduled = Some(self.generation);
+        if let Some(hit) = state.hit {
+            let source = SourceId::new(hit.database());
+            if self.position_of(&source).is_some() {
+                let key = HitKey::new(source, hit.published_path());
+                self.await_hit(
+                    key,
+                    AwaitedHit::Restored {
+                        viewer: state.viewer,
+                    },
+                );
+            }
+        }
     }
 
     /// Opens on a Hit link: only its Database, its exact Query, searched at once.
@@ -4083,38 +4244,29 @@ impl SearchWindow {
             self.hit_link_gone = true;
             return;
         }
-        let ids: Vec<SourceId> = self.sources.iter().map(|s| s.source.id.clone()).collect();
         let was_checked: Vec<SourceId> = self
             .sources
             .iter()
             .filter(|s| s.checked && s.source.id != database)
             .map(|s| s.source.id.clone())
             .collect();
-        // unchecking first, so the Sources that go are not searched
-        for id in ids.iter().filter(|id| **id != database) {
-            self.handle(SearchWindowEvent::SourceToggled {
-                source: id.clone(),
-                checked: false,
-            });
-        }
-        self.handle(SearchWindowEvent::SourceToggled {
-            source: database.clone(),
-            checked: true,
-        });
+        self.check_only(std::slice::from_ref(&database));
         let query = link.exact_query();
         self.handle(SearchWindowEvent::QueryChanged(query.clone()));
-        // not Enter: the History is for what people typed
-        self.start_local();
-        self.start_server();
-        self.link_target = Some(HitKey::new(database, link.published_path()));
-        self.link_checked_revision = None;
+        self.search_now();
+        self.await_hit(
+            HitKey::new(database, link.published_path()),
+            AwaitedHit::Link,
+        );
         self.link_query = Some(query);
         // after the toggles above: they end what a link was waiting for
         self.link_unchecked = was_checked;
     }
 
-    /// Once the Hit of a followed link is shown it is selected and previewed;
-    /// once the search has settled without it, the link leads nowhere.
+    /// Once the awaited Hit (see `AwaitedHit`: a followed link's or a restored
+    /// Window state's) is shown it is selected, and a link's is previewed;
+    /// once the search has settled without it, a link leads nowhere (said) and
+    /// a restored Hit is dropped (quietly).
     fn settle_hit_link(&mut self) {
         let Some(key) = self.link_target.clone() else {
             return;
@@ -4131,12 +4283,22 @@ impl SearchWindow {
             self.link_target = None;
             self.select(key, ClickModifier::Plain);
             self.selection_touched = true;
-            if self.platform.phone {
-                if self.sheet != Some(Sheet::Preview) {
-                    self.toggle_sheet(Sheet::Preview);
+            match std::mem::replace(&mut self.awaited_hit, AwaitedHit::Link) {
+                AwaitedHit::Restored { viewer } => {
+                    // the restored Preview state stands
+                    if viewer {
+                        self.viewer_open = self.focused_hit_viewable();
+                    }
                 }
-            } else if !self.preview_shown() {
-                self.link_preview = true;
+                AwaitedHit::Link => {
+                    if self.platform.phone {
+                        if self.sheet != Some(Sheet::Preview) {
+                            self.toggle_sheet(Sheet::Preview);
+                        }
+                    } else if !self.preview_shown() {
+                        self.link_preview = true;
+                    }
+                }
             }
         } else if self.hits_generation == Some(self.generation)
             && !self.pending()
@@ -4150,11 +4312,14 @@ impl SearchWindow {
             })
         {
             self.link_target = None;
-            if self.platform.viewer.is_guest() {
-                // what the Guest cannot see may be seen after signing in
-                self.commands.push(SearchWindowCommand::SignInForHitLink {});
-            } else {
-                self.hit_link_gone = true;
+            // nothing is said about a Hit the Window state remembered
+            if std::mem::replace(&mut self.awaited_hit, AwaitedHit::Link) == AwaitedHit::Link {
+                if self.platform.viewer.is_guest() {
+                    // what the Guest cannot see may be seen after signing in
+                    self.commands.push(SearchWindowCommand::SignInForHitLink {});
+                } else {
+                    self.hit_link_gone = true;
+                }
             }
         }
     }
@@ -4685,6 +4850,7 @@ impl SearchWindow {
             history_requestable: self.history_requestable(),
             hit_link_gone: self.hit_link_gone,
             viewer_open: self.viewer_open,
+            window_state: self.window_state_fragment(focused_row.is_some()),
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: focused_row.and(self.focused_hit.clone()),

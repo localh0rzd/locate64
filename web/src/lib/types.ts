@@ -192,6 +192,8 @@ export interface ViewState {
   hit_link_gone: boolean;
   /** The Viewer is open on the focused Hit (`ViewerOpened` / `ViewerClosed`; the model closes it when the Hit goes away). */
   viewer_open: boolean;
+  /** The Window state: the fragment (no `#`) of the Query, checked Sources, focused Hit, view settings and Viewer; `""` when untouched. */
+  window_state: string;
   warning: Message | null;
   /** A checked Source's last search was refused with 429 (`status-rate-limited`). */
   rate_limited: Message | null;
