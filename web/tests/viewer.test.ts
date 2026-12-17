@@ -69,4 +69,32 @@ describe("the Viewer", () => {
     await rerender({ ...props, row: row("b.png") });
     expect(load).toHaveBeenCalledTimes(2);
   });
+
+  describe("a swipe across the picture", () => {
+    // jsdom has no PointerEvent: a MouseEvent carrying the pointer's fields stands in for one
+    const touch = (type: string, x: number, pointerId = 1) =>
+      Object.assign(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 100 }), { pointerId, pointerType: "touch" });
+    async function swipe(scale: number) {
+      vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { scale }));
+      const onstep = vi.fn();
+      const load = vi.fn(async (r: Row) => ({ kind: "image", content_url: `/content${r.hit.path}` }) as any);
+      const { container } = render(MediaViewer, {
+        position: 1, total: 3, canPrevious: true, canNext: true, onstep, onclose: () => {}, load, resolve: (u: string) => u, row: row("a.png"),
+      });
+      await waitFor(() => expect(container.querySelector("img")).not.toBeNull());
+      const img = container.querySelector("img")!;
+      img.dispatchEvent(touch("pointerdown", 300));
+      img.dispatchEvent(touch("pointerup", 100));
+      vi.unstubAllGlobals();
+      return onstep;
+    }
+
+    it("goes to the next Hit at the page's own scale", async () => {
+      expect(await swipe(1)).toHaveBeenCalledWith(1);
+    });
+
+    it("only drags the picture around while the page is pinched in", async () => {
+      expect(await swipe(2)).not.toHaveBeenCalled();
+    });
+  });
 });

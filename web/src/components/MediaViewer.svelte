@@ -132,6 +132,18 @@
   let swipeFrom: { x: number; y: number; id: number } | null = null;
   // the click that ends a swipe or a drag neither zooms nor closes
   let swiped = $state(false);
+  // A page pinched in (the browser's own zoom, not the picture's own size) moves under the finger: a drag there pans,
+  // in any direction, and goes nowhere. The scale is read again on each press, as a pinch may end without a resize.
+  let pinched = $state(false);
+  const pinchedIn = () => (window.visualViewport?.scale ?? 1) > 1.01;
+  $effect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => (pinched = pinchedIn());
+    update();
+    viewport.addEventListener("resize", update);
+    return () => viewport.removeEventListener("resize", update);
+  });
   // A click on the picture switches between Fit and its own size.
   function zoomClick() {
     if (swiped) {
@@ -186,7 +198,13 @@
       } catch {}
       return;
     }
-    if (actualSize) return;
+    // a second finger starts a pinch, not a swipe
+    if (swipeFrom) {
+      swipeFrom = null;
+      return;
+    }
+    pinched = pinchedIn();
+    if (actualSize || pinched) return;
     swipeFrom = { x: e.clientX, y: e.clientY, id: e.pointerId };
   }
   function pointerup(e: PointerEvent) {
@@ -195,6 +213,7 @@
     const dx = e.clientX - swipeFrom.x;
     const dy = e.clientY - swipeFrom.y;
     swipeFrom = null;
+    if (pinchedIn()) return;
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < 2 * Math.abs(dy)) return;
     swiped = true;
     if (dx < 0 && canNext) go(1);
@@ -257,6 +276,7 @@
   <div
     class="viewer-stage"
     class:actual={actualSize}
+    class:pinched
     class:pannable
     class:panning={panFrom !== null && swiped}
     bind:this={stage}

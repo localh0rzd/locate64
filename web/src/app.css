@@ -489,7 +489,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 img.viewer-media { cursor: zoom-in; }
 /* auto margins center a picture smaller than the stage on both axes, and fall to 0 for a larger one, so it scrolls from its top left edge */
 .viewer-stage.actual img.viewer-media { flex: none; max-width: none; max-height: none; margin: auto; cursor: zoom-out; }
-.viewer-stage.actual { touch-action: auto; }
+.viewer-stage.actual, .viewer-stage.pinched { touch-action: auto; }
 .viewer-stage.pannable img.viewer-media { cursor: grab; }
 .viewer-stage.panning, .viewer-stage.panning img.viewer-media { cursor: grabbing; }
 video.viewer-media { width: 100%; height: 100%; background: #000; }
