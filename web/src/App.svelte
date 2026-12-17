@@ -17,6 +17,8 @@
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
   import { SMALL_SCREEN_QUERY } from "./lib/media";
+  import { samePrincipal, type Principal } from "./lib/principal";
+  import { HashWriter, joinFragments, restorableFragment } from "./lib/window-hash";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
@@ -36,6 +38,19 @@
   // The Hit link a Guest followed: back in the address when the Guest is sent to sign in, so that signing in lands on the Hit.
   let heldLink: string | null = null;
   const doFetch: typeof fetch = (...args) => fetch(...args);
+  // The Window state of the open window lives in the address's hash: the two models' parts, written once the window is quiet.
+  const timers = { setTimeout: (fn: () => void, ms: number) => window.setTimeout(fn, ms), clearTimeout: (h: unknown) => window.clearTimeout(h as number) };
+  const hashWriter = new HashWriter({ location, history, ...timers });
+  // Who the window that wrote the hash was for (null: none yet in this page); another principal's window is not restored from it.
+  let hashOwner: Principal | null = null;
+  let searchPart = "";
+  let settingsPart = "";
+  // A sign-out is under way: the window's views no longer write the hash.
+  let leaving = false;
+  function windowChanged() {
+    if (leaving) return;
+    hashWriter.update(joinFragments(searchPart, settingsPart));
+  }
 
   let screen = $state<"loading" | "sign-in" | "setup" | "error" | "access-expired" | "link-invalid" | "ready">("loading");
   // How the User of the open window is signed in (Cloudflare Access offers "Sign in as another user", and can end under the page).
@@ -88,7 +103,7 @@
   // Settings is sending the search window the language in use (see the two `onLanguage`s).
   let fromSettings = false;
   // After a `resync` the Query is run again in the rebuilt window, but only for the principal that typed it.
-  let resume: { query: string; viewer: string; username: string | null } | null = null;
+  let resume: (Principal & { query: string }) | null = null;
 
   async function boot() {
     const id = ++bootId;
@@ -208,6 +223,8 @@
   }
 
   function dropWindow() {
+    hashWriter.cancel();
+    searchPart = settingsPart = "";
     teardown();
     host = null;
     settingsHost = null;
@@ -218,7 +235,8 @@
   /** Moves between the search window and the Settings dialog; the Server serves the same bundle for both paths. */
   function goTo(settings: boolean, category: SettingsCategory | null = null) {
     if (settings && !onSettings) {
-      history.pushState({ settingsOverSearch: true }, "", new URL("settings", base));
+      hashWriter.flush(); // the dialog's entry carries the window as it is now
+      history.pushState({ settingsOverSearch: true }, "", new URL("settings", base).toString() + location.hash);
     } else if (!settings && onSettings) {
       // Closing takes back the entry pushed over the search window (marked in its state), so that Back does not open
       // Settings again; an entry without the mark (a page loaded at the route) has no search window before it: that one is pushed.
@@ -245,6 +263,10 @@
   }
 
   async function open(session: Session, id: number, followed: FollowedHitLink | null = null) {
+    // the Window state the address holds, for a window that is not the one a Hit link leads to
+    const mine = hashOwner === null || samePrincipal(hashOwner, session);
+    const restoring = followed === null && mine ? restorableFragment(routeOf(base, location), location.hash) : "";
+    const onSettingsRoute = routeOf(base, location) === "settings";
     // nothing of the window before (another principal's Hits, Saved searches, History) stays on screen
     view = null;
     settingsView = null;
@@ -273,6 +295,8 @@
     const presets = await loadTransformPresets();
     if (id !== bootId) return;
     teardown();
+    hashOwner = { viewer: session.viewer, username: session.username };
+    leaving = false;
     // only now: until the old window is gone, a popstate must still read and write its principal's History
     own = local.as(session.viewer);
     transformPresets = presets;
@@ -304,11 +328,14 @@
           a.click();
           a.remove();
         },
-        setTimeout: (fn, ms) => window.setTimeout(fn, ms),
-        clearTimeout: (h) => window.clearTimeout(h as number),
+        ...timers,
         now: () => Math.floor(Date.now() / 1000),
         eventSource: (url) => new EventSource(url),
-        onView: (v) => (view = v),
+        onView(v) {
+          view = v;
+          searchPart = v.window_state;
+          windowChanged();
+        },
         onNotice: tell,
         onNoticeEnd: (id) => {
           if (notice?.id === id) notice = null;
@@ -335,6 +362,7 @@
           settingsHost?.send({ ServerAdminChanged: { server, admin: now } });
         },
         onSignedOut: signedOut,
+        onSignOut: forgetWindow,
         signIn: session.signIn,
         navigate,
         accessExpired: () => accessExpired(doFetch, base),
@@ -368,6 +396,7 @@
           if (event) settingsHost?.send(event);
         },
         onResync(query) {
+          hashWriter.flush(); // the hash must not be older than the Query that is run again
           resume = { query, viewer: session.viewer, username: session.username };
           void boot();
         },
@@ -380,6 +409,8 @@
       state: own,
       onView(next) {
         settingsView = next;
+        settingsPart = next.window_state;
+        windowChanged();
         // the colours in use: the theme resolved against the browser's preference, by the model
         document.documentElement.dataset.scheme = next.appearance.color_scheme.toLowerCase();
       },
@@ -410,11 +441,13 @@
     const colorsChanged = () => settingsHost?.send({ OsColorSchemeChanged: colors?.matches ? "Dark" : "Light" });
     colorsChanged();
     settingsHost.start();
+    // a page loaded on /settings opens on the category the hash names (not `SettingsOpened`, which would reset it)
+    if (onSettingsRoute) settingsHost.send({ WindowStateRestored: { state: restoring } });
     colors?.addEventListener?.("change", colorsChanged);
     stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
-    const same = followed === null && resume?.viewer === session.viewer && resume.username === session.username;
-    host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same ? resume!.query : "" });
+    const same = followed === null && samePrincipal(resume, session);
+    host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same && restoring === "" ? resume!.query : "", restore: restoring });
     resume = null;
     if (followed) {
       host.send(followed.route === "open" && followed.link ? { HitLinkFollowed: { link: followed.link } } : "HitLinkGone");
@@ -461,6 +494,15 @@
     canGoBack = true;
   }
 
+  /** An explicit sign-out: the next to sign in in this tab must not find this window's Query in the address. */
+  function forgetWindow() {
+    leaving = true;
+    hashWriter.cancel();
+    hashOwner = null;
+    history.replaceState({}, "", new URL("", base));
+  }
+
+  /** The session is over (a sign-out, or a 401): an ended session keeps the hash, so that signing in again lands on the same window. */
   function signedOut() {
     holdRedirect = true;
     bootId++; // a boot still waiting must not bring the window back
@@ -490,6 +532,7 @@
       window.removeEventListener("popstate", popped);
       bootId++; // a boot still waiting must not open a window after the page is gone
       teardown();
+      hashWriter.cancel();
     };
   });
 

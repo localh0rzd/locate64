@@ -1,6 +1,6 @@
 # Spec: Window state in the web address
 
-Status: ready-for-agent
+Status: done
 
 Vocabulary follows CONTEXT.md (**Window state**, Query, Source, Hit, Hit link, Saved search, view settings). The model-in-core rule of ADR-0001/0002 holds: the search-window and settings models decide what the Window state is and how it is restored; the web app only writes and reads `location.hash`. Settled in a grilling session on 2026-12-17.
 
