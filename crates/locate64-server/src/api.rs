@@ -1845,11 +1845,7 @@ async fn put_public_url(
 }
 
 /// `GET /api/v1/server-info`: what a client may learn before signing in.
-async fn server_info(
-    State(app): Shared,
-    uri: axum::http::Uri,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+async fn server_info(State(app): Shared) -> Result<Json<Value>, ApiError> {
     let guest_access = app.store.guest_access()?;
     let guest_has_access = guest_access
         && crate::task::spawn_blocking({
@@ -1861,19 +1857,8 @@ async fn server_info(
         })
         .await
         .map_err(|_| ApiError::internal())??;
-    let name = app
-        .deployment
-        .server_name
-        .clone()
-        .or_else(|| {
-            headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .map(str::to_string)
-        })
-        // HTTP/2 has no Host header, only the request's authority
-        .or_else(|| uri.authority().map(|a| a.as_str().to_string()))
-        .unwrap_or_default();
+    // unset: null, not the address; the browser already shows that
+    let name = app.deployment.server_name.clone();
     let setup_required = !app.store.admin_has_password()?;
     let mut methods = vec!["password"];
     if app.oidc().is_some() {

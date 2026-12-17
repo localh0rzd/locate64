@@ -427,8 +427,8 @@ Admin API, or sync Databases for offline search.
   400, as for an unknown name) and only deny paths inside their allowed
   subtrees, so no path outside their rules appears.
 - **`LOCATE64_SERVER_NAME`** is the name the public `GET /api/v1/server-info`
-  reports, which the web app shows in its header. It defaults to the host the
-  request came in on. The same response says whether guest access is on and
+  reports, which the web app shows in its header. Unset, it is `null` and the
+  header shows "locate64". The same response says whether guest access is on and
   whether the Guest can see anything.
 - **Limits per address**, for the Guest only (an IPv6 /64 counts as one
   address; behind a proxy the address is the one `X-Forwarded-For` names, and

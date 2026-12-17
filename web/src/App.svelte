@@ -251,7 +251,7 @@
     const platform = buildPlatform({
       navigator,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? null,
-      serverName: session.serverName ?? location.hostname,
+      serverName: session.serverName,
       viewer: session.viewer,
       user: session.username,
       oidcAccount: session.oidcAccount,

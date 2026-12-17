@@ -760,7 +760,7 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   credentials is served as the Guest, default off; stated, it wins on
 ///   every start);
 /// - `LOCATE64_SERVER_NAME` / `server_name` (the Server's name in
-///   `GET /api/v1/server-info`; default the host a request came in on);
+///   `GET /api/v1/server-info`; default none, reported as `null`);
 /// - `LOCATE64_MAX_HITS` / `max_hits` (Hits kept per search, default 1000000),
 ///   `LOCATE64_RESULT_TTL_SECONDS` / `result_ttl_seconds` (how long a search
 ///   result stays available for later pages, default 300),

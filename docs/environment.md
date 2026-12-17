@@ -38,7 +38,7 @@ asks. What the settings mean in practice is in [deployment.md](deployment.md).
 | `LOCATE64_BIND` | `127.0.0.1:26464` | Address and port to listen on. An IP address, not a host name |
 | `LOCATE64_DATA_DIR` | `locate64/server` in the platform data directory (Linux: `~/.local/share/locate64/server`) | SQLite state, Indexes, thumbnail cache and the self-signed certificate. `--data-dir` wins. Not read by the other commands |
 | `LOCATE64_ADMIN_PASSWORD` | none | The Admin's password, applied on every start. Without one the Server logs a one-time setup token |
-| `LOCATE64_SERVER_NAME` | the host a request came in on | The name the Server reports to clients |
+| `LOCATE64_SERVER_NAME` | none | The name the Server reports to clients; the web app shows it in its header, "locate64" when unset |
 | `LOCATE64_PUBLIC_URL` | none | The complete address people use to reach the web UI. Locks the setting in the web app. See [Public URL](deployment.md#public-url) |
 | `LOCATE64_BASE_PATH` | none (the root) | Prefix of every route, e.g. `/locate64`. See [Base path](deployment.md#base-path) |
 | `LOCATE64_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as `debug,hyper=info`. `-v`, `-vv` and `-q` win. See [Logging](deployment.md#logging) |

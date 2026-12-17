@@ -1062,10 +1062,9 @@ async fn server_info_is_public_and_follows_the_switch_and_the_guests_rules() {
 }
 
 #[tokio::test]
-async fn server_info_name_defaults_to_the_requests_host() {
+async fn server_info_name_is_null_when_unset_whatever_the_host() {
     let h = harness(Opts::default()).await;
-    let info = h.server_info().await;
-    assert_eq!(info["name"], h.base.trim_start_matches("http://"));
+    assert_eq!(h.server_info().await["name"], Value::Null);
     let r = h
         .http
         .get(h.url("/api/v1/server-info"))
@@ -1073,10 +1072,7 @@ async fn server_info_name_defaults_to_the_requests_host() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        r.json::<Value>().await.unwrap()["name"],
-        "files.example.test"
-    );
+    assert_eq!(r.json::<Value>().await.unwrap()["name"], Value::Null);
 }
 
 #[tokio::test]

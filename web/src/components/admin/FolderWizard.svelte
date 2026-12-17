@@ -60,7 +60,6 @@
   <div class="modal wizard" role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={box} onkeydown={key}>
     <div class="wizard-head">
       <h3 id={titleId}>{t(wizard.editing ? "ui-wizard-title-edit" : "ui-wizard-title-add")}</h3>
-      <small class="muted">{wizard.server}</small>
     </div>
     <ol class="wizard-steps" aria-label={t("ui-wizard-steps")}>
       {#each STEPS as s, i (s.step)}

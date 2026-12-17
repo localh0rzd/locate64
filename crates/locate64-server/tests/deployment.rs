@@ -141,36 +141,6 @@ async fn with_a_base_path_every_route_works_under_it_and_not_at_the_root() {
 }
 
 #[tokio::test]
-async fn server_info_names_the_host_over_http2_where_there_is_no_host_header() {
-    let (state, fixtures, certs) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
-    let (cert_pem, cert, key) = write_cert(certs.path());
-    let server = Server::start(ServerOptions {
-        tls: Tls::Files { cert, key },
-        ..options(state.path(), fixtures.path())
-    })
-    .await
-    .unwrap();
-    let client = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())
-        .resolve("localhost", server.addr())
-        .build()
-        .unwrap();
-    let port = server.addr().port();
-    let r = client
-        .get(format!("https://localhost:{port}/api/v1/server-info"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.version(), reqwest::Version::HTTP_2);
-    let info: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(info["name"], format!("localhost:{port}"));
-}
-
-#[tokio::test]
 async fn a_configured_certificate_is_used_and_a_client_trusting_it_connects_over_http2() {
     let (state, fixtures, certs) = (
         tempfile::tempdir().unwrap(),
