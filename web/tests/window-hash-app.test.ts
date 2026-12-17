@@ -64,7 +64,7 @@ describe.skipIf(!existsSync(wasmFile))("the Window state in the address hash", (
     return searches;
   };
 
-  it("writes the hash once after a quiet moment, with replaceState only", async () => {
+  it("writes the hash once after a quiet moment, with replaceState; leaving the Start panel is the one push", async () => {
     const searches = stub();
     const replace = vi.spyOn(history, "replaceState");
     const push = vi.spyOn(history, "pushState");
@@ -76,7 +76,7 @@ describe.skipIf(!existsSync(wasmFile))("the Window state in the address hash", (
     expect(replace).not.toHaveBeenCalled();
     await waitFor(() => expect(location.hash).toBe("#q=cat"), { timeout: 2000 });
     expect(replace).toHaveBeenCalledTimes(1);
-    expect(push).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(searches.at(-1)?.query).toBe("cat"));
   });
 

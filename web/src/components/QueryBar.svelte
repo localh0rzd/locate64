@@ -19,7 +19,11 @@
     if (shown?.query === query && shown.cursor === cursor) return;
     if (input.value !== query) input.value = query;
     // the caret is placed in the focused field only: an unfocused one takes it from a later view
-    if (document.activeElement !== input) return;
+    if (document.activeElement !== input) {
+      // what the field holds is no longer what the focused field last showed: the same view later must write it again
+      shown = null;
+      return;
+    }
     shown = { query, cursor };
     // the model counts characters, the field UTF-16 units
     const at = unitsAt(query, cursor);

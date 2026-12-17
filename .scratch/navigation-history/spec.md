@@ -1,6 +1,6 @@
 # Spec: Back and Forward through the Navigation history
 
-Status: ready-for-agent
+Status: done
 
 Vocabulary follows CONTEXT.md (**Navigation history**, **Window state**, Query, Source, Hit, Start panel, History, Viewer). Builds on `.scratch/window-state/` (done). The model-in-core rule of ADR-0001/0002 holds: the search-window model decides which change is a new entry and how an entry is restored; the web app only pushes, replaces and goes back. Settled in a grilling session on 2026-12-17.
 

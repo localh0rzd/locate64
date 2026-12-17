@@ -15,15 +15,17 @@ See spec stories 1–12 and "Web app".
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Unit: the step helper pushes, goes back or replaces for each depth change, with a fake `history`
-- [ ] jsdom with the real model: typing from the Start panel pushes once; Back returns to the Start panel; Forward restores the Query and focused Hit
-- [ ] jsdom: Viewer opens with a push; Back closes it with no new search; ✕ goes back, so the next Back reaches the Start panel
-- [ ] jsdom: clearing the Query goes back when this window added the Start panel entry, replaces after a load on a Query
-- [ ] jsdom: Back keeps the current view settings
-- [ ] jsdom: after Sign out, Back to the old principal's entry restores nothing and clears the address; an entry without a principal restores after sign-in
-- [ ] jsdom: Settings open/close and Back past it still work
-- [ ] Hand check in the browser pane at phone and desktop size
+- [x] Unit: the step helper pushes, goes back or replaces for each depth change, with a fake `history`
+- [x] jsdom with the real model: typing from the Start panel pushes once; Back returns to the Start panel; Forward restores the Query and focused Hit
+- [x] jsdom: Viewer opens with a push; Back closes it with no new search; ✕ goes back, so the next Back reaches the Start panel
+- [x] jsdom: clearing the Query goes back when this window added the Start panel entry, replaces after a load on a Query
+- [x] jsdom: Back keeps the current view settings
+- [x] jsdom: after Sign out, Back to the old principal's entry restores nothing and clears the address; an entry without a principal restores after sign-in
+- [x] jsdom: Settings open/close and Back past it still work
+- [x] Hand check in the browser pane at phone and desktop size
 
 ## Comments
+
+The "added by this window" flag became `below` in each entry's `history.state` (`{depth, principal, below}`): the recorded depth of the entry this window pushed from, `null` when the entry was not pushed by this window (a load, a reload with no record). Back on a shallower step is taken only when `below` equals the new depth.
