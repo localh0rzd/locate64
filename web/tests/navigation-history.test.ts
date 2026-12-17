@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NavigationSteps, entryRestorable } from "../src/lib/navigation-steps";
+import { NavigationHistory, entryRestorable } from "../src/lib/navigation-history";
 
 const alice = { viewer: "user", username: "alice" };
 const bob = { viewer: "user", username: "bob" };
@@ -30,8 +30,8 @@ function fake(state: unknown = null) {
 describe("stepping through the Navigation history", () => {
   it("pushes an entry that records depth, principal and the entry below, flushing first", () => {
     const { env, calls } = fake({ depth: 0, principal: alice, below: null });
-    const steps = new NavigationSteps(env);
-    const result = steps.step(1, "q=a", alice, () => calls.push("flush"));
+    const navigation = new NavigationHistory(env);
+    const result = navigation.step(1, "q=a", alice, () => calls.push("flush"));
     expect(result).toBe("pushed");
     expect(calls).toEqual(["flush", "push /#q=a"]);
     expect(env.history.state).toEqual({ depth: 1, principal: alice, below: 0 });
@@ -39,38 +39,56 @@ describe("stepping through the Navigation history", () => {
 
   it("does nothing at an equal depth", () => {
     const { env, calls } = fake({ depth: 1, principal: alice, below: 0 });
-    expect(new NavigationSteps(env).step(1, "q=a", alice, () => {})).toBe("same");
+    expect(new NavigationHistory(env).step(1, "q=a", alice, () => {})).toBe("same");
     expect(calls).toEqual([]);
   });
 
   it("goes back when the entry below has the new depth, and expects its popstate", () => {
     const { env, calls } = fake({ depth: 2, principal: alice, below: 1 });
-    const steps = new NavigationSteps(env);
-    expect(steps.step(1, "q=a", alice, () => {})).toBe("back");
-    expect(calls).toEqual(["back"]);
-    expect(steps.step(1, "q=a", alice, () => {})).toBe("same"); // views before the popstate
-    expect(calls).toEqual(["back"]);
-    expect(steps.takeOwnBack()).toBe(true);
-    expect(steps.takeOwnBack()).toBe(false);
+    const navigation = new NavigationHistory(env);
+    expect(navigation.step(1, "q=a", alice, () => calls.push("flush"))).toBe("back");
+    expect(calls).toEqual(["flush", "back"]); // the pending hash write goes out before the entry is left
+    expect(navigation.step(1, "q=a", alice, () => {})).toBe("same"); // views before the popstate
+    expect(calls).toEqual(["flush", "back"]);
+    expect(navigation.takeOwnBack()).toBe(true);
+    expect(navigation.takeOwnBack()).toBe(false);
   });
 
   it("updates the current entry when shallower and nothing below matches, keeping other state", () => {
     const { env, calls } = fake({ depth: 1, principal: alice, below: null, settingsOverSearch: true });
-    expect(new NavigationSteps(env).step(0, "", alice, () => {})).toBe("updated");
+    expect(new NavigationHistory(env).step(0, "", alice, () => {})).toBe("updated");
     expect(calls).toEqual(["replace /"]);
     expect(env.history.state).toEqual({ depth: 0, principal: alice, below: null, settingsOverSearch: true });
   });
 
   it("adopts an entry without a record: no push, depth and principal recorded", () => {
     const { env, calls } = fake(null);
-    expect(new NavigationSteps(env).step(2, "q=a&viewer=1", alice, () => {})).toBe("updated");
+    expect(new NavigationHistory(env).step(2, "q=a&viewer=1", alice, () => {})).toBe("updated");
     expect(calls).toEqual(["replace /"]);
     expect(env.history.state).toEqual({ depth: 2, principal: alice, below: null });
   });
 
+  it("marks the Settings dialog's entry on top of the search window's, and expects an own back when told", () => {
+    const { env, calls } = fake({ depth: 1, principal: alice, below: 0 });
+    const navigation = new NavigationHistory(env);
+    expect(navigation.isSettingsOverSearch()).toBe(false);
+    navigation.pushSettings("/settings#q=a");
+    expect(calls).toEqual(["push /settings#q=a"]);
+    expect(env.history.state).toEqual({ depth: 1, principal: alice, below: 0, settingsOverSearch: true });
+    expect(navigation.isSettingsOverSearch()).toBe(true);
+    navigation.goBack(() => calls.push("flush"));
+    expect(calls.slice(-2)).toEqual(["flush", "back"]);
+    expect(navigation.takeOwnBack()).toBe(true);
+  });
+
+  it("knows the Settings dialog's entry although it never recorded a depth", () => {
+    const { env } = fake({ settingsOverSearch: true });
+    expect(new NavigationHistory(env).isSettingsOverSearch()).toBe(true);
+  });
+
   it("adopt records the window's depth under its principal without touching the address", () => {
     const { env, calls } = fake({ depth: 1, principal: bob, below: 0 });
-    new NavigationSteps(env).adopt(2, alice);
+    new NavigationHistory(env).adopt(2, alice);
     expect(env.history.state).toEqual({ depth: 2, principal: alice, below: 0 });
     expect(calls[0]).toMatch(/^replace /);
   });

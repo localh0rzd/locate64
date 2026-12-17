@@ -4248,7 +4248,11 @@ impl SearchWindow {
     fn navigate_window_state(&mut self, fragment: &str) {
         let state = WindowState::from_fragment(fragment);
         self.forget_hit_link();
-        let visible = self.visible_sources(state.sources.as_deref());
+        let visible = state
+            .sources
+            .as_deref()
+            .map(|names| self.visible_sources(names))
+            .unwrap_or_default();
         // the Sources the entry shows; none when it names only gone ones
         // (a restore's business: it says so)
         let wanted = match &state.sources {
@@ -4325,9 +4329,8 @@ impl SearchWindow {
     }
 
     /// The Sources among `names` this window has, in the order named.
-    fn visible_sources(&self, names: Option<&[SourceId]>) -> Vec<SourceId> {
+    fn visible_sources(&self, names: &[SourceId]) -> Vec<SourceId> {
         names
-            .unwrap_or_default()
             .iter()
             .filter(|n| self.position_of(n).is_some())
             .cloned()
@@ -4339,7 +4342,7 @@ impl SearchWindow {
     fn restore_sources_query_and_hit(&mut self, state: &WindowState) {
         let mut missing = Vec::new();
         if let Some(names) = &state.sources {
-            let visible = self.visible_sources(Some(names));
+            let visible = self.visible_sources(names);
             if visible.is_empty() {
                 missing = names.iter().map(|n| n.as_str().to_string()).collect();
             } else {

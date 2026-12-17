@@ -19,7 +19,7 @@
   import { SMALL_SCREEN_QUERY } from "./lib/media";
   import { samePrincipal, type Principal } from "./lib/principal";
   import { HashWriter, joinFragments, restorableFragment } from "./lib/window-hash";
-  import { NavigationSteps, entryRestorable } from "./lib/navigation-steps";
+  import { NavigationHistory } from "./lib/navigation-history";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
@@ -44,18 +44,20 @@
   const hashWriter = new HashWriter({ location, history, ...timers });
   // Who the window that wrote the hash was for (null: none yet in this page); another principal's window is not restored from it.
   let hashOwner: Principal | null = null;
-  // Each change of the search window that Back should undo is an entry of the Navigation history (see `NavigationSteps`).
-  const steps = new NavigationSteps({ location, history });
+  // Each change of the search window that Back should undo is an entry of the Navigation history (see `NavigationHistory`).
+  const navigation = new NavigationHistory({ location, history });
   // The window is being opened or taken to an entry: its depth is recorded, not stepped on.
-  let adopting = false;
+  let navigatingToEntry = false;
+  // The first boot of this page is its load (a later one is a resync or a sign-in).
+  let loadBooted = false;
   let searchPart = "";
   let settingsPart = "";
   // A sign-out is under way: the window's views no longer write the hash.
   let leaving = false;
   /** The search window is `depth` deep: a new entry, a step back, or the current entry told of it. */
   function stepTo(depth: number) {
-    if (adopting || leaving || onSettings || hashOwner === null) return;
-    steps.step(depth, joinFragments(searchPart, settingsPart), hashOwner, () => hashWriter.flush());
+    if (navigatingToEntry || leaving || onSettings || hashOwner === null) return;
+    navigation.step(depth, joinFragments(searchPart, settingsPart), hashOwner, () => hashWriter.flush());
   }
   function windowChanged() {
     if (leaving) return;
@@ -117,19 +119,21 @@
 
   async function boot() {
     const id = ++bootId;
+    const firstBoot = !loadBooted;
+    loadBooted = true;
     const failed = signInErrorOf(location.search);
     if (failed) {
       // the Server's callback sent the browser back here with the reason; the address is cleaned
       ssoError = failed.code;
       clearLoginStarted(sessionStorage); // the login came back: not a loop
       holdRedirect = true;
-      history.replaceState(history.state, "", location.pathname + failed.search + location.hash);
+      navigation.replaceUrl(location.pathname + failed.search + location.hash);
     }
     const back = signedOutOf(location.search);
     if (back) {
       // the provider sent the browser back after the sign-out: no redirect to it again, the sign-in card with its button
       holdRedirect = true;
-      history.replaceState(history.state, "", location.pathname + back.search + location.hash);
+      navigation.replaceUrl(location.pathname + back.search + location.hash);
     }
     if (routeOf(base, location) === "sign-in-link-invalid") {
       resume = null;
@@ -144,6 +148,9 @@
     const [result] = await Promise.all([loadSession(doFetch, base), publicUrl.refresh()]);
     if (id !== bootId) return;
     if (result.state !== "ready") {
+      // a page loaded signed out on an entry a window of this web UI wrote shows nothing of it (an entry that records no
+      // principal, an OIDC return or a typed address, keeps its hash: signing in lands on it)
+      if (firstBoot && result.state !== "error" && navigation.recordsPrincipal()) navigation.replacePlain(new URL("", base));
       dropWindow(); // a resync can end here: the old window must not keep running behind the screen
       // a failed load keeps the Query for the Retry; open() still checks the principal
       if (result.state !== "error") resume = null;
@@ -242,21 +249,17 @@
     settingsView = null;
   }
 
-  // The `popstate` that is coming is the one of the Settings dialog's own close: the entry shows the window already.
-  let closingSettings = false;
-
   /** Moves between the search window and the Settings dialog; the Server serves the same bundle for both paths. */
   function goTo(settings: boolean, category: SettingsCategory | null = null) {
     if (settings && !onSettings) {
       hashWriter.flush(); // the dialog's entry carries the window as it is now
-      history.pushState({ ...history.state, settingsOverSearch: true }, "", new URL("settings", base).toString() + location.hash);
+      navigation.pushSettings(new URL("settings", base).toString() + location.hash);
     } else if (!settings && onSettings) {
       // Closing takes back the entry pushed over the search window (marked in its state), so that Back does not open
       // Settings again; an entry without the mark (a page loaded at the route) has no search window before it: that one is pushed.
-      if (history.state?.settingsOverSearch) {
-        closingSettings = true;
-        history.back();
-      } else history.pushState({}, "", new URL("", base));
+      if (navigation.isSettingsOverSearch()) {
+        navigation.goBack();
+      } else navigation.pushPlain(new URL("", base).toString());
       // History may have been cleared in the Settings dialog
       host?.send({ HistoryLoaded: own.history() });
     }
@@ -280,15 +283,15 @@
   async function open(session: Session, id: number, followed: FollowedHitLink | null = null) {
     // the Window state the address holds, for a window that is not the one a Hit link leads to
     const mine = hashOwner === null || samePrincipal(hashOwner, session);
-    const route = routeOf(base, location);
     // an entry recorded for another principal restores nothing, and its address goes
-    const foreign = followed === null && !entryRestorable(history.state, location.hash, { viewer: session.viewer, username: session.username });
+    const foreign = followed === null && !navigation.restorableFor({ viewer: session.viewer, username: session.username });
     if (foreign) {
-      history.replaceState({}, "", new URL("", base));
+      navigation.replacePlain(new URL("", base));
       onSettings = false;
     }
-    const restoring = followed === null && mine && !foreign ? restorableFragment(routeOf(base, location), location.hash) : "";
-    const onSettingsRoute = route === "settings" && !foreign;
+    const route = routeOf(base, location);
+    const restoring = followed === null && mine && !foreign ? restorableFragment(route, location.hash) : "";
+    const onSettingsRoute = route === "settings";
     // nothing of the window before (another principal's Hits, Saved searches, History) stays on screen
     view = null;
     settingsView = null;
@@ -470,18 +473,18 @@
     stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
     const same = followed === null && samePrincipal(resume, session);
-    adopting = true;
+    navigatingToEntry = true;
     host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same && restoring === "" ? resume!.query : "", restore: restoring });
     resume = null;
     if (followed) {
       host.send(followed.route === "open" && followed.link ? { HitLinkFollowed: { link: followed.link } } : "HitLinkGone");
       // followed: a later boot (a resync, a sign-out and in) must not follow it again
-      history.replaceState({}, "", new URL("", base));
+      navigation.replacePlain(new URL("", base));
     }
     // the entry the window opened on records how deep the window is; later views step from there
     const shown = view as ViewState | null;
-    if (shown && hashOwner) steps.adopt(shown.navigation_depth, hashOwner);
-    adopting = false;
+    if (shown && hashOwner) navigation.adopt(shown.navigation_depth, hashOwner);
+    navigatingToEntry = false;
     // a small screen starts on the results; the model keeps that to this session and ignores it on a phone (sheets)
     if (window.matchMedia?.(SMALL_SCREEN_QUERY).matches) host.send("PanesStartClosed");
     const connection = (navigator as any).connection;
@@ -502,7 +505,7 @@
     dropWindow();
     signInFailure = null;
     // only the sign-in the link asked for leads back to it; the Guest's own "Sign in" does not
-    if (forHitLink && heldLink !== null) history.replaceState({}, "", new URL("open" + heldLink, base));
+    if (forHitLink && heldLink !== null) navigation.replacePlain(new URL("open" + heldLink, base));
     heldLink = null;
     releaseRedirect();
     void signInScreen(bootId);
@@ -527,7 +530,7 @@
     leaving = true;
     hashWriter.cancel();
     hashOwner = null;
-    history.replaceState({}, "", new URL("", base));
+    navigation.replacePlain(new URL("", base));
   }
 
   /** The session is over (a sign-out, or a 401): an ended session keeps the hash, so that signing in again lands on the same window. */
@@ -542,33 +545,31 @@
   onMount(() => {
     void boot();
     const popped = () => {
-      const wentBack = steps.takeOwnBack();
-      const closedSettings = closingSettings;
-      closingSettings = false;
+      const wentBack = navigation.takeOwnBack();
       const route = routeOf(base, location);
       // the entry now shows the window as it is: it records the window's depth, and its address takes what the window shows
       const takeWindow = () => {
-        if (view && hashOwner) steps.adopt(view.navigation_depth, hashOwner);
+        if (view && hashOwner) navigation.adopt(view.navigation_depth, hashOwner);
         windowChanged();
       };
       if (host === null || hashOwner === null) {
         // no window (signed out): an entry with a Window state in it shows nothing, and its address goes
-        if (!entryRestorable(history.state, location.hash, null)) history.replaceState({}, "", new URL("", base));
+        if (!navigation.restorableFor(null)) navigation.replacePlain(new URL("", base));
       } else if (route === "" || route === "settings") {
-        if (!entryRestorable(history.state, location.hash, hashOwner)) {
+        if (!navigation.restorableFor(hashOwner)) {
           // another principal's entry: nothing of it is restored; the entry takes the window shown now
-          history.replaceState({}, "", new URL("", base));
+          navigation.replacePlain(new URL("", base));
           takeWindow();
-        } else if (route === "" && !onSettings && !wentBack && !closedSettings) {
+        } else if (route === "" && !onSettings && !wentBack) {
           // Back or Forward between two entries of the search window: the model takes the entry's Window state
-          adopting = true;
+          navigatingToEntry = true;
           try {
             host.send({ WindowStateNavigated: { state: restorableFragment(route, location.hash) } });
           } finally {
-            adopting = false;
+            navigatingToEntry = false;
           }
           takeWindow();
-        } else if (wentBack || closedSettings) {
+        } else if (wentBack) {
           takeWindow();
         }
       }

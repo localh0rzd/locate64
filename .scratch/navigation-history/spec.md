@@ -45,7 +45,7 @@ The web UI adds an entry to the Navigation history for each change Back should u
   - Each entry's `history.state` records its navigation depth, whether this window added it, and its principal (the User's name or Guest). The hash writer's `replaceState` keeps that state.
   - A step is pushed or gone back on at once, not after the 300 ms quiet time: the pending hash write is flushed first, so the entry being left keeps the Window state at the moment of the step.
   - Going back because of a close or a cleared Query is the app's own `history.back()`; the `popstate` it causes must not undo the model's change (the entry it lands on already matches).
-  - On `popstate` and on load, an entry whose recorded principal is not the signed-in one restores nothing and is replaced with the root path and no hash; while signed out the same goes for any entry with a hash. An entry with no recorded principal (an OIDC sign-in return, a typed address) is restored as today.
+  - On `popstate` and on load, an entry whose recorded principal is not the signed-in one restores nothing and is replaced with the root path and no hash; it then takes the window shown now (its depth is recorded and the hash writer fills the address). While signed out the same goes, on `popstate`, for any entry with a hash; on a page load while signed out, for an entry that records a principal (a session that ends under an open window keeps its hash). An entry with no recorded principal (an OIDC sign-in return, a typed address) is restored as today.
   - Back from the window's first entry leaves the web UI; a new step after Back drops the Forward entries. Both are the browser's own behaviour.
 
 ## Testing Decisions

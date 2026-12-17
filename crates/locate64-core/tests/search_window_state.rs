@@ -3,8 +3,8 @@
 use crate::common::*;
 use locate64_core::Query;
 use locate64_core::search_window::{
-    ClickModifier, Focus, HitKey, Platform, SearchWindow, Sheet, SearchWindowCommand as Cmd,
-    SearchWindowEvent as Ev, Source, SourceId, ViewMode, ViewSettings,
+    ClickModifier, Focus, HitKey, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    SearchWindowEvent as Ev, Sheet, Source, SourceId, ViewMode, ViewSettings,
 };
 
 fn media() -> SourceId {
@@ -467,10 +467,7 @@ fn a_restored_sheet_opens_on_a_phone_and_is_ignored_on_a_desktop() {
     w.send(Ev::WindowStateRestored {
         state: "sheet=sources".into(),
     });
-    assert_eq!(
-        w.view().sheet,
-        Some(Sheet::Sources)
-    );
+    assert_eq!(w.view().sheet, Some(Sheet::Sources));
     assert_eq!(w.view().window_state, "sheet=sources");
 
     let mut d = window();

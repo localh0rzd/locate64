@@ -201,7 +201,10 @@ fn what_cannot_be_read_back_is_not_written() {
 
 #[test]
 fn the_open_sheet_round_trips_and_no_sheet_gives_no_key() {
-    for (sheet, text) in [(Sheet::Preview, "sheet=preview"), (Sheet::Sources, "sheet=sources")] {
+    for (sheet, text) in [
+        (Sheet::Preview, "sheet=preview"),
+        (Sheet::Sources, "sheet=sources"),
+    ] {
         let state = WindowState {
             sheet: Some(sheet),
             ..Default::default()

@@ -47,10 +47,15 @@ const queryField = () => screen.getByRole("combobox", { name: /Search files/ }) 
 const startPanel = () => screen.queryByRole("region", { name: "Start" });
 const viewer = () => screen.queryByRole("dialog", { name: "a.jpg" });
 const type = (q: string) => fireEvent.input(queryField(), { target: { value: q } });
-const settle = () => new Promise((r) => setTimeout(r, 450));
+/** The hash writer's quiet time is 300 ms: the address is waited for, not slept on. */
+const hashIs = (hash: string) => waitFor(() => expect(location.hash).toBe(hash), { timeout: 2000 });
+const hashHas = (part: string) => waitFor(() => expect(location.hash).toContain(part), { timeout: 2000 });
+const popped = () => new Promise<void>((r) => window.addEventListener("popstate", () => r(), { once: true }));
 const goBack = async () => {
+  const arrived = popped();
   history.back();
-  await settle();
+  await arrived;
+  await new Promise((r) => setTimeout(r, 0)); // the App's own handler has run
 };
 
 describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation history", () => {
@@ -99,7 +104,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     for (const q of ["c", "ca", "cat"]) await type(q);
     expect(push).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(searches.length).toBeGreaterThan(0));
-    await settle();
+    await hashIs("#q=cat");
     expect(location.hash).toBe("#q=cat");
     const before = searches.length;
     await goBack();
@@ -115,7 +120,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await open();
     await type("jpg");
     await focusFirstHit();
-    await settle();
+    await hashHas("hit=media:/pics/a.jpg");
     expect(location.hash).toContain("hit=media:/pics/a.jpg");
     await goBack();
     await waitFor(() => expect(startPanel()).not.toBeNull());
@@ -123,7 +128,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await waitFor(() => expect(queryField().value).toBe("jpg"));
     await waitFor(() => expect(document.querySelector(".scroller [role=option]")!.getAttribute("aria-selected")).toBe("true"));
     expect(searches.at(-1).query).toBe("jpg");
-    await settle();
+    await hashHas("hit=media:/pics/a.jpg");
     expect(location.hash).toContain("hit=media:/pics/a.jpg");
   });
 
@@ -133,7 +138,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await open();
     await type("jpg");
     const row = await focusFirstHit();
-    await settle();
+    await hashHas("hit=media:/pics/a.jpg");
     expect(push).toHaveBeenCalledTimes(1);
     await fireEvent.keyDown(row, { key: "Enter" });
     await waitFor(() => expect(viewer()).not.toBeNull());
@@ -148,7 +153,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await waitFor(() => expect(viewer()).not.toBeNull());
     await fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(viewer()).toBeNull());
-    await settle();
+    await waitFor(() => expect(history.state?.depth).toBe(1)); // the close's own Back has landed
     expect(queryField().value).toBe("jpg");
     await goBack();
     await waitFor(() => expect(startPanel()).not.toBeNull());
@@ -160,11 +165,12 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     const back = vi.spyOn(history, "back");
     await open();
     await type("cat");
-    await settle();
+    await hashIs("#q=cat");
     await type("");
     await waitFor(() => expect(startPanel()).not.toBeNull());
     expect(back).toHaveBeenCalledTimes(1);
-    await settle();
+    await waitFor(() => expect(history.state?.depth).toBe(0));
+    await hashIs("");
     expect(location.hash).toBe("");
     expect(queryField().value).toBe("");
   });
@@ -178,7 +184,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await waitFor(() => expect(queryField().value).toBe("cat"));
     await type("");
     await waitFor(() => expect(startPanel()).not.toBeNull());
-    await settle();
+    await hashIs("");
     expect(back).not.toHaveBeenCalled();
     expect(push).not.toHaveBeenCalled();
     expect(location.hash).toBe("");
@@ -189,7 +195,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await open();
     queryField().focus();
     await type("photo");
-    await settle();
+    await hashIs("#q=photo");
     queryField().blur();
     await goBack();
     await waitFor(() => expect(startPanel()).not.toBeNull());
@@ -202,7 +208,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     server();
     await open();
     await type("jpg");
-    await settle();
+    await hashIs("#q=jpg");
     const preview = () => screen.getByRole("button", { name: "Preview" });
     const was = preview().getAttribute("aria-pressed");
     await fireEvent.click(preview());
@@ -222,7 +228,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await open();
     await type("secret");
     const row = await focusFirstHit();
-    await settle();
+    await hashHas("hit=media:/pics/a.jpg");
     await fireEvent.keyDown(row, { key: "Enter" });
     await waitFor(() => expect(viewer()).not.toBeNull());
     await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
@@ -253,13 +259,70 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     expect(new Set(searches.map((q) => q.query))).toEqual(new Set(["typed"]));
   });
 
+  it("clears the address of an entry a window wrote when the page loads signed out, and keeps one that records no principal", async () => {
+    history.replaceState({ depth: 1, principal: { viewer: "user", username: "alice" }, below: 0 }, "", "/#q=secret");
+    server({ user: null });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByLabelText("Username");
+    expect(location.hash).toBe("");
+    expect(history.state?.principal).toBeUndefined();
+    cleanup();
+    history.replaceState({}, "", "/#q=typed");
+    render(App);
+    await screen.findByLabelText("Username");
+    expect(location.hash).toBe("#q=typed");
+  });
+
+  it("keeps the Hit switched to just before the Viewer is closed in the entry left behind", async () => {
+    server();
+    await open();
+    await type("jpg");
+    const row = await focusFirstHit();
+    await fireEvent.keyDown(row, { key: "Enter" });
+    await waitFor(() => expect(viewer()).not.toBeNull());
+    await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    // both Databases hold the two pictures: a.jpg twice, then b.jpg
+    await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByRole("dialog", { name: "b.jpg" });
+    // the close comes within the hash writer's quiet time
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "b.jpg" })).toBeNull());
+    await waitFor(() => expect(history.state?.depth).toBe(1));
+    history.forward();
+    await screen.findByRole("dialog", { name: "b.jpg" });
+    expect(location.hash).toContain("/pics/b.jpg");
+  });
+
+  it("clearing the Query with the phone Sources sheet open goes back onto the Query entry: the Start panel with the sheet open", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === PHONE_QUERY, media: q, addEventListener() {}, removeEventListener() {} }));
+    server();
+    await open();
+    await type("jpg");
+    await hashIs("#q=jpg");
+    await fireEvent.click(screen.getByRole("button", { name: "Sources" }));
+    await screen.findByRole("dialog", { name: "Sources" });
+    await hashHas("sheet=sources");
+    await type("");
+    await waitFor(() => expect(startPanel()).not.toBeNull());
+    await waitFor(() => expect(history.state?.depth).toBe(1));
+    expect(screen.queryByRole("dialog", { name: "Sources" })).not.toBeNull();
+    await waitFor(() => expect(location.hash).toContain("sheet=sources"), { timeout: 2000 });
+    expect(location.hash).not.toContain("q=");
+    // Back from there closes the sheet on the Start panel
+    await goBack();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Sources" })).toBeNull());
+    expect(startPanel()).not.toBeNull();
+  });
+
   it("opens a phone sheet with one push, and Back closes it", async () => {
     vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === PHONE_QUERY, media: q, addEventListener() {}, removeEventListener() {} }));
     server();
     const push = vi.spyOn(history, "pushState");
     await open();
     await type("jpg");
-    await settle();
+    await hashIs("#q=jpg");
     expect(push).toHaveBeenCalledTimes(1);
     await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     await screen.findByRole("dialog", { name: "Preview" });
@@ -273,7 +336,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     server();
     await open();
     await type("jpg");
-    await settle();
+    await hashIs("#q=jpg");
     const send = vi.spyOn(Host.prototype, "send");
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account…" }));
@@ -282,7 +345,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await fireEvent.click(screen.getByRole("button", { name: /Back|Close/ }));
     await waitFor(() => expect(location.pathname).toBe("/"));
     await waitFor(() => expect(queryField().value).toBe("jpg"));
-    await settle();
+    await waitFor(() => expect(screen.queryByRole("navigation", { name: "Settings categories" })).toBeNull());
     // closing the dialog shows the window already: the model is not taken to the entry
     expect(send.mock.calls.some(([e]) => typeof e === "object" && e !== null && "WindowStateNavigated" in e)).toBe(false);
     await goBack();
