@@ -347,6 +347,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .admin-list > li { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .admin-list > li.database { flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
 .admin-list > li.editing { background: var(--select); }
+/* rows of text and actions: the text on the left, the actions flush right whatever its length */
+.actions-end > li > button:first-of-type { margin-left: auto; }
 .database-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 /* Name, state and update line on one line whatever their length: an Update's progress must not
    move the card, so long texts end in an ellipsis and their whole text is the tooltip. */

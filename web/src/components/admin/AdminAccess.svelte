@@ -135,7 +135,7 @@
   {#if access.managed_reason}<p class="muted">{m(access.managed_reason)}</p>{/if}
   {#if access.overlap}<p class="muted">{t("ui-admin-access-deny-wins")}</p>{/if}
   {#if editingWho}
-    <ul class="admin-list" aria-label={t("ui-admin-access-rules")}>
+    <ul class="admin-list actions-end" aria-label={t("ui-admin-access-rules")}>
       {#each access.rules as rule (rule.id)}
         <li class:editing={editing === rule.id}>
           <span>{ruleText(rule)}</span>

@@ -282,7 +282,7 @@
         <h2 id="tokens-title">{t("ui-ApiTokens")}</h2>
         {#if tokens.error}<p class="query-error" role="alert">{m(tokens.error)}</p>{/if}
         {#if tokens.loading}<p class="muted" role="status">{t("ui-loading")}</p>{/if}
-        <ul class="tokens">
+        <ul class="tokens actions-end">
           {#each tokens.tokens as token (token.id)}
             <li>
               <strong>{token.name}</strong>

@@ -115,12 +115,12 @@
     <h4>{t("ui-admin-global")}</h4>
     <small class="muted">{m(global.block.hint)}</small>
     {#if global.managed_reason}<small class="muted">{m(global.managed_reason)}</small>{/if}
-    <ul class="admin-list" aria-label={t("ui-admin-global-patterns")}>
+    <ul class="admin-list actions-end" aria-label={t("ui-admin-global-patterns")}>
       {#each global.block.patterns as pattern, i (pattern)}
         <li>
           <code>{pattern}</code>
-          <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
           {#if global.pattern_errors[i]}<small class="query-error">{global.pattern_errors[i]}</small>{/if}
+          <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
         </li>
       {/each}
     </ul>

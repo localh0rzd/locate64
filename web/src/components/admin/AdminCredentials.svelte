@@ -16,7 +16,7 @@
     {#if credentials.error}<p class="query-error" role="alert">{m(credentials.error)}</p>{/if}
     {#if credentials.loading}<p class="muted" role="status">{t("ui-loading")}</p>{/if}
     <h4>{t("ui-ApiTokens")}</h4>
-    <ul class="admin-list" aria-label={t("ui-ApiTokens")}>
+    <ul class="admin-list actions-end" aria-label={t("ui-ApiTokens")}>
       {#each credentials.tokens as token (token.id)}
         <li>
           <strong>{token.name}</strong>
@@ -28,7 +28,7 @@
       {/each}
     </ul>
     <h4>{t("ui-admin-sessions")}</h4>
-    <ul class="admin-list" aria-label={t("ui-admin-sessions")}>
+    <ul class="admin-list actions-end" aria-label={t("ui-admin-sessions")}>
       {#each credentials.sessions as session (session.id)}
         <li>
           <span>{t("ui-admin-session-until", { when: formatDate(page.language, session.expires) })}</span>
