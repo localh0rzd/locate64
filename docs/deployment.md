@@ -919,6 +919,7 @@ Each release also carries the desktop app, with the `locate64` CLI beside
 | `locate64-gui-<tag>-x86_64-windows.zip` | Windows x86-64 portable: both programs side by side (what [Scoop](#scoop-windows) installs). |
 | `locate64-gui-<tag>-x86_64-linux.tar.gz` | Linux x86-64: `bin/`, a `.desktop` file and an icon under `share/`. |
 | `locate64-gui-<tag>-x86_64.AppImage` | Linux x86-64 AppImage (`chmod +x` and run). |
+| `locate64-gui-<tag>-x86_64.flatpak` | Linux x86-64 Flatpak bundle (see [Flatpak](#flatpak)). |
 
 The Windows installer puts the programs under `%LOCALAPPDATA%\Programs\locate64`,
 adds a Start-menu entry and registers `locate64://` links
@@ -940,6 +941,38 @@ register `locate64://` links and a nightly Update schedule, and does only what y
 tick. From an AppImage the links name the AppImage file; the schedule is not
 offered there (the CLI inside an AppImage is gone when the timer fires), so use the
 tarball or `locate64 schedule install`.
+
+#### Flatpak
+
+```sh
+flatpak install --user ./locate64-gui-<tag>-x86_64.flatpak   # fetches org.freedesktop.Platform//26.08 from Flathub
+flatpak run io.github.localh0rzd.locate64
+```
+
+The app id is `io.github.localh0rzd.locate64`. The bundle repackages the same
+binaries as the tarball (nothing is compiled in the Flatpak SDK) and has the
+permissions below, and no others:
+
+| Permission | Why |
+|---|---|
+| `--socket=wayland`, `--socket=fallback-x11` | The window (X11 only where there is no Wayland). |
+| `--share=ipc` | Shared memory that X11 needs. |
+| `--device=dri` | GPU rendering of the window. |
+| `--share=network` | Connecting to Servers and syncing. |
+| `--filesystem=host` | A file indexer must see your files. Read-write, because opening, copying and dropping files act on them. |
+
+Its exported desktop file handles `locate64://` links, so the GUI neither offers
+nor registers anything on its first run and Settings has no protocol section; the
+schedule is not offered either. Known limits: the "Open with" list shows only the
+runtime's applications (the host's `.desktop` files are not visible), opening a
+file goes through the OpenURI portal (`xdg-open`), the thumbnail cache is under
+`~/.var/app/io.github.localh0rzd.locate64/cache`, and there is no schedule: use
+`locate64 schedule install` from the tarball, or the static CLI.
+
+`scripts/package-linux-gui.sh` builds all three Linux packages (it needs `flatpak`
+on `PATH`, for `build-export` and `build-bundle` only) and
+`scripts/smoke-flatpak.sh x.flatpak` installs a bundle into a private Flatpak
+installation and checks it.
 
 ### Scoop (Windows)
 

@@ -150,3 +150,17 @@ fn an_installed_schedule_and_registered_protocol_leave_nothing_to_offer() {
     let first = FirstRun::new(&platform, Some(&scheduler), "/x/gui".into(), dir.path());
     assert_eq!(first.offer(), None);
 }
+
+#[test]
+fn a_package_that_handles_the_protocol_and_has_no_schedule_offers_nothing() {
+    // A Flatpak: its exported desktop file already handles locate64:// and no
+    // timer can point into the sandbox.
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Fake::default();
+    let first =
+        FirstRun::new(&platform, None, "/x/gui".into(), dir.path()).protocol_handled_by_package();
+    assert_eq!(first.offer(), None);
+    // Without that, the same profile is offered the protocol.
+    let plain = FirstRun::new(&platform, None, "/x/gui".into(), dir.path());
+    assert!(plain.offer().unwrap().protocol);
+}

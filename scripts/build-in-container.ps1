@@ -3,7 +3,10 @@
 Builds locate64 in a container: the machine needs only Docker, no Rust, Node or C compiler.
 .DESCRIPTION
 Writes, for x86_64 Linux, the static musl `locate64` (CLI and Server, web app
-embedded) and the glibc `locate64-gui` to the output folder; with -Windows, the
+embedded) and the glibc `locate64-gui` to the output folder, plus the Linux GUI
+packages `locate64-gui-<version>-x86_64-linux.tar.gz`,
+`locate64-gui-<version>-x86_64.AppImage` and `locate64-gui-<version>-x86_64.flatpak`
+(version 0.0.0-<commit>, or $env:LOCATE64_VERSION if set); with -Windows, the
 x86_64 Windows `locate64.exe`, `locate64-gui.exe` and the unsigned installer
 `locate64-gui-<version>-x86_64-setup.exe` instead (the version is
 0.0.0-<commit>, or $env:LOCATE64_VERSION if set). The commit shown by

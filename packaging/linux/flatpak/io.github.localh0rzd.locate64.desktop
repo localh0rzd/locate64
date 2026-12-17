@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=locate64
+GenericName=File search
+Comment=Search the file names of your Indexes
+# The Flatpak's exported desktop file is the locate64:// handler: no registration step.
+Exec=locate64-gui %u
+Icon=io.github.localh0rzd.locate64
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;find;locate;files;
+MimeType=x-scheme-handler/locate64;
+StartupWMClass=io.github.localh0rzd.locate64

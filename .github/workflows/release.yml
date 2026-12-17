@@ -37,6 +37,7 @@ on:
 #       - "scripts/package-linux-gui.sh"
 #       - "scripts/sign-windows.sh"
 #       - "scripts/smoke-appimage.sh"
+#       - "scripts/smoke-flatpak.sh"
 #       - "scripts/test-scoop-manifests.ps1"
 #       - "scripts/test-windows-installer.ps1"
 #       - "packaging/**"
@@ -279,13 +280,14 @@ jobs:
           if-no-files-found: error
 
   gui-linux:
-    # The tarball and the AppImage. Built on the oldest runner image so the
+    # The tarball, the AppImage and the Flatpak bundle. Built on the oldest runner image so the
     # binaries run on older glibc (the GUI loads X11, Wayland and fontconfig at
     # run time, so it is not a musl build).
     needs: [check, build]
     runs-on: ubuntu-22.04
     env:
       # Pinned; the checksum is of the 1.9.0 release asset (computed from a local download).
+      # Keep these two pins in sync with the package-linux stage of the Dockerfile.
       APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
       APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
       # The type2 runtime is only published as a rolling "continuous" asset, so no
@@ -310,6 +312,8 @@ jobs:
           cp target/release/locate64-gui dist/
           # The released (static musl) CLI with the web bundle and commit embedded, not a rebuild.
           tar -xzf cli/locate64-*-x86_64-unknown-linux-musl.tar.gz -C dist locate64
+      - name: Install flatpak (build-export and build-bundle only) and desktop-file-utils (appimagetool)
+        run: sudo apt-get update && sudo apt-get install -y flatpak desktop-file-utils
       - name: Install appimagetool and the AppImage runtime
         run: |
           curl -fsSL -o "$RUNNER_TEMP/appimagetool" "$APPIMAGETOOL_URL"
@@ -346,6 +350,15 @@ jobs:
         run: |
           chmod +x out/*.AppImage
           scripts/smoke-appimage.sh out/*.AppImage
+      - name: Install the Flatpak and run its smoke test
+        # Flathub as a user remote, so no root is needed to fetch the runtime into the
+        # runner's user installation. The script installs the bundle into that same
+        # installation (FLATPAK_USER_DIR) and uninstalls it afterwards.
+        run: |
+          sudo apt-get install -y flatpak
+          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install -y --noninteractive flathub org.freedesktop.Platform//26.08
+          FLATPAK_USER_DIR="$HOME/.local/share/flatpak" scripts/smoke-flatpak.sh out/*.flatpak
       - name: The tarball carries both binaries and the desktop file
         run: |
           tar -tzf out/*-linux.tar.gz | tee /dev/stderr > "$RUNNER_TEMP/list"

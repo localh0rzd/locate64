@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.localh0rzd.locate64</id>
+  <name>locate64</name>
+  <summary>Search the file names of your Indexes</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>locate64 searches the file names of folders you have indexed, on this computer and on locate64 Servers.</p>
+  </description>
+  <developer id="io.github.localh0rzd">
+    <name>locate64 contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/localh0rzd/locate64</url>
+  <launchable type="desktop-id">io.github.localh0rzd.locate64.desktop</launchable>
+  <provides>
+    <binary>locate64-gui</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

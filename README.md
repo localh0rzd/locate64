@@ -253,7 +253,10 @@ scripts/build-in-container.ps1 [-Test] [-Windows] [-Out DIR]      # Windows Powe
 The binaries land in `dist/container/` (or the output folder): `locate64`, the
 CLI and Server for x86_64 Linux as a static musl binary with the web app
 embedded, and `locate64-gui`, the desktop app for x86_64 Linux linked against
-glibc 2.36 (Debian 12 / Ubuntu 24.04 or newer). `--test` / `-Test` first runs
+glibc 2.36 (Debian 12 / Ubuntu 24.04 or newer), and the Linux GUI packages
+`locate64-gui-<version>-x86_64-linux.tar.gz`, `locate64-gui-<version>-x86_64.AppImage`
+and `locate64-gui-<version>-x86_64.flatpak` (version 0.0.0-<commit>, or
+`$LOCATE64_VERSION`; see [GUI packages](docs/deployment.md#gui-packages)). `--test` / `-Test` first runs
 the tests, and exports nothing if one fails. The commit in `locate64 --version`
 is the short HEAD, with `-dirty` for uncommitted changes.
 
@@ -270,7 +273,7 @@ The `test` target runs `cargo test --workspace` under Xvfb (with
 `LOCATE64_REQUIRE_CLIPBOARD=1`), the core tests without default features and on
 `wasm32-wasip1`, and the web unit tests (vitest). It does not run the
 headless-browser web tests, fmt, clippy or the Windows-only tests. Not built:
-the signed installer, the AppImage or tarball, aarch64.
+the signed Windows installer, aarch64.
 
 #### Windows executables
 

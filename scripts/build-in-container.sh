@@ -2,7 +2,10 @@
 # Builds locate64 in a container, so the machine needs only Docker (or Podman
 # with buildx-compatible `docker`), no Rust, Node or C compiler. Writes, for
 # x86_64 Linux, the static musl `locate64` (CLI and Server, web app embedded)
-# and the glibc `locate64-gui` to the output folder; with --windows, the x86_64
+# and the glibc `locate64-gui` to the output folder, plus the Linux GUI packages
+# `locate64-gui-<version>-x86_64-linux.tar.gz`, `locate64-gui-<version>-x86_64.AppImage`
+# and `locate64-gui-<version>-x86_64.flatpak` (version 0.0.0-<commit>, or
+# $LOCATE64_VERSION if set); with --windows, the x86_64
 # Windows `locate64.exe`, `locate64-gui.exe` and the unsigned installer
 # `locate64-gui-<version>-x86_64-setup.exe` instead.
 #
@@ -37,7 +40,7 @@ while [ $# -gt 0 ]; do
     --out)
       [ $# -ge 2 ] || { echo "build-in-container: --out needs a folder" >&2; exit 2; }
       case "$2" in /*) out="$2" ;; *) out="$caller/$2" ;; esac; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) echo "build-in-container: unknown option: $1" >&2; exit 2 ;;
   esac
   shift

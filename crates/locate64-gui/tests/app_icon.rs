@@ -154,3 +154,33 @@ fn the_windows_resource_carries_the_icons_and_a_group_naming_them() {
         assert_eq!(&icon.2[1..4], b"PNG");
     }
 }
+
+#[test]
+fn the_flatpak_files_name_the_flatpak_id_and_handle_the_protocol() {
+    const ID: &str = "io.github.localh0rzd.locate64";
+    let dir = repo().join("packaging/linux/flatpak");
+    let desktop = std::fs::read_to_string(dir.join(format!("{ID}.desktop"))).unwrap();
+    for line in [
+        "Exec=locate64-gui %u",
+        &format!("Icon={ID}"),
+        "MimeType=x-scheme-handler/locate64;",
+        &format!("StartupWMClass={ID}"),
+    ] {
+        assert!(desktop.lines().any(|l| l == line), "missing {line}");
+    }
+    let metainfo = std::fs::read_to_string(dir.join(format!("{ID}.metainfo.xml"))).unwrap();
+    assert!(metainfo.contains(&format!("<id>{ID}</id>")));
+    assert!(metainfo.contains(&format!(
+        "<launchable type=\"desktop-id\">{ID}.desktop</launchable>"
+    )));
+}
+
+#[test]
+fn the_app_id_is_the_flatpak_id_under_flatpak_and_the_desktop_files_otherwise() {
+    use locate64_gui::app_icon::{APP_ID, app_id_for};
+    assert_eq!(app_id_for(None), APP_ID);
+    assert_eq!(
+        app_id_for(Some("io.github.localh0rzd.locate64".into())),
+        "io.github.localh0rzd.locate64"
+    );
+}

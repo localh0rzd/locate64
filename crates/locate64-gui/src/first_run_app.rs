@@ -21,9 +21,10 @@ pub struct Profile {
 }
 
 /// The `locate64 schedule` runner: the CLI next to the GUI. Not in an AppImage,
-/// whose CLI sits in a mount that is gone when the timer fires.
+/// whose CLI sits in a mount that is gone when the timer fires, nor in a
+/// Flatpak, whose `/app/bin/locate64` does not exist on the host.
 fn scheduler(profile: &Profile) -> Option<ExeScheduleRunner> {
-    if locate64_gui::protocol::in_appimage() {
+    if locate64_gui::protocol::in_appimage() || locate64_gui::protocol::in_flatpak() {
         return None;
     }
     let exe = ExeRunner::cli_next_to(&std::env::current_exe().ok()?);
@@ -35,12 +36,15 @@ fn with_first_run<R>(profile: &Profile, f: impl FnOnce(&FirstRun<'_>) -> R) -> O
     let platform = NativePlatform::default();
     let scheduler = scheduler(profile);
     let exe = locate64_gui::protocol::this_program().ok()?;
-    let first = FirstRun::new(
+    let mut first = FirstRun::new(
         &platform,
         scheduler.as_ref().map(|s| s as &dyn ScheduleRunner),
         exe,
         &profile.config_dir,
     );
+    if locate64_gui::protocol::in_flatpak() {
+        first = first.protocol_handled_by_package();
+    }
     Some(f(&first))
 }
 

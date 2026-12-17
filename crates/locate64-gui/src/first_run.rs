@@ -28,6 +28,8 @@ pub struct FirstRun<'a> {
     scheduler: Option<&'a dyn ScheduleRunner>,
     exe: PathBuf,
     config_dir: &'a Path,
+    /// The package (a Flatpak) already handles `locate64://` links.
+    protocol_handled_by_package: bool,
 }
 
 impl<'a> FirstRun<'a> {
@@ -43,7 +45,14 @@ impl<'a> FirstRun<'a> {
             scheduler,
             exe,
             config_dir,
+            protocol_handled_by_package: false,
         }
+    }
+
+    /// The package's own desktop file handles `locate64://`: never offer to register it.
+    pub fn protocol_handled_by_package(mut self) -> FirstRun<'a> {
+        self.protocol_handled_by_package = true;
+        self
     }
 
     /// What to ask the user, if anything. Only reads state.
@@ -62,7 +71,8 @@ impl<'a> FirstRun<'a> {
         };
         locate64_core::first_run::offer(&FirstRunState {
             answered: answered(self.config_dir),
-            protocol_registered: self.platform.protocol_registered(),
+            protocol_registered: self.protocol_handled_by_package
+                || self.platform.protocol_registered(),
             schedule_installed,
         })
     }

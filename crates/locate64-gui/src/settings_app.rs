@@ -358,8 +358,11 @@ pub fn open(env: &Environment) {
         remap_servers: Vec::new(),
         os_language: native_locale(),
         native_thumbnails: true,
-        // Only Linux can register yet (desktop-integration/09).
-        protocol_registration: cfg!(target_os = "linux"),
+        // Only Linux can register yet (desktop-integration/09), and not a Flatpak.
+        protocol_registration: locate64_gui::protocol::protocol_registration_available(
+            cfg!(target_os = "linux"),
+            locate64_gui::protocol::in_flatpak(),
+        ),
         web: false,
         local_search: false,
         viewer: Default::default(),
@@ -1639,7 +1642,8 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
 /// The `locate64 schedule` runner, when the CLI binary sits next to the GUI
 /// and its OS has a timer backend (systemd on Linux, Task Scheduler on Windows).
 fn schedule_runner(env: &Environment) -> Option<Arc<dyn ScheduleRunner>> {
-    if !cfg!(any(target_os = "linux", windows)) {
+    // A Flatpak has no host `locate64` for a timer to run.
+    if !cfg!(any(target_os = "linux", windows)) || locate64_gui::protocol::in_flatpak() {
         return None;
     }
     let exe = ExeRunner::cli_next_to(&std::env::current_exe().ok()?);

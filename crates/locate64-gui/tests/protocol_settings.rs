@@ -144,3 +144,22 @@ fn inside_an_appimage_the_file_is_registered_not_its_temporary_mount() {
         mount
     );
 }
+
+#[test]
+fn flatpak_is_detected_from_a_non_empty_flatpak_id() {
+    use locate64_gui::protocol::flatpak_id;
+    assert_eq!(
+        flatpak_id(Some("io.github.localh0rzd.locate64".into())).as_deref(),
+        Some("io.github.localh0rzd.locate64")
+    );
+    assert_eq!(flatpak_id(Some("".into())), None);
+    assert_eq!(flatpak_id(None), None);
+}
+
+#[test]
+fn settings_offers_no_protocol_section_inside_a_flatpak() {
+    use locate64_gui::protocol::protocol_registration_available;
+    assert!(protocol_registration_available(true, false));
+    assert!(!protocol_registration_available(true, true));
+    assert!(!protocol_registration_available(false, false));
+}

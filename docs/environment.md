@@ -230,6 +230,7 @@ There is no variable for the config file or the Local data directory: use
 | `COLUMNS` | `update`: the width of the progress line, when the terminal does not report one (default 80) |
 | `JOURNAL_STREAM` | As for the Server |
 | `APPIMAGE` | Set by the AppImage runtime: the file registered as the handler for `locate64://` links |
+| `FLATPAK_ID` | Set by `flatpak run`: the desktop app then uses it as its window app id, and offers no `locate64://` registration or schedule (the package's desktop file handles the links) |
 | `USERNAME`, `USERDOMAIN` | Windows: the name of the scheduled task of `schedule install` |
 | `ProgramData` | Windows: where `service install` puts the seed file and the data (default `C:\ProgramData`) |
 
@@ -261,6 +262,7 @@ Packaging, as the release workflow does it (see [Releases](deployment.md#release
 |---|---|---|
 | `APPIMAGETOOL` | `scripts/package-linux-gui.sh` | Path of `appimagetool`. Required |
 | `APPIMAGE_RUNTIME` | `scripts/package-linux-gui.sh` | Path of the AppImage runtime file. Required |
+| `FLATPAK_USER_DIR` | `scripts/smoke-flatpak.sh` | The Flatpak installation to install the bundle into (default: a scratch directory, removed afterwards) |
 | `SIGN_PFX_BASE64` | `scripts/sign-windows.sh` | The signing certificate (`.pfx`) in base64. Without it nothing is signed. A repository secret |
 | `SIGN_PFX_PASSWORD` | `scripts/sign-windows.sh` | Its password. A repository secret |
 | `SCOOP_BUCKET_REPO` | release workflow | `OWNER/NAME` of the Scoop bucket. A repository variable |

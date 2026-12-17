@@ -484,3 +484,29 @@ pub fn this_program() -> std::io::Result<std::path::PathBuf> {
 pub fn in_appimage() -> bool {
     appimage_file(std::env::var_os("APPIMAGE")).is_some()
 }
+
+/// The Flatpak application id `$FLATPAK_ID` names (`flatpak run` sets it in
+/// the sandbox); `None` when unset or empty.
+pub fn flatpak_id(value: Option<std::ffi::OsString>) -> Option<String> {
+    value
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether this process runs in a Flatpak sandbox. The package's exported
+/// desktop file already handles `locate64://` and registering would only write
+/// into the sandbox's private `XDG_DATA_HOME`.
+pub fn in_flatpak() -> bool {
+    this_flatpak_id().is_some()
+}
+
+/// [`flatpak_id`] for this process: the only place that reads `$FLATPAK_ID`.
+pub fn this_flatpak_id() -> Option<String> {
+    flatpak_id(std::env::var_os("FLATPAK_ID"))
+}
+
+/// Whether Settings shows the protocol section: where the OS can register
+/// (`os_can`) and not in a Flatpak (see [`in_flatpak`]), whose package has done it.
+pub fn protocol_registration_available(os_can: bool, in_flatpak: bool) -> bool {
+    os_can && !in_flatpak
+}

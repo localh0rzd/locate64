@@ -128,9 +128,40 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p locate64-gui \
  && install -D target/release/locate64-gui /out/locate64-gui
 
+# The Linux GUI packages: the tarball, the AppImage and the Flatpak bundle, all from
+# scripts/package-linux-gui.sh (the release workflow's gui-linux job runs the same
+# script). It repackages the two binaries built above, so nothing is compiled here and
+# editing a packaging file never rebuilds the cargo stages. The version is
+# LOCATE64_VERSION, else 0.0.0-<LOCATE64_COMMIT>, as in build-installer.
+# appimagetool and the type2 runtime are the pinned ones of release.yml (gui-linux):
+# keep the URLs and checksums in sync with it. APPIMAGE_EXTRACT_AND_RUN=1 (set by the
+# script) means no FUSE is needed. flatpak is only used for build-export
+# and build-bundle: no runtime, SDK or sandbox is needed. appimagetool needs
+# desktop-file-validate (desktop-file-utils).
+FROM rust:1.100.0-bookworm AS package-linux
+ARG LOCATE64_COMMIT
+ARG LOCATE64_VERSION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends flatpak=1.14.10-* desktop-file-utils \
+ && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1 --chmod=0755 \
+    https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage /opt/appimagetool
+ADD --checksum=sha256:617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 --chmod=0644 \
+    https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 /opt/runtime-x86_64
+WORKDIR /src
+COPY --from=build-musl /out/locate64 /bin-in/locate64
+COPY --from=build-gui /out/locate64-gui /bin-in/locate64-gui
+COPY scripts/package-linux-gui.sh ./scripts/package-linux-gui.sh
+COPY packaging/icons ./packaging/icons
+COPY packaging/linux ./packaging/linux
+RUN version="${LOCATE64_VERSION:-0.0.0-${LOCATE64_COMMIT:-unknown}}" \
+ && APPIMAGETOOL=/opt/appimagetool APPIMAGE_RUNTIME=/opt/runtime-x86_64 \
+    scripts/package-linux-gui.sh /bin-in "$version" /out
+
 FROM scratch AS artifacts
 COPY --from=build-musl /out/locate64 /locate64
 COPY --from=build-gui /out/locate64-gui /locate64-gui
+COPY --from=package-linux /out/ /
 
 # --- Windows executables (x86_64-pc-windows-msvc), cross-built with cargo-xwin ---
 #   docker buildx build --platform linux/amd64 --target artifacts-windows --output type=local,dest=dist/container .
