@@ -1,5 +1,6 @@
 <script lang="ts">
   import { clamp } from "../lib/clamp";
+  import { scrollHint } from "../lib/scroll-hint";
   import { t, m } from "../lib/i18n.svelte";
   import type { ChipView, Message, ModelEvent } from "../lib/types";
 
@@ -84,7 +85,7 @@
 
 <!-- The row scrolls sideways, which would clip an editor or menu inside it: they hang from the row instead. -->
 <div class="chip-row">
-  <div class="chips" role="group" aria-label={t("ui-filters")}>
+  <div class="chips" role="group" aria-label={t("ui-filters")} use:scrollHint>
     {#each chips as c (c.chip)}
       <span class="chip-wrap">
         <button

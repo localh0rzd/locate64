@@ -114,6 +114,11 @@ input::-ms-reveal { display: none; }
    The scroller runs to the row's edges and keeps its margin inside: a chip that does not fit is cut at the window's edge, where
    it reads as more to scroll to, not a few pixels short of it, and the last one ends clear of the edge when scrolled to the end. */
 .chips { display: flex; flex: 1; flex-wrap: nowrap; gap: 8px; align-items: center; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 0 16px; scroll-padding-inline: 16px; }
+/* chips hidden past an edge (data-more, lib/scroll-hint.ts): that edge fades out, a hint that the row scrolls on */
+.chips[data-more] { --fade: 28px; -webkit-mask-image: var(--chips-mask); mask-image: var(--chips-mask); }
+.chips[data-more="end"] { --chips-mask: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent); }
+.chips[data-more="start"] { --chips-mask: linear-gradient(to left, #000 calc(100% - var(--fade)), transparent); }
+.chips[data-more="start end"] { --chips-mask: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }
 .chip-row > .chip-editor, .chip-row > .chip-menu { position: absolute; top: 100%; left: 16px; }
 .chip { flex: none; border-radius: 999px; padding: 2px 14px; white-space: nowrap; }
 .chip.set { background: var(--select); border-color: var(--accent); }
