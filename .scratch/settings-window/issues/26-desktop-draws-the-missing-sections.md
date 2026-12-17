@@ -13,3 +13,4 @@
 ## Comments
 
 - 2026-12-14: filed from a hand check. The gap has been noted under web-ui-redesign/09 and settings-window/16, but no ticket covered it.
+- 2026-12-17: Remap rules moved to settings-window/27.
