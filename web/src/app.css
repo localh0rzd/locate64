@@ -472,7 +472,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 @media (max-width: 640px) { :root { --actions-h: calc(56px + env(safe-area-inset-bottom)); } }
 
 /* The Viewer: a picture or video as large as the window allows, over a dark scrim; the bar and the arrows sit on it. */
-.viewer { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-rows: auto 1fr; background: rgba(8, 10, 14, 0.92); color: #f3f4f6; outline: none; animation: viewer-in 0.16s ease-out; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+.viewer { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); background: rgba(8, 10, 14, 0.92); color: #f3f4f6; outline: none; animation: viewer-in 0.16s ease-out; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 @keyframes viewer-in { from { opacity: 0; } }
 .viewer-bar { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 16px; min-height: 52px; background: linear-gradient(rgba(0, 0, 0, 0.45), transparent); }
 .viewer-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; }

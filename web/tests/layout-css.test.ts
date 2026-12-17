@@ -47,3 +47,12 @@ it("lays a phone on its side out in three short bands around the results", () =>
   // the notch of a phone on its side covers none of it
   expect(css).toMatch(/\.phone\.window-layout\s*\{[^}]*padding-left:\s*env\(safe-area-inset-left\)[^}]*padding-right:\s*env\(safe-area-inset-right\)/);
 });
+
+it("keeps the Viewer inside the window, however long the file name", () => {
+  const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+  // an `auto` column grows to the unwrapped title's width (the title ellipsizes only inside it): the whole
+  // Viewer, its stage and the video then spill past a phone's edges
+  const viewer = css.match(/\n\.viewer\s*\{([^}]*)\}/)![1];
+  expect(viewer).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  expect(viewer).toMatch(/grid-template-rows:\s*auto minmax\(0,\s*1fr\)/);
+});
