@@ -80,6 +80,7 @@ input::-ms-reveal { display: none; }
 .menu li button:not(:disabled):hover, .menu li button:focus-visible { background: var(--select); }
 .menu li label { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 10px; }
 .menu .separator { border-top: 1px solid var(--line); margin: 4px 0; }
+.menu .menu-slider { flex-direction: column; align-items: stretch; gap: 4px; padding: 6px 10px; }
 .popover { position: absolute; top: 100%; left: 0; }
 .context-menu { position: fixed; }
 .banner { margin: 0; padding: 6px 12px; background: var(--select); }
@@ -273,7 +274,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .phone .guest-note span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .phone .menu li button, .phone .menu li label { min-height: 44px; }
 /* the bands at the top stay compact on a phone: 40px targets there, 44px everywhere else */
-.phone.window-layout { --menu-h: 40px; --header-h: 48px; }
+/* the notch of a phone on its side covers none of the window (no inset in portrait) */
+.phone.window-layout { --menu-h: 40px; --header-h: 48px; box-sizing: border-box; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
 .phone .menu-bar button, .phone .app-header button, .phone .app-header select { min-height: 40px; }
 .phone .chip { min-height: 40px; }
 .phone .row, .phone .thumb { -webkit-touch-callout: none; }
@@ -503,3 +505,23 @@ video.viewer-media { width: 100%; height: 100%; background: #000; }
 .phone .viewer-stage { padding: 0 0 8px; }
 .phone .viewer-nav { width: 40px; height: 40px; background: rgba(0, 0, 0, 0.45); }
 @media (prefers-reduced-motion: reduce) { .viewer, .viewer-media { animation: none; transition: none; } .viewer-spinner { animation-duration: 3s; } }
+/* A phone on its side (a short touch screen; PHONE_MAX_HEIGHT_PX in lib/platform.ts makes it a phone: keep the two together).
+   Stacked, the bands would leave the results a sliver: here they go side by side in three short bands,
+   the menu bar beside the header, the toolbar beside the chips, the status bar beside the Action bar. */
+@media (max-height: 500px) and (pointer: coarse) {
+  :root { --status-h: 0px; --actions-h: calc(44px + env(safe-area-inset-bottom)); }
+  .phone.window-layout { --menu-h: 40px; --header-h: 40px; }
+  .phone > .underlay { display: grid; grid-template-columns: max-content minmax(0, 3fr) minmax(0, 2fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "menu header header" "toolbar toolbar chips" "body body body" "status actions actions"; }
+  .phone .menu-bar { grid-area: menu; }
+  .phone .app-header { grid-area: header; }
+  .phone .toolbar { grid-area: toolbar; height: 48px; }
+  /* the pane buttons keep their icon only, as below 560px: the Query takes the room */
+  .phone .pane-toggle .label { display: none; }
+  /* the view modes are in the View menu */
+  .phone .toolbar .segmented { display: none; }
+  .phone .chip-row { grid-area: chips; height: 48px; padding-left: 0; }
+  .phone .body { grid-area: body; }
+  /* its text does not widen the menu bar's column: it is cut off instead */
+  .phone .status-bar { grid-area: status; height: auto; contain: inline-size; border-right: 1px solid var(--line); }
+  .phone .action-bar { grid-area: actions; height: var(--actions-h); }
+}

@@ -384,6 +384,33 @@ describe.skipIf(!built)("the phone layout renders the model's sheets and two-lin
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("keeps the Thumbnails slider out of the toolbar, in the View menu, where it steps between rows the tiles fill", async () => {
+    const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(375);
+    const inner = window.innerWidth;
+    window.innerWidth = 375;
+    try {
+      const opened = await results();
+      opened.host.send({ ViewSwitched: "thumbnails" });
+      await waitFor(() => expect(document.querySelector(".thumb")).not.toBeNull());
+      // the Query keeps the toolbar's width
+      expect(document.querySelector('.toolbar input[type="range"]')).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "View" }));
+      const slider = screen.getByRole("slider", { name: "Thumbnail size" }) as HTMLInputElement;
+      // one position per column count: 1 to 5 tiles a row on a 375px phone
+      expect([slider.min, slider.max, slider.step]).toEqual(["0", "4", "1"]);
+      for (const [position, perRow] of [["0", 5], ["2", 3], ["4", 1]] as const) {
+        await fireEvent.input(slider, { target: { value: position } });
+        await waitFor(() => expect(document.querySelector<HTMLElement>(".window.grid")!.style.gridTemplateColumns).toMatch(new RegExp(`^repeat\\(${perRow}, `)));
+        const cell = parseInt(document.querySelector<HTMLElement>(".thumb")!.style.width);
+        expect(375 - perRow * cell).toBeGreaterThanOrEqual(0);
+        expect(375 - perRow * cell).toBeLessThan(perRow);
+      }
+    } finally {
+      window.innerWidth = inner;
+      width.mockRestore();
+    }
+  });
+
   it("shows each Hit on two lines: the name with its icon, then path, size and date", async () => {
     await results();
     const row = document.querySelector(".row.two-line")!;

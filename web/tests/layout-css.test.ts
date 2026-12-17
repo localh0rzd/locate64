@@ -30,3 +30,20 @@ it("hangs the User menu from its button and keeps the dialogs' checkboxes their 
   // every wizard step is as tall as the others: its buttons stay put
   expect(css).toMatch(/\.wizard-body\s*\{[^}]*[^-]height:[^}]*overflow:\s*auto/);
 });
+
+it("lays a phone on its side out in three short bands around the results", () => {
+  const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+  const platform = readFileSync(join(process.cwd(), "src/lib/platform.ts"), "utf8");
+  // a short touch screen is a phone too, whatever its width
+  expect(platform).toMatch(/PHONE_QUERY = `\(max-width: \$\{PHONE_MAX_WIDTH_PX\}px\), \(max-height: \$\{PHONE_MAX_HEIGHT_PX\}px\) and \(pointer: coarse\)`/);
+  const short = css.match(/@media \(max-height: 500px\) and \(pointer: coarse\) \{([\s\S]*?)\n\}/)![1];
+  // menu bar beside the header, toolbar beside the chips, status bar beside the Action bar
+  expect(short).toMatch(/\.phone > \.underlay\s*\{[^}]*display:\s*grid[^}]*grid-template-areas:\s*"menu header header"\s*"toolbar toolbar chips"\s*"body body body"\s*"status actions actions"/);
+  for (const [sel, area] of [["menu-bar", "menu"], ["app-header", "header"], ["toolbar", "toolbar"], ["chip-row", "chips"], ["body", "body"], ["status-bar", "status"], ["action-bar", "actions"]]) {
+    expect(short).toMatch(new RegExp(`\\.phone \\.${sel}\\s*\\{[^}]*grid-area:\\s*${area}`));
+  }
+  // the bars sit side by side: nothing is left for the notices to clear above the Action bar
+  expect(short).toMatch(/:root\s*\{[^}]*--status-h:\s*0px/);
+  // the notch of a phone on its side covers none of it
+  expect(css).toMatch(/\.phone\.window-layout\s*\{[^}]*padding-left:\s*env\(safe-area-inset-left\)[^}]*padding-right:\s*env\(safe-area-inset-right\)/);
+});

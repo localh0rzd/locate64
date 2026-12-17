@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { clamp } from "../lib/clamp";
   import { t } from "../lib/i18n.svelte";
+  import { columnSteps, phoneColumns, resultsBox, sizeForColumns } from "../lib/tile-fit.svelte";
   import type { ModelEvent, ViewMode } from "../lib/types";
 
   let {
@@ -10,6 +11,7 @@
     admin = false,
     viewModes = [],
     viewMode = null,
+    phoneThumbnailSize = null,
   }: {
     send: (e: ModelEvent) => void;
     /** The viewer is the Guest: "Sign in" is offered here. */
@@ -19,7 +21,22 @@
     /** The view modes the window offers; View lists them, which stay there when the toolbar is too narrow for its segments. */
     viewModes?: ViewMode[];
     viewMode?: ViewMode | null;
+    /** On a phone in Thumbnails view, the kept thumbnail size: View has the slider the toolbar has no room for. */
+    phoneThumbnailSize?: number | null;
   } = $props();
+
+  // The slider has one position per column count the phone's results offer, the largest tiles at its right end.
+  // Until Results has measured itself, the window's width stands in for its own (a phone's results are as wide).
+  let windowWidth = $state(375);
+  const width = $derived(resultsBox.width || windowWidth);
+  const height = $derived(resultsBox.height || Infinity);
+  const steps = $derived(columnSteps(width, height));
+  const position = $derived(phoneThumbnailSize === null ? 0 : Math.max(0, steps.length - 1 - steps.indexOf(phoneColumns(width, height, phoneThumbnailSize))));
+  function slid(value: number) {
+    const perRow = steps[steps.length - 1 - value];
+    if (perRow === undefined || value === position) return;
+    send({ ThumbnailSizeChanged: sizeForColumns(width, perRow) });
+  }
 
   // File, Edit and Help have no items yet, so they are shown but not offered.
   type Menu = "view" | "tools";
@@ -69,7 +86,7 @@
   }
 </script>
 
-<svelte:window onclick={(e) => open && !root?.contains(e.target as Node) && close(false)} />
+<svelte:window bind:innerWidth={windowWidth} onclick={(e) => open && !root?.contains(e.target as Node) && close(false)} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions: Escape closes the open menu, as in any menu bar -->
 <nav class="menu-bar" aria-label={t("ui-menu-bar")} bind:this={root} {onkeydown}>
@@ -85,6 +102,15 @@
             <button type="button" role="menuitemradio" aria-checked={viewMode === mode} onclick={() => choose({ ViewSwitched: mode })}>{t(`ui-${mode}`)}</button>
           </li>
         {/each}
+        {#if phoneThumbnailSize !== null}
+          <li role="none" class="separator"></li>
+          <li role="none">
+            <label class="menu-slider">
+              {t("ui-thumbnail-size")}
+              <input type="range" min="0" max={steps.length - 1} step="1" value={position} oninput={(e) => slid(Number(e.currentTarget.value))} />
+            </label>
+          </li>
+        {/if}
       </ul>
     {/if}
   </div>

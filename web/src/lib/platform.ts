@@ -18,7 +18,9 @@ export function isMetered(nav: NavigatorLike): boolean {
 
 /** Screens up to this width (CSS pixels) get the phone layout. */
 export const PHONE_MAX_WIDTH_PX = 640;
-export const PHONE_QUERY = `(max-width: ${PHONE_MAX_WIDTH_PX}px)`;
+/** So do touch screens up to this height: a phone on its side. The same 500px is the `@media` in app.css that lays it out in short bands: keep the two together. */
+export const PHONE_MAX_HEIGHT_PX = 500;
+export const PHONE_QUERY = `(max-width: ${PHONE_MAX_WIDTH_PX}px), (max-height: ${PHONE_MAX_HEIGHT_PX}px) and (pointer: coarse)`;
 
 export interface PlatformInputs {
   navigator: NavigatorLike;

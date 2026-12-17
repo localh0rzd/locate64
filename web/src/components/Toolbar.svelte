@@ -21,7 +21,8 @@
       {/each}
     </div>
   {/if}
-  {#if view.thumbnail_size !== null}
+  <!-- A phone has it in the View menu: here it would take the Query's width. -->
+  {#if view.thumbnail_size !== null && !view.phone}
     <input
       type="range"
       aria-label={t("ui-thumbnails")}

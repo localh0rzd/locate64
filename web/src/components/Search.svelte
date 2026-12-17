@@ -232,7 +232,7 @@
 <div class="window-layout" class:phone={view.phone}>
   <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
   <div class="underlay" inert={view.sheet !== null || blocked}>
-  <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} />
+  <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} phoneThumbnailSize={view.phone ? view.thumbnail_size : null} />
   {#if view.header}<Header header={view.header} {send} {onanother} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} {#if noticeAction}<button type="button" class="small" onclick={noticeAction.run}>{noticeAction.label}</button>{/if} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
   {#if view.hit_link_gone}<p class="notice banner" role="alert">{t("ui-hit-link-gone")} <button type="button" class="small" onclick={() => send("HitLinkGoneDismissed")}>{t("ui-hit-link-back")}</button></p>{/if}

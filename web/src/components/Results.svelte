@@ -9,6 +9,7 @@
   import { apiUrl, databasePath } from "../lib/base";
   import type { LocalState } from "../lib/storage";
   import type { ThumbLoader, ThumbTicket } from "../lib/thumb-loader";
+  import { CELL_EXTRA, filledSize, phoneColumns, resultsBox, tilesPerRow } from "../lib/tile-fit.svelte";
   import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
   import { viewerKind } from "../lib/viewer";
 
@@ -56,10 +57,18 @@
 
   const thumbs = $derived(view.view_mode === "thumbnails");
   // A tile: the square picture plus room for two lines of name below it (12px font on 16px lines), inside 6px padding.
-  const thumbSize = $derived(view.thumbnail_size ?? 128);
-  const cellW = $derived(thumbSize + 16);
+  // The kept size says how many tiles a row holds; on a phone they then grow to fill it, no room left unused at the right.
+  const keptSize = $derived(view.thumbnail_size ?? 128);
+  // (and never a row taller than the results, on a phone on its side)
+  const perRow = $derived(!thumbs ? 1 : view.phone ? phoneColumns(viewportW, viewportH || Infinity, keptSize) : tilesPerRow(viewportW, keptSize));
+  // the View menu's slider steps by the same box
+  $effect(() => {
+    resultsBox.width = viewportW;
+    resultsBox.height = viewportH;
+  });
+  const thumbSize = $derived(thumbs && view.phone ? filledSize(viewportW, perRow) : keptSize);
+  const cellW = $derived(thumbSize + CELL_EXTRA);
   const cellH = $derived(thumbSize + 6 + 4 + 32 + 6);
-  const perRow = $derived(thumbs ? Math.max(1, Math.floor(viewportW / cellW)) : 1);
   const twoLine = $derived(view.phone && view.view_mode === "list");
   const rowH = $derived(twoLine ? PHONE_ROW_H : ROW_H);
   const lineH = $derived(thumbs ? cellH : rowH);
