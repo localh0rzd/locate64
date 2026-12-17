@@ -121,6 +121,10 @@ _Avoid_: share link, permalink, web link
 What the web UI's address carries about the open search window, kept current as the window changes, so that reloading the page brings the window back as it was: the Query, the checked Sources, the focused Hit (shown, not a scroll offset), the view settings, the Viewer open on that Hit, and the Settings dialog with its category. Selections of several Hits, menus and notices are not part of it. Unlike a Hit link it describes a whole window, not one Hit, and is not meant to be passed on; unlike a Saved search it is not stored anywhere but the address.
 _Avoid_: window address, view link, permalink, session state
 
+**Navigation history**:
+The browser's Back and Forward list as the web UI fills it: one entry for each change Back should undo (leaving the Start panel for a Query, opening the Viewer, a phone sheet or the Settings dialog), each carrying the Window state at that point. Editing the Query, checking Sources, focusing another Hit or changing view settings updates the current entry instead of adding one. Unlike the History it holds whole windows, not typed Queries, and lives only in the browser tab.
+_Avoid_: browser history, back stack, undo history
+
 ### Distribution
 
 **Server**:
