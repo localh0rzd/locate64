@@ -9,10 +9,10 @@ See spec "The open phone sheet joins the Window state".
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core: `sheet` round-trips; no sheet gives no key
-- [ ] Model: `window_state` follows a sheet opening and closing
-- [ ] Model: a restored `sheet` opens it on a phone, and is ignored on a desktop
+- [x] Core: `sheet` round-trips; no sheet gives no key
+- [x] Model: `window_state` follows a sheet opening and closing
+- [x] Model: a restored `sheet` opens it on a phone, and is ignored on a desktop
 
 ## Comments

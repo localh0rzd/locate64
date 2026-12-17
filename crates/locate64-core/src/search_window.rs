@@ -4197,6 +4197,7 @@ impl SearchWindow {
             view_settings: self.settings.clone(),
             viewer_open,
             category: None,
+            sheet: self.sheet,
         }
         .to_fragment()
     }
@@ -4226,6 +4227,11 @@ impl SearchWindow {
         if !missing.is_empty() {
             self.source_gone_names = missing;
             self.source_gone = Some(source_gone_message(self.source_gone_names.clone()));
+        }
+        if self.platform.phone
+            && let Some(sheet) = state.sheet
+        {
+            self.toggle_sheet(sheet);
         }
         if state.query.trim().is_empty() || self.query_error.is_some() {
             return;
@@ -4296,6 +4302,10 @@ impl SearchWindow {
             self.selection_touched = true;
             match kind {
                 AwaitedKind::Restored { viewer_open } => {
+                    // a restored sheet keeps the focus `select` just took
+                    if self.sheet.is_some() {
+                        self.focus = Focus::Panel;
+                    }
                     // the restored Preview state stands
                     if viewer_open {
                         self.viewer_open = self.focused_hit_viewable();

@@ -3,7 +3,7 @@
 use crate::common::*;
 use locate64_core::Query;
 use locate64_core::search_window::{
-    ClickModifier, Focus, HitKey, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    ClickModifier, Focus, HitKey, Platform, SearchWindow, Sheet, SearchWindowCommand as Cmd,
     SearchWindowEvent as Ev, Source, SourceId, ViewMode, ViewSettings,
 };
 
@@ -444,4 +444,50 @@ fn restored_settings_win_over_every_databases_stored_answer_even_a_late_one() {
             .any(|c| matches!(c, Cmd::PersistViewSettings { .. })),
         "{cmds:?}"
     );
+}
+
+// ---- the open phone sheet (navigation-history/01) ----
+
+#[test]
+fn window_state_follows_a_phone_sheet_opening_and_closing() {
+    let mut w = phone_window();
+    w.send(Ev::PreviewToggled);
+    assert_eq!(w.view().window_state, "sheet=preview");
+    w.send(Ev::SheetClosed(Sheet::Preview));
+    assert_eq!(w.view().window_state, "");
+    w.send(Ev::SidebarToggled);
+    assert_eq!(w.view().window_state, "sheet=sources");
+    w.send(Ev::SidebarToggled);
+    assert_eq!(w.view().window_state, "");
+}
+
+#[test]
+fn a_restored_sheet_opens_on_a_phone_and_is_ignored_on_a_desktop() {
+    let mut w = phone_window();
+    w.send(Ev::WindowStateRestored {
+        state: "sheet=sources".into(),
+    });
+    assert_eq!(
+        w.view().sheet,
+        Some(Sheet::Sources)
+    );
+    assert_eq!(w.view().window_state, "sheet=sources");
+
+    let mut d = window();
+    d.send(Ev::WindowStateRestored {
+        state: "sheet=preview".into(),
+    });
+    assert_eq!(d.view().sheet, None);
+    assert_eq!(d.view().window_state, "");
+}
+
+#[test]
+fn a_restored_sheet_keeps_the_focus_when_the_restored_hit_settles() {
+    let mut w = phone_window();
+    let cmds = restore(&mut w, "q=a&src=media&hit=media:/srv/a.txt&sheet=preview");
+    answer(&mut w, generation_of(&cmds), &["/srv/a.txt"]);
+    let view = w.view();
+    assert_eq!(view.sheet, Some(Sheet::Preview));
+    assert_eq!(view.focused_hit, Some(HitKey::new(media(), "/srv/a.txt")));
+    assert_eq!(view.focus, Focus::Panel);
 }

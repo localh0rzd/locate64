@@ -1,6 +1,6 @@
 //! The Window state fragment (window-state/01): readable `key=value` pairs, defaults left out,
 //! lenient reading.
-use locate64_core::search_window::{Column, SourceId, ViewMode, ViewSettings};
+use locate64_core::search_window::{Column, Sheet, SourceId, ViewMode, ViewSettings};
 use locate64_core::settings_window::SettingsCategory;
 use locate64_core::{Direction, HitLink, Order, SortKey, WindowState};
 
@@ -28,6 +28,7 @@ fn every_key() -> WindowState {
         },
         viewer_open: true,
         category: Some(SettingsCategory::WhatYouCanSearch),
+        sheet: Some(Sheet::Sources),
     }
 }
 
@@ -58,6 +59,7 @@ fn the_fragment_is_readable_key_value_pairs() {
         },
         viewer_open: true,
         category: Some(SettingsCategory::IndexedFolders),
+        sheet: None,
     };
     assert_eq!(
         state.to_fragment(),
@@ -195,4 +197,18 @@ fn what_cannot_be_read_back_is_not_written() {
         ..Default::default()
     };
     assert_eq!(s.to_fragment(), "");
+}
+
+#[test]
+fn the_open_sheet_round_trips_and_no_sheet_gives_no_key() {
+    for (sheet, text) in [(Sheet::Preview, "sheet=preview"), (Sheet::Sources, "sheet=sources")] {
+        let state = WindowState {
+            sheet: Some(sheet),
+            ..Default::default()
+        };
+        assert_eq!(state.to_fragment(), text);
+        assert_eq!(WindowState::from_fragment(text), state);
+    }
+    assert_eq!(WindowState::default().to_fragment(), "");
+    assert_eq!(WindowState::from_fragment("sheet=nope").sheet, None);
 }

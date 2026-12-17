@@ -8,13 +8,13 @@
 //!
 //! Keys: `q` Query, `src` checked Sources (comma-separated), `hit`
 //! (`<database>:<published path>`), `view`, `cols`, `sort`, `preview`, `pw`,
-//! `ts`, `viewer`, `cat`.
+//! `ts`, `viewer`, `cat`, `sheet` (`preview`, `sources`: the open phone sheet).
 
 use crate::hit_link::HitLink;
 use crate::link::{Decoding, encode_except, percent_decode};
 use crate::search::{Direction, Order, SortKey};
 use crate::search_window::wire::{column_from_name, column_name};
-use crate::search_window::{Column, SourceId, ViewMode, ViewSettings};
+use crate::search_window::{Column, Sheet, SourceId, ViewMode, ViewSettings};
 use crate::settings_window::SettingsCategory;
 
 /// The state of one web window that survives a reload.
@@ -32,6 +32,8 @@ pub struct WindowState {
     pub viewer_open: bool,
     /// The Settings dialog's category; `None` when it is not part of the state.
     pub category: Option<SettingsCategory>,
+    /// The open phone sheet; `None` when none is open.
+    pub sheet: Option<Sheet>,
 }
 
 fn enc(s: &str) -> String {
@@ -75,6 +77,16 @@ fn fragment_category_name(category: SettingsCategory) -> &'static str {
         SettingsCategory::Server => "server",
         SettingsCategory::WhatYouCanSearch => "what-you-can-search",
         SettingsCategory::SignIn => "sign-in",
+    }
+}
+
+const ALL_SHEETS: [Sheet; 2] = [Sheet::Sources, Sheet::Preview];
+
+/// The sheet's name in the fragment; see `fragment_view_name`.
+fn fragment_sheet_name(sheet: Sheet) -> &'static str {
+    match sheet {
+        Sheet::Preview => "preview",
+        Sheet::Sources => "sources",
     }
 }
 
@@ -153,6 +165,9 @@ impl WindowState {
         }
         if let Some(category) = self.category {
             pairs.push(format!("cat={}", fragment_category_name(category)));
+        }
+        if let Some(sheet) = self.sheet {
+            pairs.push(format!("sheet={}", fragment_sheet_name(sheet)));
         }
         pairs.join("&")
     }
@@ -238,6 +253,11 @@ impl WindowState {
             "cat" => {
                 if let Some(c) = value_of(&ALL_CATEGORIES, fragment_category_name, value) {
                     self.category = Some(c);
+                }
+            }
+            "sheet" => {
+                if let Some(s) = value_of(&ALL_SHEETS, fragment_sheet_name, value) {
+                    self.sheet = Some(s);
                 }
             }
             _ => {}

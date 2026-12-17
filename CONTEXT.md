@@ -118,7 +118,7 @@ A web address of a Server's web UI that opens one Hit for whoever follows it: th
 _Avoid_: share link, permalink, web link
 
 **Window state**:
-What the web UI's address carries about the open search window, kept current as the window changes, so that reloading the page brings the window back as it was: the Query, the checked Sources, the focused Hit (shown, not a scroll offset), the view settings, the Viewer open on that Hit, and the Settings dialog with its category. Selections of several Hits, menus and notices are not part of it. Unlike a Hit link it describes a whole window, not one Hit, and is not meant to be passed on; unlike a Saved search it is not stored anywhere but the address.
+What the web UI's address carries about the open search window, kept current as the window changes, so that reloading the page brings the window back as it was: the Query, the checked Sources, the focused Hit (shown, not a scroll offset), the view settings, the Viewer open on that Hit, the open phone sheet, and the Settings dialog with its category. Selections of several Hits, menus and notices are not part of it. Unlike a Hit link it describes a whole window, not one Hit, and is not meant to be passed on; unlike a Saved search it is not stored anywhere but the address.
 _Avoid_: window address, view link, permalink, session state
 
 **Navigation history**:

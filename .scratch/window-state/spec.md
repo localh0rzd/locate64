@@ -12,7 +12,7 @@ When I reload the web UI (F5, a crashed tab, a phone browser that drops the page
 
 The web UI keeps the **Window state** in the address's hash, updated in place as the window changes, and restores it when the page loads. The address is for reloading the same tab, not for passing on: there is no format version, and nothing promises that an address works elsewhere or after an upgrade (a part that cannot be read is ignored).
 
-The Window state is: the Query, the checked Sources, the focused Hit, the view settings (view mode, optional columns, sort, Preview open and width, thumbnail size), the Viewer open on the focused Hit, and the Settings dialog's category. The scroll position comes back by showing the focused Hit again, not as a pixel offset. Selections of several Hits, the sidebar, the phone sheet, menus, the History dropdown and notices are not part of it.
+The Window state is: the Query, the checked Sources, the focused Hit, the view settings (view mode, optional columns, sort, Preview open and width, thumbnail size), the Viewer open on the focused Hit, the open phone sheet (`sheet`: Preview or Sources) and the Settings dialog's category. The scroll position comes back by showing the focused Hit again, not as a pixel offset. Selections of several Hits, the sidebar, menus, the History dropdown and notices are not part of it.
 
 ## User Stories
 
@@ -46,7 +46,7 @@ The Window state is: the Query, the checked Sources, the focused Hit, the view s
   - Sources named in `src` that the viewer can see are checked, all others unchecked. If none of them is visible, the default Sources stay checked and the existing `source_gone` notice says so. Missing Sources are otherwise dropped quietly.
   - The Query is set and run without `EnterPressed`: it does not go into the History (as a followed Hit link).
   - The restored view settings win over the `ViewSettingsLoaded` answer to the `LoadViewSettings` the Source toggles cause, and are not persisted (no `PersistViewSettings` for them, as for any restored settings). A later change by the User persists as today.
-  - The focused Hit is settled as a followed Hit link's is: once it shows, it is focused, selected and scrolled into view (and previewed if the restored Preview state is open: the restore does not open the Preview, nor the phone's Preview sheet); once the search settles without it, nothing is focused and nothing is said (no `hit_link_gone`). `viewer=1` opens the Viewer once the Hit is focused, if the Viewer can show it.
+  - The focused Hit is settled as a followed Hit link's is: once it shows, it is focused, selected and scrolled into view (and previewed if the restored Preview state is open: the restore does not open the Preview; the phone's sheet opens only when `sheet` names it); once the search settles without it, nothing is focused and nothing is said (no `hit_link_gone`). `viewer=1` opens the Viewer once the Hit is focused, if the Viewer can show it.
 - **Restoring (settings model).** `SettingsOpened`'s category comes from `cat` when the page loads on `/settings`. A category the viewer does not have (a Guest, a non-Admin) falls back to the first, as an unknown one does today.
 - **Web app.**
   - After each view, the app compares the joined fragment with `location.hash` and, once the window has been quiet for about 300 ms, writes it with `history.replaceState` (same pathname and search, no new history entry). A reload in the middle of typing may lose the last characters; that is accepted.
@@ -83,5 +83,5 @@ The Window state is: the Query, the checked Sources, the focused Hit, the view s
 - Sharing: no promise that a Window state address works for another person, in another browser or after an upgrade; no version key; no "copy window link".
 - Back/Forward through earlier Window states.
 - The desktop GUI.
-- Scroll offsets, selections of several Hits, the sidebar, the phone sheet, menus and notices.
+- Scroll offsets, selections of several Hits, the sidebar, menus and notices.
 - Changing Hit links (`/open?…`) or the `/settings` route.
