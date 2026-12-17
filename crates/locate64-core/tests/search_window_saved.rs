@@ -1250,3 +1250,19 @@ fn a_user_with_no_databases_on_a_server_keeps_their_account_saved_searches() {
     });
     assert_eq!(w.view().sidebar.saved_searches.len(), 1);
 }
+
+#[test]
+fn navigating_to_another_query_ends_a_saved_search_and_gives_the_databases_layout_back() {
+    let mut w = single_with_stored();
+    w.send(Ev::SavedSearchChosen(key_of(&photos())));
+    assert_eq!(w.view().view_mode, ViewMode::Thumbnails);
+    w.drain_commands();
+    w.send(Ev::WindowStateNavigated {
+        state: "q=txt&view=thumbs".into(),
+    });
+    let v = w.view();
+    assert_eq!(v.active_saved_search, None);
+    assert_eq!(v.view_mode, ViewMode::Details);
+    assert!(v.columns.contains(&Column::Ext));
+    assert!(persisted(&mut w).is_empty());
+}

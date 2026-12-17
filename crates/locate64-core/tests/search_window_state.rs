@@ -491,3 +491,285 @@ fn a_restored_sheet_keeps_the_focus_when_the_restored_hit_settles() {
     assert_eq!(view.focused_hit, Some(HitKey::new(media(), "/srv/a.txt")));
     assert_eq!(view.focus, Focus::Panel);
 }
+
+// ---- navigation depth and navigating to an entry ----
+
+fn depth(w: &SearchWindow) -> u32 {
+    w.view().navigation_depth
+}
+
+fn navigate(w: &mut SearchWindow, state: &str) {
+    w.send(Ev::WindowStateNavigated {
+        state: state.to_string(),
+    });
+}
+
+fn searches(cmds: &[Cmd]) -> usize {
+    cmds.iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Cmd::StartServerSearch { .. }
+                    | Cmd::ScheduleDebounce { .. }
+                    | Cmd::RunLocalSearch { .. }
+            )
+        })
+        .count()
+}
+
+/// A window showing `q=a` with the Hits `a.png` and `b.png`, `a.png` focused.
+fn searched_window() -> SearchWindow {
+    let mut w = window();
+    let cmds = restore(&mut w, "q=a&src=media&hit=media:/srv/a.png");
+    answer(&mut w, generation_of(&cmds), &["/srv/a.png", "/srv/b.png"]);
+    w.drain_commands();
+    w
+}
+
+#[test]
+fn the_navigation_depth_counts_the_query_the_viewer_and_the_sheet() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform {
+            web: true,
+            phone: true,
+            content_permission: true,
+            ..Platform::default()
+        },
+    );
+    w.send(Ev::Opened);
+    assert_eq!(depth(&w), 0);
+    w.send(Ev::SidebarToggled);
+    assert_eq!(depth(&w), 1);
+    w.send(Ev::SheetClosed(Sheet::Sources));
+    assert_eq!(depth(&w), 0);
+    let cmds = restore(&mut w, "q=a&src=media");
+    assert_eq!(depth(&w), 1);
+    answer(&mut w, generation_of(&cmds), &["/srv/a.png"]);
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(media(), "/srv/a.png"),
+        modifier: ClickModifier::Plain,
+    });
+    assert_eq!(depth(&w), 1);
+    w.send(Ev::ViewerOpened);
+    assert_eq!(depth(&w), 2);
+    w.send(Ev::PreviewToggled);
+    assert_eq!(depth(&w), 3);
+    w.send(Ev::SheetClosed(Sheet::Preview));
+    w.send(Ev::ViewerClosed);
+    w.send(Ev::SidebarToggled);
+    assert_eq!(depth(&w), 2);
+    w.send(Ev::SheetClosed(Sheet::Sources));
+    w.send(Ev::QueryChanged(String::new()));
+    assert_eq!(depth(&w), 0);
+}
+
+#[test]
+fn the_navigation_depth_ignores_query_edits_focus_sources_and_view_settings() {
+    let mut w = searched_window();
+    assert_eq!(depth(&w), 1);
+    w.send(Ev::QueryChanged("ab".into()));
+    w.send(Ev::HitClicked {
+        hit: HitKey::new(media(), "/srv/b.png"),
+        modifier: ClickModifier::Plain,
+    });
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("docs"),
+        checked: false,
+    });
+    w.send(Ev::ViewSwitched(ViewMode::List));
+    assert_eq!(depth(&w), 1);
+}
+
+#[test]
+fn a_restored_viewer_counts_while_its_hit_is_on_its_way() {
+    let mut w = window();
+    let cmds = restore(&mut w, "q=a&src=media&hit=media:/srv/a.png&viewer=1");
+    assert_eq!(depth(&w), 2);
+    answer(&mut w, generation_of(&cmds), &["/srv/a.png"]);
+    assert_eq!(depth(&w), 2);
+}
+
+#[test]
+fn navigating_with_the_same_query_and_sources_runs_no_search_and_opens_the_viewer() {
+    let mut w = searched_window();
+    navigate(&mut w, "q=a&src=media&hit=media:/srv/b.png&viewer=1");
+    let cmds = w.drain_commands();
+    assert_eq!(searches(&cmds), 0, "{cmds:?}");
+    let v = w.view();
+    assert_eq!(v.focused_hit, Some(HitKey::new(media(), "/srv/b.png")));
+    assert!(v.viewer_open);
+    assert_eq!(v.row_count, 2);
+    navigate(&mut w, "q=a&src=media&hit=media:/srv/b.png");
+    assert!(!w.view().viewer_open);
+    assert_eq!(
+        w.view().focused_hit,
+        Some(HitKey::new(media(), "/srv/b.png"))
+    );
+    assert_eq!(searches(&w.drain_commands()), 0);
+}
+
+#[test]
+fn navigating_with_the_same_query_opens_and_closes_a_phone_sheet() {
+    let mut w = phone_window();
+    let cmds = restore(&mut w, "q=a&src=media");
+    answer(&mut w, generation_of(&cmds), &["/srv/a.png"]);
+    w.drain_commands();
+    navigate(&mut w, "q=a&src=media&sheet=sources");
+    assert_eq!(w.view().sheet, Some(Sheet::Sources));
+    assert_eq!(searches(&w.drain_commands()), 0);
+    navigate(&mut w, "q=a&src=media");
+    assert_eq!(w.view().sheet, None);
+}
+
+#[test]
+fn navigating_to_another_query_runs_it_without_a_history_entry_and_settles_the_hit() {
+    let mut w = searched_window();
+    navigate(&mut w, "q=b&src=media&hit=media:/srv/b.txt");
+    let cmds = started(&mut w);
+    assert_eq!(w.view().query, "b");
+    let generation = generation_of(&cmds);
+    answer(&mut w, generation, &["/srv/b.txt", "/srv/c.txt"]);
+    let mut after = w.drain_commands();
+    let pauses: Vec<u64> = after
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::ScheduleHistoryPause { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .collect();
+    for generation in pauses {
+        w.send(Ev::HistoryPauseElapsed { generation });
+    }
+    after.extend(w.drain_commands());
+    assert!(
+        !after
+            .iter()
+            .any(|c| matches!(c, Cmd::AppendHistory { .. } | Cmd::StoreHistory { .. })),
+        "{after:?}"
+    );
+    assert_eq!(
+        w.view().focused_hit,
+        Some(HitKey::new(media(), "/srv/b.txt"))
+    );
+}
+
+#[test]
+fn navigating_to_other_sources_checks_them() {
+    let mut w = searched_window();
+    navigate(&mut w, "q=a&src=docs");
+    assert_eq!(checked(&w), ["docs"]);
+    navigate(&mut w, "q=a");
+    assert_eq!(checked(&w), ["media", "docs"]);
+}
+
+#[test]
+fn navigating_to_an_empty_query_shows_the_start_panel_and_closes_the_viewer() {
+    let mut w = searched_window();
+    w.send(Ev::ViewerOpened);
+    navigate(&mut w, "");
+    let v = w.view();
+    assert_eq!(v.query, "");
+    assert!(!v.viewer_open);
+    assert_eq!(v.navigation_depth, 0);
+    assert_eq!(v.focused_hit, None);
+}
+
+#[test]
+fn navigating_never_changes_the_view_settings_or_persists_them() {
+    let mut w = searched_window();
+    w.send(Ev::ViewSettingsLoaded {
+        database: media(),
+        settings: Some(ViewSettings::default()),
+    });
+    w.send(Ev::ViewSwitched(ViewMode::Thumbnails));
+    let size = w.view().thumbnail_size;
+    w.drain_commands();
+    for state in [
+        "q=a&src=media&view=list&hit=media:/srv/b.png",
+        "q=zzz&src=docs&view=list&ts=300",
+        "",
+    ] {
+        navigate(&mut w, state);
+        let mut cmds = w.drain_commands();
+        for database in ["media", "docs"] {
+            w.send(Ev::ViewSettingsLoaded {
+                database: SourceId::new(database),
+                settings: Some(stored_list_view()),
+            });
+        }
+        cmds.extend(w.drain_commands());
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::PersistViewSettings { .. })),
+            "{cmds:?}"
+        );
+        assert_eq!(w.view().view_mode, ViewMode::Thumbnails, "{state}");
+        assert_eq!(w.view().thumbnail_size, size, "{state}");
+    }
+}
+
+#[test]
+fn an_edit_made_while_the_settings_load_is_pending_is_still_persisted_after_navigating() {
+    let mut w = searched_window();
+    w.send(Ev::ViewSwitched(ViewMode::List));
+    w.drain_commands();
+    navigate(&mut w, "q=a&src=media&hit=media:/srv/a.png&viewer=1");
+    w.send(Ev::ViewSettingsLoaded {
+        database: media(),
+        settings: Some(ViewSettings::default()),
+    });
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::PersistViewSettings { .. }))
+    );
+}
+
+#[test]
+fn navigating_to_sources_that_are_all_gone_says_so_like_a_restore() {
+    let mut w = searched_window();
+    navigate(&mut w, "q=a&src=nowhere");
+    assert!(w.view().source_gone.is_some());
+}
+
+#[test]
+fn a_pending_load_keeps_an_edit_when_navigating_to_another_query() {
+    let mut w = searched_window();
+    w.send(Ev::ViewSwitched(ViewMode::List));
+    w.drain_commands();
+    navigate(&mut w, "q=b&src=media");
+    w.send(Ev::ViewSettingsLoaded {
+        database: media(),
+        settings: Some(ViewSettings::default()),
+    });
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::PersistViewSettings { .. }))
+    );
+}
+
+#[test]
+fn an_edit_made_while_a_load_started_by_narrowing_is_pending_survives_navigating() {
+    let mut w = window();
+    w.drain_commands();
+    w.send(Ev::QueryChanged("a".into()));
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("docs"),
+        checked: false,
+    });
+    w.send(Ev::ViewSwitched(ViewMode::List));
+    w.drain_commands();
+    navigate(&mut w, "q=b&src=media");
+    w.send(Ev::ViewSettingsLoaded {
+        database: media(),
+        settings: Some(ViewSettings::default()),
+    });
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::PersistViewSettings { .. }))
+    );
+}

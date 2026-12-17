@@ -194,6 +194,8 @@ export interface ViewState {
   viewer_open: boolean;
   /** The Window state: the fragment (no `#`) of the Query, checked Sources, focused Hit, view settings and Viewer; `""` when untouched. */
   window_state: string;
+  /** How deep the window is in the Navigation history: 0 on the Start panel, +1 with a Query, +1 with the Viewer open, +1 with a phone sheet open. */
+  navigation_depth: number;
   warning: Message | null;
   /** A checked Source's last search was refused with 429 (`status-rate-limited`). */
   rate_limited: Message | null;

@@ -13,12 +13,14 @@ See spec stories 1–9 and "Navigation depth", "Navigating to an entry".
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Model: `navigation_depth` for Start panel, Query, Viewer, sheet and combinations; unchanged by Query edits, focus, Sources and view settings
-- [ ] Model: navigating with the same Query and Sources runs no search, keeps the Hits and closes/opens the Viewer and sheet
-- [ ] Model: navigating to another Query runs it without a History entry and settles the Hit; to an empty Query shows the Start panel
-- [ ] Model: navigating never changes view settings or emits `PersistViewSettings`
-- [ ] wasm boundary test for the event and field
+- [x] Model: `navigation_depth` for Start panel, Query, Viewer, sheet and combinations; unchanged by Query edits, focus, Sources and view settings
+- [x] Model: navigating with the same Query and Sources runs no search, keeps the Hits and closes/opens the Viewer and sheet
+- [x] Model: navigating to another Query runs it without a History entry and settles the Hit; to an empty Query shows the Start panel
+- [x] Model: navigating never changes view settings or emits `PersistViewSettings`
+- [x] wasm boundary test for the event and field
 
 ## Comments
+
+- Navigating to another Query ends a Saved search in use, as editing the Query does: the Database's own layout comes back (the Saved search's settings are not kept). Intended, not a gap; covered in `search_window_saved.rs`.

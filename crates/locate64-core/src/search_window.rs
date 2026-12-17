@@ -822,7 +822,21 @@ pub enum SearchWindowEvent {
     /// is focused, selected and scrolled into view once it arrives, and shown
     /// in the Preview only if the restored Preview state is open (nothing is
     /// said when it does not arrive), and `viewer=1` then opens the Viewer on it if it can show it.
+    /// On a phone the sheet it names opens, and an open sheet it does not
+    /// name closes.
     WindowStateRestored {
+        /// The fragment, without `#`.
+        state: String,
+    },
+    /// A Back or Forward of the Navigation history reached an entry whose
+    /// Window state is `state`, in a window that is already open. The view
+    /// settings in it are ignored (and nothing is persisted). When the Query
+    /// and the checked Sources are those shown nothing is searched: only the
+    /// focused Hit, the Viewer and the (phone) sheet change to match.
+    /// Otherwise the Sources are set and the Query runs as
+    /// `WindowStateRestored` runs it, the Hit awaited the same way. An empty
+    /// Query returns to the Start panel.
+    WindowStateNavigated {
         /// The fragment, without `#`.
         state: String,
     },
@@ -2031,6 +2045,10 @@ pub struct ViewState {
     /// Sources, the focused Hit, the view settings and the Viewer. Empty for
     /// an untouched window. The web app keeps it in the address.
     pub window_state: String,
+    /// How deep the window is in the Navigation history: 0 on the Start panel,
+    /// +1 with a Query, +1 with the Viewer open, +1 with a phone sheet open.
+    /// The web app compares it with the entry's to push, go back or update.
+    pub navigation_depth: u32,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Set while a checked Source's last search was refused with 429, either
@@ -2529,7 +2547,8 @@ pub struct SearchWindow {
     /// The Saved search in use (the Query is still the one it restored).
     in_use: Option<saved::InUse>,
     /// The settings changed by this event are not the user's edit: a Saved
-    /// search was restored or ended. Not persisted, and not an edit made
+    /// search was restored or ended, or a Window state was restored or
+    /// navigated to. Not persisted, and not an edit made
     /// while the Database's settings load.
     change_is_not_an_edit: bool,
     /// `PanesStartClosed`: the Preview is hidden although the stored setting
@@ -2550,8 +2569,9 @@ pub struct SearchWindow {
     hit_link_gone: bool,
     /// See `ViewState::viewer_open`.
     viewer_open: bool,
-    /// The view settings a restored Window state holds: they win over the
-    /// answer to the pending load of the Database's stored ones.
+    /// The view settings a restored Window state holds, or those shown when a
+    /// navigation started the load: they win over the answer to the pending
+    /// load of the Database's stored ones.
     restored_settings: Option<ViewSettings>,
     /// The Preview a followed link opened: for this session only, the stored
     /// `preview_open` stays as it was.
@@ -3173,6 +3193,7 @@ impl SearchWindow {
             SearchWindowEvent::ViewerOpened => self.viewer_open = self.focused_hit_viewable(),
             SearchWindowEvent::ViewerClosed => self.viewer_open = false,
             SearchWindowEvent::WindowStateRestored { state } => self.restore_window_state(&state),
+            SearchWindowEvent::WindowStateNavigated { state } => self.navigate_window_state(&state),
             SearchWindowEvent::HitLinkGoneDismissed => {
                 let restore = std::mem::take(&mut self.link_unchecked);
                 let query = self.link_query.take();
@@ -4168,13 +4189,7 @@ impl SearchWindow {
     /// The Window state of the window as it is now.
     fn window_state_fragment(&self, hit_shown: bool) -> String {
         let all_checked = self.sources.iter().all(|s| s.checked);
-        let sources = (!all_checked).then(|| {
-            self.sources
-                .iter()
-                .filter(|s| s.checked)
-                .map(|s| s.source.id.clone())
-                .collect()
-        });
+        let sources = (!all_checked).then(|| self.checked_source_ids());
         // a restored Hit still on its way stays in the state
         let restored = self
             .awaited
@@ -4187,9 +4202,7 @@ impl SearchWindow {
         };
         // `viewer=1` only beside a Hit the Viewer can show, or a restored one
         // still on its way
-        let viewer_open = (self.viewer_open && self.focused_hit_viewable())
-            || (!hit_shown
-                && restored.is_some_and(|a| a.kind == AwaitedKind::Restored { viewer_open: true }));
+        let viewer_open = self.window_viewer_open(hit_shown);
         WindowState {
             query: self.typed.clone(),
             sources,
@@ -4202,6 +4215,24 @@ impl SearchWindow {
         .to_fragment()
     }
 
+    /// Whether the Window state has `viewer=1`: only beside a Hit the Viewer
+    /// can show, or a restored one still on its way.
+    fn window_viewer_open(&self, hit_shown: bool) -> bool {
+        (self.viewer_open && self.focused_hit_viewable())
+            || (!hit_shown
+                && self
+                    .awaited
+                    .as_ref()
+                    .is_some_and(|a| a.kind == AwaitedKind::Restored { viewer_open: true }))
+    }
+
+    /// See `ViewState::navigation_depth`.
+    fn navigation_depth(&self, hit_shown: bool) -> u32 {
+        u32::from(!self.is_start_panel())
+            + u32::from(self.window_viewer_open(hit_shown))
+            + u32::from(self.sheet.is_some())
+    }
+
     /// Restores a Window state after `Opened`; see `WindowStateRestored`.
     fn restore_window_state(&mut self, fragment: &str) {
         let state = WindowState::from_fragment(fragment);
@@ -4209,13 +4240,106 @@ impl SearchWindow {
         self.apply_view_settings(state.view_settings.clone());
         self.change_is_not_an_edit = true;
         self.restored_settings = Some(state.view_settings.clone());
+        self.restore_sources_query_and_hit(&state);
+    }
+
+    /// Goes to the Window state of a Navigation history entry in a window
+    /// that is already open; see `WindowStateNavigated`.
+    fn navigate_window_state(&mut self, fragment: &str) {
+        let state = WindowState::from_fragment(fragment);
+        self.forget_hit_link();
+        let visible = self.visible_sources(state.sources.as_deref());
+        // the Sources the entry shows; none when it names only gone ones
+        // (a restore's business: it says so)
+        let wanted = match &state.sources {
+            Some(_) if visible.is_empty() => None,
+            Some(_) => Some(visible),
+            None => Some(self.all_source_ids()),
+        };
+        let same_sources = wanted.is_some_and(|wanted| {
+            let checked = self.checked_source_ids();
+            wanted.len() == checked.len() && wanted.iter().all(|w| checked.contains(w))
+        });
+        if state.query == self.typed && same_sources {
+            self.navigate_within_results(&state);
+            return;
+        }
+        // the view settings stay as they are, and what the Source toggles
+        // below ask to load must not change them
+        self.change_is_not_an_edit = true;
+        let load_before = self.pending_load.clone();
+        self.viewer_open = false;
+        if state.sources.is_none() {
+            let all = self.all_source_ids();
+            self.check_only(&all);
+        }
+        self.restore_sources_query_and_hit(&state);
+        // a load this navigation starts (the event's end asks for it) must not
+        // win over the layout shown; one that carries on keeps what it holds,
+        // and the edits made meanwhile
+        let carries_on = load_before.is_some() && self.current_scope() == load_before;
+        if !carries_on && self.restored_settings.is_none() {
+            self.restored_settings = Some(self.settings.clone());
+        }
+    }
+
+    /// The Query and the checked Sources are those shown: only the focused
+    /// Hit, the Viewer and the sheet change (the Hit is settled with the
+    /// rest of the event, as a restored one is).
+    fn navigate_within_results(&mut self, state: &WindowState) {
+        self.match_sheet(state);
+        self.viewer_open = false;
+        self.focused_hit = None;
+        self.selection = SelectedSet::default();
+        self.range_anchor = None;
+        self.await_restored_hit(state);
+    }
+
+    /// Opens or closes the phone sheet to the one the Window state names.
+    fn match_sheet(&mut self, state: &WindowState) {
+        let wanted = if self.platform.phone {
+            state.sheet
+        } else {
+            None
+        };
+        if self.sheet != wanted {
+            self.close_sheet();
+            if let Some(sheet) = wanted {
+                self.toggle_sheet(sheet);
+            }
+        }
+    }
+
+    /// Every Source's id, in order.
+    fn all_source_ids(&self) -> Vec<SourceId> {
+        self.sources.iter().map(|s| s.source.id.clone()).collect()
+    }
+
+    /// The checked Sources' ids, in order.
+    fn checked_source_ids(&self) -> Vec<SourceId> {
+        self.sources
+            .iter()
+            .filter(|s| s.checked)
+            .map(|s| s.source.id.clone())
+            .collect()
+    }
+
+    /// The Sources among `names` this window has, in the order named.
+    fn visible_sources(&self, names: Option<&[SourceId]>) -> Vec<SourceId> {
+        names
+            .unwrap_or_default()
+            .iter()
+            .filter(|n| self.position_of(n).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// The Sources, the Query and the Hit of a Window state, as a reload
+    /// restores them (no History entry); the view settings are the caller's.
+    fn restore_sources_query_and_hit(&mut self, state: &WindowState) {
         let mut missing = Vec::new();
         if let Some(names) = &state.sources {
-            let visible: Vec<SourceId> = names
-                .iter()
-                .filter(|n| self.position_of(n).is_some())
-                .cloned()
-                .collect();
+            let visible = self.visible_sources(Some(names));
             if visible.is_empty() {
                 missing = names.iter().map(|n| n.as_str().to_string()).collect();
             } else {
@@ -4228,18 +4352,19 @@ impl SearchWindow {
             self.source_gone_names = missing;
             self.source_gone = Some(source_gone_message(self.source_gone_names.clone()));
         }
-        if self.platform.phone
-            && let Some(sheet) = state.sheet
-        {
-            self.toggle_sheet(sheet);
-        }
+        self.match_sheet(state);
         if state.query.trim().is_empty() || self.query_error.is_some() {
             return;
         }
         self.search_now();
         // what a reload runs is not "used": the History pause stays unscheduled
         self.history_pause_scheduled = Some(self.generation);
-        if let Some(hit) = state.hit {
+        self.await_restored_hit(state);
+    }
+
+    /// Waits for the Hit a Window state names, if its Database is there.
+    fn await_restored_hit(&mut self, state: &WindowState) {
+        if let Some(hit) = &state.hit {
             let source = SourceId::new(hit.database());
             if self.position_of(&source).is_some() {
                 let key = HitKey::new(source, hit.published_path());
@@ -4872,6 +4997,7 @@ impl SearchWindow {
             hit_link_gone: self.hit_link_gone,
             viewer_open: self.viewer_open,
             window_state: self.window_state_fragment(focused_row.is_some()),
+            navigation_depth: self.navigation_depth(focused_row.is_some()),
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: focused_row.and(self.focused_hit.clone()),

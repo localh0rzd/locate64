@@ -732,3 +732,21 @@ fn the_window_state_event_and_field_cross_the_boundary() {
         .collect();
     assert_eq!(checked, [&json!("media")]);
 }
+
+#[test]
+fn the_navigation_event_and_depth_field_cross_the_boundary() {
+    let mut m = Model::new(SOURCES, r#"{"web": true}"#).expect("model");
+    dispatch(&mut m, json!("Opened"));
+    assert_eq!(view(&m)["navigation_depth"], 0);
+    dispatch(
+        &mut m,
+        json!({"WindowStateNavigated": {"state": "q=beach&src=media&view=list"}}),
+    );
+    let v = view(&m);
+    assert_eq!(v["query"], "beach");
+    assert_eq!(v["navigation_depth"], 1);
+    // the view settings of the entry are ignored
+    assert_ne!(v["window_state"], "q=beach&src=media&view=list");
+    dispatch(&mut m, json!({"WindowStateNavigated": {"state": ""}}));
+    assert_eq!(view(&m)["navigation_depth"], 0);
+}
