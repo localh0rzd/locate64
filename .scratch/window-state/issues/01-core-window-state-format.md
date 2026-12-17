@@ -12,7 +12,7 @@ See spec stories 1–6 and 9.
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Round trip of every key, with a Query and Published paths containing `&`, `=`, `#`, `:`, `,`, `%`, spaces and non-ASCII characters
 - [ ] Defaults are left out; an all-default state is the empty string

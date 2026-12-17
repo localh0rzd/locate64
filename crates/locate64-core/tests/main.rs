@@ -78,3 +78,4 @@ mod update;
 mod update_control;
 mod wasm_fixture;
 mod web_link;
+mod window_state;

@@ -10,7 +10,7 @@ mod narrow;
 mod order;
 mod saved;
 mod web;
-mod wire;
+pub(crate) mod wire;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};

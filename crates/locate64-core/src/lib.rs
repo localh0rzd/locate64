@@ -41,6 +41,7 @@ pub mod settings_window;
 mod text;
 mod viewer;
 mod web_link;
+mod window_state;
 mod zone;
 pub use text::nfc;
 mod transform;
@@ -141,4 +142,5 @@ pub use update_runtime::{
 };
 pub use viewer::Viewer;
 pub use web_link::{WebLinkError, WebLinkRule, matching_web_link_rule, web_folder_link, web_link};
+pub use window_state::WindowState;
 pub use zone::QueryZone;

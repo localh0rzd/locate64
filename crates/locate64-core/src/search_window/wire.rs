@@ -14,7 +14,7 @@ fn view_name(view: ViewMode) -> &'static str {
     }
 }
 
-fn column_name(column: Column) -> &'static str {
+pub(crate) fn column_name(column: Column) -> &'static str {
     match column {
         Column::Name => "name",
         Column::Path => "path",
@@ -36,7 +36,7 @@ fn view_from_name(name: &str) -> Option<ViewMode> {
     }
 }
 
-fn column_from_name(name: &str) -> Option<Column> {
+pub(crate) fn column_from_name(name: &str) -> Option<Column> {
     match name {
         "name" => Some(Column::Name),
         "path" => Some(Column::Path),
