@@ -14,8 +14,13 @@ rust-version = "1.96"
 [profile.dev]
 debug = "line-tables-only"
 
+# Dependencies are optimized in debug builds too: unoptimized, Slint's layout,
+# text shaping and software renderer took up to 2 s of the UI thread per
+# frame of results while typing in the debug GUI (release: under 0.1 s).
+# Workspace crates keep opt-level 0, so stepping through our own code works.
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 # Password hashing at the shipped Argon2 cost is seconds of CPU in an
 # unoptimized build, and every test Server seeds a User; build the hash
