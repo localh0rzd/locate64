@@ -148,7 +148,9 @@
     {/if}
   </div>
   {#if view.history_requestable && view.history === null}
-    <button type="button" class="history-button" title={t("ui-recent")} aria-label={t("ui-recent")} onclick={() => send("HistoryRequested")}>⌄</button>
+    <button type="button" class="history-button" title={t("ui-recent")} aria-label={t("ui-recent")} onclick={() => send("HistoryRequested")}
+      ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button
+    >
   {/if}
 </div>
 {#if view.query_error || view.saved_search_notice}

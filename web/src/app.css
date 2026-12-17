@@ -105,6 +105,8 @@ input::-ms-reveal { display: none; }
 /* a Query error and a Saved-search notice hang over the chip row, in one column, a line each: arriving and leaving moves nothing */
 .toolbar-overlays { position: absolute; left: 0; right: 0; top: 100%; z-index: 6; display: flex; flex-direction: column; gap: 2px; pointer-events: none; }
 .toolbar-overlays > p { margin: 0; padding: 2px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+/* the Recent button: a square with its chevron in the middle */
+.history-button { display: inline-flex; align-items: center; justify-content: center; padding: 0; min-width: 36px; color: var(--muted); }
 .query-error { color: var(--danger); margin: 2px 12px; }
 .notice { color: var(--muted); margin: 6px 12px; }
 /* over the empty list, below its header: arriving and leaving moves nothing */
@@ -414,7 +416,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .wizard-steps .current { color: var(--fg); font-weight: 600; }
 .wizard-head { display: flex; flex-direction: column; gap: 2px; }
 /* one height for every step: Next and Back stay where they are */
-.wizard-body { display: flex; flex-direction: column; gap: 10px; height: min(340px, 50vh); overflow: auto; }
+/* padding-right: room for an overlay scroll bar (it takes no width of its own), so it never covers a button */
+.wizard-body { display: flex; flex-direction: column; gap: 10px; height: min(340px, 50vh); overflow: auto; padding-right: 12px; }
 .wizard .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 2px; }
 .wizard .crumbs button { min-height: 24px; padding: 0 4px; border: 0; background: none; color: var(--accent); }
 .wizard .crumbs button:hover { text-decoration: underline; }
