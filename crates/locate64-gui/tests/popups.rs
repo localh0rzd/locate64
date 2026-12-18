@@ -4899,3 +4899,119 @@ mod double_click {
         );
     }
 }
+
+/// The selection of a tile surrounds the whole tile, its image included, not only the name.
+#[test]
+fn the_selection_surrounds_the_whole_tile() {
+    use slint::Model;
+    use slint::platform::software_renderer::Rgb565Pixel;
+    use ui::{TileData, TileRowData, ViewKind};
+    const WIDTH: usize = 1200;
+    let ui = main_window();
+    ui.set_show_start(false);
+    ui.set_view_mode(ViewKind::Thumbnails);
+    ui.set_tile_size(180.0);
+    ui.set_tile_row_height(228.0);
+    let tile = |selected| TileData {
+        name: "IMG.jpg".into(),
+        has_thumb: true,
+        thumb: slint::Image::from_rgba8(slint::SharedPixelBuffer::new(40, 40)),
+        selected,
+        ..Default::default()
+    };
+    let tiles = Rc::new(VecModel::from(vec![tile(false), tile(false)]));
+    ui.set_tile_rows(ModelRc::new(VecModel::from(vec![TileRowData {
+        tiles: ModelRc::from(tiles.clone()),
+    }])));
+    let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+    let mut buf = vec![Rgb565Pixel(0); WIDTH * 750];
+    let mut draw = || {
+        window.request_redraw();
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, WIDTH);
+        });
+        buf.clone()
+    };
+    let before = draw();
+    tiles.set_row_data(0, tile(true));
+    let after = draw();
+    let changed = |x: usize, y: usize| before[y * WIDTH + x] != after[y * WIDTH + x];
+    let all: Vec<(usize, usize)> = (0..750)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .filter(|&(x, y)| changed(x, y))
+        .collect();
+    let (left, right) = (
+        all.iter().map(|p| p.0).min().expect("the selection shows"),
+        all.iter().map(|p| p.0).max().unwrap(),
+    );
+    let (top, bottom) = (all[0].1, all[all.len() - 1].1);
+    assert_eq!(right - left + 1, 180, "as wide as the tile");
+    assert!(bottom - top + 1 > 180, "the image and the name");
+    let (middle_x, middle_y) = ((left + right) / 2, top + 90);
+    for (side, (x, y)) in [
+        ("left", (left + 3, middle_y)),
+        ("right", (right - 3, middle_y)),
+        ("top", (middle_x, top + 3)),
+        ("bottom", (middle_x, bottom - 3)),
+    ] {
+        assert!(changed(x, y), "no selection at the {side} of the tile");
+    }
+}
+
+/// The List view shows the name before the path, also when the row is too narrow for both.
+#[test]
+fn the_list_view_shows_the_name() {
+    use slint::platform::software_renderer::Rgb565Pixel;
+    use ui::{RowData, SegmentData, ViewKind};
+    const WIDTH: usize = 1200;
+    let ui = main_window();
+    ui.set_show_start(false);
+    ui.set_view_mode(ViewKind::List);
+    let segments = |text: &str| {
+        ModelRc::new(VecModel::from(vec![SegmentData {
+            text: text.into(),
+            highlighted: false,
+        }]))
+    };
+    let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+    let draw = |name: &str, path: &str| {
+        ui.set_rows(ModelRc::new(VecModel::from(vec![RowData {
+            name: name.into(),
+            name_segments: segments(name),
+            path: path.into(),
+            path_segments: segments(path),
+            ..Default::default()
+        }])));
+        let mut buf = vec![Rgb565Pixel(0); WIDTH * 750];
+        // The layout settles in the second drawing.
+        for _ in 0..2 {
+            window.request_redraw();
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, WIDTH);
+            });
+        }
+        buf
+    };
+    // The columns of the window that a name changes, with nothing drawn for the path.
+    let name_span = |name: &str| {
+        let (without, with) = (draw("", ""), draw(name, ""));
+        let xs = || (0..without.len()).filter(|&i| without[i] != with[i]);
+        let left = xs().map(|i| i % WIDTH).min().expect("the name shows");
+        (left, xs().map(|i| i % WIDTH).max().unwrap())
+    };
+    let (left, right) = name_span("holiday.jpg");
+    assert!(right - left > 30, "the whole name: {left} to {right}");
+    assert!(
+        right - left < 200,
+        "no wider than its text: {left} to {right}"
+    );
+    let (_, right) = name_span(&"holiday ".repeat(60));
+    assert!(right < WIDTH, "a long name ends in the row");
+
+    let long_path = "/photos".repeat(60);
+    let (one, other) = (
+        draw("holiday.jpg", &long_path),
+        draw("HOLIDAY.jpg", &long_path),
+    );
+    assert!(one != other, "a long path leaves the name its room");
+}

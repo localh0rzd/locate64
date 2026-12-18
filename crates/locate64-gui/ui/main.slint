@@ -191,6 +191,9 @@ component Segments inherits Rectangle {
     in property <color> fg: Pal.text;
     in property <bool> centered;
     in property <length> font-size: Type.hit-list;
+    /// The room the whole text takes. A layout does not see it: to give a text its own width, set
+    /// `preferred-width` to this.
+    out property <length> text-width: Math.ceil(lay.preferred-width / 1px) * 1px;
     property <bool> fits: lay.preferred-width <= root.width;
     clip: true;
     lay := HorizontalLayout {
@@ -1798,7 +1801,7 @@ export component MainWindow inherits Window {
                             padding-bottom: Spacing.m / 2;
                             spacing: Spacing.m;
                             alignment: start;
-                            for tile in trow.tiles : Rectangle {
+                            for tile in trow.tiles : tile-box := Rectangle {
                                 width: root.tile-size * 1px;
                                 background: tile.selected ? Pal.sel : transparent;
                                 border-radius: 8px;
@@ -1821,11 +1824,14 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                // Inset, so that the selection surrounds the image too.
+                                property <length> inset: 6px;
                                 VerticalLayout {
+                                    padding: tile-box.inset;
                                     spacing: Spacing.xs;
                                     Rectangle {
-                                        height: root.tile-size * 1px;
-                                        background: Pal.panel2;
+                                        height: root.tile-size * 1px - 2 * tile-box.inset;
+                                        background: tile.selected ? transparent : Pal.panel2;
                                         border-width: 1px;
                                         border-color: Pal.border;
                                         border-radius: 6px;
@@ -1915,7 +1921,7 @@ export component MainWindow inherits Window {
                                 padding-right: Spacing.m;
                                 spacing: Spacing.s;
                                 RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
-                                Segments { segments: row.name-segments; plain: row.name; horizontal-stretch: 0; }
+                                Segments { segments: row.name-segments; plain: row.name; horizontal-stretch: 0; min-width: 0px; preferred-width: self.text-width; }
                                 list-web-cell := Rectangle {
                                     width: row.has-web-link ? 18px : 0px;
                                     if row.has-web-link : WebBadge { y: (parent.height - self.height) / 2; }

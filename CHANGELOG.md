@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Desktop: a double-click opens the Hit in every view. The list and the grid got a new model at every change of the window, the first click's included, so Slint made every row anew and the second click was a first click again: the models did not tell Slint what they are (`as_any`), so the one on show was never recognised. It is now kept and told what changed, as was meant since the rows became a window of the result list.
+- Desktop: the List view shows the name of each Hit before its path. The name got no width, so only the icon and the path were drawn.
+- Desktop: in the Thumbnails view the selection surrounds the whole tile, its image included, as in the web, not only the name.
 - Web and desktop: the thumbnails change while the size slider is dragged, not only once it is released.
 - Web: an open menu keeps its keys. View and Tools let every key but ↑, ↓ and Esc through to the hit list and the Query, and the User, filter, column, save-search and right-click menus never took the focus, so all of their keys went there. Every menu now takes the focus on its first item; ↑, ↓, Home and End move between the items, Esc closes it and gives the focus back, and Tab or a press outside closes it.
 - Web: the menu bar has only View and Tools; File, Edit and Help never had an item.

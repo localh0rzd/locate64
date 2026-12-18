@@ -169,6 +169,12 @@ impl slint::Model for RowsModel {
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
         &self.notify
     }
+
+    /// `set_rows` finds the model on show by this. Slint's default is `&()`: every render would
+    /// then set a new model, making every row anew, also between the clicks of a double-click.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 fn row_data_of(row: &Row, state: &RowsState) -> RowData {
@@ -324,6 +330,11 @@ impl slint::Model for TilesModel {
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
         &self.notify
+    }
+
+    /// `set_tiles` finds the model on show by this, as `set_rows` does for `RowsModel`.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -676,6 +687,7 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>,
     let current = TILES_MODEL.with(|m| m.borrow().clone()).filter(|m| {
         m.columns == columns
             && m.icon_size == icon_size
+            && rows.total() >= m.state.borrow().rows.total()
             && shown
                 .as_any()
                 .downcast_ref::<TilesModel>()
@@ -702,14 +714,17 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>,
     ui.set_tile_rows(slint::ModelRc::from(model));
 }
 
-/// Shows the rows of the list: the list's model stays, and is told what changed.
+/// Shows the rows of the list: the list's model stays, and is told what changed. Fewer rows get a
+/// new model, here and in `set_tiles`: a ListView scrolled past the end of a model that shrinks
+/// draws the rows left too low (Slint 1.19 keeps the place of its old first row).
 fn set_rows(ui: &MainWindow, rows: Rc<RowWindow>, columns: Vec<Column>, focused: Option<HitKey>) {
     let shown = ui.get_rows();
     let current = ROWS_MODEL.with(|m| m.borrow().clone()).filter(|m| {
-        shown
-            .as_any()
-            .downcast_ref::<RowsModel>()
-            .is_some_and(|s| std::ptr::eq(s, Rc::as_ptr(m)))
+        rows.total() >= m.state.borrow().rows.total()
+            && shown
+                .as_any()
+                .downcast_ref::<RowsModel>()
+                .is_some_and(|s| std::ptr::eq(s, Rc::as_ptr(m)))
     });
     if let Some(model) = current {
         if model.update(rows, columns, focused) {
@@ -1000,4 +1015,200 @@ pub fn render(
     }
     set_rows(ui, rows, view.columns, view.focused_hit);
     set_column_widths(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use locate64_core::search_window::{Platform, SearchWindow, SearchWindowEvent as Ev, Source};
+    use locate64_core::{Entry, Index, IndexBuilder, Query};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, Rgb565Pixel};
+    use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
+
+    thread_local! {
+        static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        static NOW_MS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    struct Headless;
+
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            let window = MinimalSoftwareWindow::new(Default::default());
+            WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
+            Ok(window)
+        }
+
+        fn duration_since_start(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(NOW_MS.get())
+        }
+    }
+
+    fn draw() -> Vec<Rgb565Pixel> {
+        let window = WINDOW.with(|w| w.borrow().clone()).unwrap();
+        window.request_redraw();
+        let mut buf = vec![Rgb565Pixel(0); 1200 * 750];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, 1200);
+        });
+        buf
+    }
+
+    /// The Hits of a search for 60 images.
+    fn hits() -> Vec<Row> {
+        let mut builder = IndexBuilder::new();
+        let entry = |path: String, kind| Entry {
+            published_path: path,
+            kind,
+            size: 1,
+            mtime: 1,
+            btime: None,
+            flags: Default::default(),
+        };
+        builder.add(entry("/d".into(), EntryKind::Dir));
+        for i in 0..60 {
+            builder.add(entry(format!("/d/img-{i:02}.jpg"), EntryKind::File));
+        }
+        let index = Index::load(builder.build().unwrap()).unwrap();
+        let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        w.send(Ev::QueryChanged("img".into()));
+        w.send(Ev::DebounceElapsed { generation: 1 });
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: SourceId::new("home"),
+            hits: index.search(&Query::parse("img").unwrap()),
+            capped: false,
+        });
+        w.view().rows
+    }
+
+    /// What `render` does with the rows: the Hit at `selected` is selected and focused.
+    fn show(ui: &MainWindow, view: ViewKind, hits: &[Row], selected: &str) {
+        let mut hits = hits.to_vec();
+        for row in &mut hits {
+            row.selected = row.hit.published_path() == selected;
+        }
+        let focused = hits.iter().find(|r| r.selected).map(Row::key);
+        let rows = Rc::new(RowWindow::new(0, hits.len(), hits));
+        if view == ViewKind::Thumbnails {
+            set_tiles(ui, &rows, focused.clone(), 160);
+        }
+        set_rows(ui, rows, vec![Column::Name, Column::Path], focused);
+    }
+
+    /// Double-clicks a Hit of `view`, the window shown again at every press as the host does:
+    /// the Hits clicked and the Hits opened.
+    fn double_click(view: ViewKind) -> (Vec<String>, Vec<String>) {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 750));
+        ui.show().unwrap();
+        ui.set_show_start(false);
+        ui.set_view_mode(view);
+        let hits = Rc::new(hits());
+        // The grid knows its width only once it was drawn.
+        for _ in 0..2 {
+            show(&ui, view, &hits, "");
+            draw();
+        }
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        {
+            let (window, hits, clicked) = (ui.as_weak(), hits.clone(), clicked.clone());
+            ui.on_row_clicked(move |_, path, _, _| {
+                clicked.borrow_mut().push(path.to_string());
+                show(&window.unwrap(), view, &hits, &path);
+            });
+            let opened = opened.clone();
+            ui.on_row_double_clicked(move |_, path| opened.borrow_mut().push(path.to_string()));
+        }
+        let position = slint::LogicalPosition::new(500.0, 300.0);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        for _ in 0..2 {
+            ui.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            draw();
+            ui.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            draw();
+            NOW_MS.set(NOW_MS.get() + 80);
+            slint::platform::update_timers_and_animations();
+        }
+        (clicked.take(), opened.take())
+    }
+
+    #[track_caller]
+    fn opens_on_double_click(view: ViewKind) {
+        let (clicked, opened) = double_click(view);
+        assert_eq!(clicked.len(), 2, "both presses are on a Hit: {clicked:?}");
+        assert_eq!(opened, clicked[..1], "the double-click opens it");
+    }
+
+    /// A new search with fewer Hits than `view` was scrolled past draws as in a window that never
+    /// showed the old ones.
+    #[track_caller]
+    fn fewer_hits_start_at_the_top(view: ViewKind) {
+        let drawn = |scrolled: bool| {
+            let _ = slint::platform::set_platform(Box::new(Headless));
+            let ui = MainWindow::new().unwrap();
+            ui.window().set_size(slint::PhysicalSize::new(1200, 750));
+            ui.show().unwrap();
+            ui.set_show_start(false);
+            ui.set_view_mode(view);
+            let scroll_to = |y: f32| {
+                ui.set_list_content_y(y);
+                ui.set_tiles_scroll_target(y);
+                ui.set_tiles_scroll_gen(ui.get_tiles_scroll_gen() + 1);
+                slint::platform::update_timers_and_animations();
+            };
+            let hits = hits();
+            // The grid knows its width only once it was drawn.
+            for _ in 0..2 {
+                show(&ui, view, &hits, "");
+                draw();
+            }
+            let top = draw();
+            if scrolled {
+                scroll_to(-600.0);
+                assert!(draw() != top, "the view scrolls");
+            }
+            show(&ui, view, &hits[10..20], "");
+            scroll_to(0.0);
+            draw();
+            draw()
+        };
+        assert!(drawn(true) == drawn(false), "the Hits are not at the top");
+    }
+
+    #[test]
+    fn fewer_hits_start_at_the_top_of_thumbnails() {
+        fewer_hits_start_at_the_top(ViewKind::Thumbnails);
+    }
+
+    #[test]
+    fn fewer_hits_start_at_the_top_of_details() {
+        fewer_hits_start_at_the_top(ViewKind::Details);
+    }
+
+    #[test]
+    fn fewer_hits_start_at_the_top_of_the_list() {
+        fewer_hits_start_at_the_top(ViewKind::List);
+    }
+
+    #[test]
+    fn a_double_click_in_thumbnails_opens_the_hit() {
+        opens_on_double_click(ViewKind::Thumbnails);
+    }
+
+    #[test]
+    fn a_double_click_in_details_opens_the_hit() {
+        opens_on_double_click(ViewKind::Details);
+    }
+
+    #[test]
+    fn a_double_click_in_the_list_opens_the_hit() {
+        opens_on_double_click(ViewKind::List);
+    }
 }
