@@ -689,6 +689,8 @@ export component MainWindow inherits Window {
     in property <int> tile-columns;
     in property <length> tile-row-height: 160px;
     in property <float> thumb-size: 128;
+    /// The tiles' drawn size: the slider's `thumb-size` picks `tile-columns`, and the tiles grow to fill the row.
+    in property <float> tile-size: 128;
     in property <float> thumb-min: 48;
     in property <float> thumb-max: 320;
     in property <bool> show-thumb-slider;
@@ -1786,7 +1788,7 @@ export component MainWindow inherits Window {
                             spacing: Spacing.m;
                             alignment: start;
                             for tile in trow.tiles : Rectangle {
-                                width: root.thumb-size * 1px;
+                                width: root.tile-size * 1px;
                                 background: tile.selected ? Pal.sel : transparent;
                                 border-radius: 8px;
                                 border-width: tile.focused ? 1px : 0px;
@@ -1811,7 +1813,7 @@ export component MainWindow inherits Window {
                                 VerticalLayout {
                                     spacing: Spacing.xs;
                                     Rectangle {
-                                        height: root.thumb-size * 1px;
+                                        height: root.tile-size * 1px;
                                         background: Pal.panel2;
                                         border-width: 1px;
                                         border-color: Pal.border;

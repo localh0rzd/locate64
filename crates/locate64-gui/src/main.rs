@@ -143,7 +143,7 @@ fn ask_for_visible_tile_thumbnails(ui: &MainWindow) {
         let visible = visible_tiles(
             -ui.get_tiles_content_y(),
             ui.get_tiles_visible_height(),
-            ui.get_thumb_size() as u32,
+            ui.get_tile_size() as u32,
             ui.get_tile_columns() as usize,
             rows.total(),
         );

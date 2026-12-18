@@ -225,7 +225,10 @@ mod context_menu {
             y,
         );
         let (ax, ay) = anchor.borrow().expect("the row reports a right-click");
-        ui.set_context_actions(ModelRc::new(VecModel::from(vec![action("Open"), action("Copy path")])));
+        ui.set_context_actions(ModelRc::new(VecModel::from(vec![
+            action("Open"),
+            action("Copy path"),
+        ])));
         ui.set_ctx_x(ax);
         ui.set_ctx_y(ay);
         ui.invoke_show_context();
@@ -242,7 +245,11 @@ mod context_menu {
     fn a_right_click_opens_the_menu_at_the_pointer() {
         for scrolled in [0.0, 100.0] {
             let (chosen, anchor) = right_click_then_first_item(scrolled, (500.0, 400.0));
-            assert_eq!(chosen, vec![0], "scrolled {scrolled} rows: the anchor was {anchor:?}");
+            assert_eq!(
+                chosen,
+                vec![0],
+                "scrolled {scrolled} rows: the anchor was {anchor:?}"
+            );
         }
     }
 
@@ -4803,6 +4810,10 @@ mod double_click {
     #[test]
     fn a_double_click_on_a_row_opens_it() {
         assert_eq!(double_clicks(false).len(), 1, "plain rows");
-        assert_eq!(double_clicks(true).len(), 1, "the first click selects the row");
+        assert_eq!(
+            double_clicks(true).len(),
+            1,
+            "the first click selects the row"
+        );
     }
 }

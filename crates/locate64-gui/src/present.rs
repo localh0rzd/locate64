@@ -27,8 +27,8 @@ use locate64_gui::row_window::RowWindow;
 use locate64_gui::rows::strings;
 use locate64_gui::tile_thumbs::{Answer, TileKey, TileResult, TileStore};
 use locate64_gui::views::{
-    PreviewContentCell, PreviewKind, SavedLine, preview_cell, save_target_labels, saved_keys,
-    saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
+    PreviewContentCell, PreviewKind, SavedLine, TileGrid, preview_cell, save_target_labels,
+    saved_keys, saved_lines, start_cells, tile_cell, tile_grid, tile_row_height,
 };
 use slint::ComponentHandle as _;
 use slint::Model as _;
@@ -655,6 +655,8 @@ fn sidebar_data(
 /// Shows the grid of the Thumbnails view for the window's current width. The grid's model stays
 /// while the columns and the size do, and is told what changed, so that the scroll position stays.
 pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>, size: u32) {
+    // The slider's size picks the columns; the tiles grow to fill the row.
+    let TileGrid { columns, size } = tile_grid(ui.get_tiles_width(), size);
     // A new size makes the thumbnails again, at the bucket that holds the tile in physical pixels.
     TILE_THUMBS.with(|t| {
         t.borrow_mut()
@@ -662,8 +664,9 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>,
                 (size as f32 * ui.window().scale_factor()).ceil() as u32,
             ))
     });
-    let columns = tile_columns(ui.get_tiles_width(), size);
     ui.set_tile_columns(columns as i32);
+    ui.set_tile_size(size as f32);
+    ui.set_tile_row_height(tile_row_height(size));
     // Drawn at 0.6 of the tile.
     let icon_size = icon_size_for(size * 6 / 10);
     let shown = ui.get_tile_rows();
@@ -910,7 +913,6 @@ pub fn render(
     ui.set_thumb_max(MAX_THUMBNAIL_SIZE as f32);
     let thumb = view.thumbnail_size.unwrap_or(DEFAULT_THUMBNAIL_SIZE);
     ui.set_thumb_size(thumb as f32);
-    ui.set_tile_row_height(tile_row_height(thumb));
     ui.set_warning(notice_text(&view).into());
     let headers: Vec<HeaderData> = header_cells(&view.columns, view.sort)
         .into_iter()

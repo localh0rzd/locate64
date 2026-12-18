@@ -228,6 +228,32 @@ pub fn tile_columns(available_px: f32, size: u32) -> usize {
     ((available_px / tile_cell_width(size)).floor() as usize).max(1)
 }
 
+/// The Thumbnails grid in `available_px`: how many tiles a row holds and how big they are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileGrid {
+    pub columns: usize,
+    /// The thumbnail's side, pixels.
+    pub size: u32,
+}
+
+/// The grid for the slider's `kept` size: the kept size picks how many tiles a row holds, and they
+/// then grow to fill it, so no room is left unused at the right of every row (a size between two
+/// that change the count would only leave such room). Before the grid has a width, the kept size.
+pub fn tile_grid(available_px: f32, kept: u32) -> TileGrid {
+    let columns = tile_columns(available_px, kept);
+    if available_px <= 0.0 {
+        return TileGrid {
+            columns,
+            size: kept,
+        };
+    }
+    let cell = (available_px / columns as f32).floor();
+    TileGrid {
+        columns,
+        size: ((cell - TILE_GAP_PX) as u32).max(1),
+    }
+}
+
 /// One tile of the Thumbnails view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TileCell {

@@ -132,6 +132,37 @@ mod tiles {
         assert_eq!(visible_tiles(0.0, h, 128, 4, 0), 0..0);
     }
 
+    /// The tiles grow to fill the row: a row of `columns` cells (`views::tile_cell_width`, the
+    /// left padding and the gaps) leaves less than a pixel a column at the right.
+    #[test]
+    fn the_tiles_fill_the_row_at_every_slider_size() {
+        use locate64_gui::views::{tile_cell_width, tile_grid};
+        for width in [640.0_f32, 1000.0, 1333.0, 1900.0] {
+            for kept in [48, 64, 100, 128, 150, 200, 256, 320] {
+                let grid = tile_grid(width, kept);
+                assert_eq!(grid.columns, tile_columns(width, kept), "{width} {kept}");
+                let left = width - grid.columns as f32 * tile_cell_width(grid.size);
+                assert!(
+                    (0.0..grid.columns as f32).contains(&left),
+                    "{width}px at {kept}: {} tiles of {} leave {left}px",
+                    grid.columns,
+                    grid.size
+                );
+            }
+        }
+        // no width yet: one tile at the kept size
+        assert_eq!(
+            tile_grid(0.0, 128),
+            locate64_gui::views::TileGrid {
+                columns: 1,
+                size: 128
+            }
+        );
+        // narrower than one tile: one tile, as wide as there is room, at least a pixel
+        assert_eq!(tile_grid(100.0, 128).size, 88);
+        assert_eq!(tile_grid(5.0, 128).size, 1);
+    }
+
     #[test]
     fn as_many_columns_as_fit_and_at_least_one() {
         assert_eq!(tile_columns(0.0, 128), 1);
