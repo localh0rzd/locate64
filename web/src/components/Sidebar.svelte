@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { menuKeys } from "../lib/menu-keys";
   import { m, t } from "../lib/i18n.svelte";
   import { savedKey, sameSaved } from "../lib/ids";
   import StopConfirm from "./StopConfirm.svelte";
@@ -24,31 +24,6 @@
     const asking = row(confirmingStop);
     if (confirmingStop !== null && !(asking && asking.update.can_stop && asking.update.stop_needs_confirmation)) confirmingStop = null;
   });
-
-  /** Opens or closes a row's menu; an opened menu takes the focus on its first item. */
-  function toggle(id: string, holder: HTMLElement) {
-    menu = menu === id ? null : id;
-    if (menu !== null) void tick().then(() => holder.querySelector<HTMLElement>("[role=menuitem]")?.focus());
-  }
-
-  /** Escape closes the menu and gives the focus back (the page's keys do not see it); arrows move between items. */
-  function menuKey(e: KeyboardEvent, id: string) {
-    if (menu !== id) return; // a closed menu leaves the keys to the page
-    const holder = e.currentTarget as HTMLElement;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      menu = null;
-      holder.querySelector<HTMLElement>("[aria-haspopup]")?.focus();
-    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      const items = [...holder.querySelectorAll<HTMLElement>("[role=menuitem]")];
-      const at = items.indexOf(document.activeElement as HTMLElement);
-      const next = e.key === "ArrowDown" ? (at + 1) % items.length : (at <= 0 ? items.length : at) - 1;
-      items[next]?.focus();
-    }
-  }
 
   /** The model said whether this Stop needs a confirmation; the dialog only asks. */
   function stop(row: SourceRow) {
@@ -75,10 +50,10 @@
       </label>
       {#if row.health === "Unreachable"}<span class="health" title={t("ui-unreachable")} role="img" aria-label={t("ui-unreachable")}>⚠</span>{/if}
       {#if row.update.can_start || row.update.can_stop}
-        <span class="row-menu" role="presentation" onkeydown={(e) => menuKey(e, row.source)}>
-          <button type="button" class="small" aria-haspopup="menu" aria-expanded={menu === row.source} aria-label={t("ui-more-for", { name: row.display_name })} onclick={(e) => toggle(row.source, e.currentTarget.parentElement!)}>⋯</button>
+        <span class="row-menu">
+          <button type="button" class="small" aria-haspopup="menu" aria-expanded={menu === row.source} aria-label={t("ui-more-for", { name: row.display_name })} onclick={() => (menu = menu === row.source ? null : row.source)}>⋯</button>
           {#if menu === row.source}
-            <ul role="menu" class="menu">
+            <ul role="menu" class="menu" use:menuKeys={() => (menu = null)}>
               {#if row.update.can_start}
                 <li role="none"><button type="button" role="menuitem" onclick={() => { menu = null; send({ UpdateRequested: { source: row.source } }); }}>{t("ui-admin-db-update-now")}</button></li>
               {/if}

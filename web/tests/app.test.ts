@@ -186,6 +186,12 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       await waitFor(() => expect(location.pathname).toBe("/"));
     });
 
+    it("has only the menus that offer something: View and Tools", async () => {
+      await boot();
+      const bar = within(screen.getByRole("navigation", { name: "Menu" }));
+      expect(bar.getAllByRole("button").map((b) => b.textContent)).toEqual(["View", "Tools"]);
+    });
+
     it("offers a signed-in User no Sign in in the menu bar", async () => {
       await boot();
       expect(within(screen.getByRole("navigation", { name: "Menu" })).queryByRole("button", { name: "Sign in" })).toBeNull();
@@ -459,6 +465,59 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await fireEvent.contextMenu(rows()[0]!);
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Open web folder in browser" }));
     expect(opened.mock.calls).toEqual([["https://files.example/pics/", "_blank", "noopener"]]);
+  });
+
+  describe("an open menu keeps the keys from the hit list", () => {
+    const button = (selector: string) => () => document.querySelector<HTMLElement>(selector)!;
+    const menus: [string, () => HTMLElement][] = [
+      ["View", () => screen.getByRole("button", { name: "View" })],
+      ["Tools", () => screen.getByRole("button", { name: "Tools" })],
+      ["User", button(".user-menu > button")],
+      ["filter", button(".chip.add")],
+      ["columns", button(".header-tools > button")],
+      ["save search", button(".star")],
+    ];
+    const focusedRow = () => rows().findIndex((r) => r.classList.contains("focused"));
+    const hits = ["pic1.jpg", "pic2.jpg", "pic3.jpg"].map((n) => folderHit(n, "https://files.example/pics/"));
+    const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+
+    it.each(menus)("%s menu", async (_name, trigger) => {
+      await searchFor(hits);
+      rows()[1]!.focus();
+      await fireEvent.click(rows()[1]!);
+      expect(focusedRow()).toBe(1);
+      // a real click focuses the button first
+      trigger().focus();
+      await fireEvent.click(trigger());
+      const menu = screen.getByRole("menu");
+      await new Promise((r) => setTimeout(r, 20));
+      for (const key of ["ArrowDown", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "End", "Home", "PageDown", "PageUp", "x"]) {
+        await press(key);
+        expect([key, focusedRow()]).toEqual([key, 1]);
+        expect([key, menu.isConnected && menu.contains(document.activeElement)]).toEqual([key, true]);
+      }
+      expect(document.querySelector<HTMLInputElement>("[data-query-field]")!.value).toBe("pic");
+      await press("Escape");
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(trigger());
+      expect(document.querySelector<HTMLInputElement>("[data-query-field]")!.value).toBe("pic");
+    });
+
+    it("context menu", async () => {
+      await searchFor(hits);
+      await fireEvent.click(rows()[1]!);
+      await fireEvent.contextMenu(rows()[1]!);
+      const menu = await screen.findByRole("menu");
+      await new Promise((r) => setTimeout(r, 20));
+      for (const key of ["ArrowDown", "ArrowUp", "End", "Home"]) {
+        await press(key);
+        expect([key, focusedRow()]).toEqual([key, 1]);
+        expect([key, menu.isConnected && menu.contains(document.activeElement)]).toEqual([key, true]);
+      }
+      await press("Escape");
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.querySelector<HTMLInputElement>("[data-query-field]")!.value).toBe("pic");
+    });
   });
 
   it("leaves Ctrl+Shift+K to the browser with nothing selected, and claims it for a selected Hit with a Web folder link", async () => {

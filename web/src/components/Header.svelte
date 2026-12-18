@@ -1,5 +1,6 @@
 <script lang="ts">
   import { clamp } from "../lib/clamp";
+  import { menuKeys } from "../lib/menu-keys";
   import { t } from "../lib/i18n.svelte";
   import type { Header, ModelEvent } from "../lib/types";
 
@@ -48,7 +49,7 @@
       <span aria-hidden="true">▾</span>
     </button>
     {#if open}
-      <ul role="menu" class="menu" use:clamp>
+      <ul role="menu" class="menu" use:clamp use:menuKeys={() => (open = false)}>
         {#each header.user_menu as item (item)}
           {#if item === "SignOut" && onanother}
           <li role="none">

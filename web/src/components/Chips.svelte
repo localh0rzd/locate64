@@ -1,5 +1,6 @@
 <script lang="ts">
   import { clamp } from "../lib/clamp";
+  import { menuKeys } from "../lib/menu-keys";
   import { scrollHint } from "../lib/scroll-hint";
   import { t, m } from "../lib/i18n.svelte";
   import type { ChipView, Message, ModelEvent } from "../lib/types";
@@ -67,7 +68,7 @@
 {/snippet}
 
 {#snippet menu()}
-  <ul role="menu" class="menu chip-menu" use:clamp>
+  <ul role="menu" class="menu chip-menu" use:clamp use:menuKeys={() => (menuOpen = false)}>
     {#each filterMenu as chip (chip)}
       <li role="none">
         <button

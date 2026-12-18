@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { clamp } from "../lib/clamp";
+  import { menuKeys } from "../lib/menu-keys";
   import { draggedWidth, fittedWidths, hasDragged, trackCss } from "../lib/column-widths";
   import type { DraggedWidths, Layout, WidthKey } from "../lib/column-widths";
   import { formatDate, formatDay, highlight } from "../lib/format";
@@ -408,7 +409,7 @@
         <!-- one small button, so the columns keep the width: Ranked order and the optional columns are in its menu -->
         <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} aria-label={t("ui-add-column")} title={t("ui-add-column")} onclick={() => (columnMenu = !columnMenu)}>⋮</button>
         {#if columnMenu}
-          <ul class="menu popover" role="menu" use:clamp>
+          <ul class="menu popover" role="menu" use:clamp use:menuKeys={() => (columnMenu = false)}>
             {#if view.sort !== "ranked"}
               <li role="none">
                 <button type="button" role="menuitem" onclick={() => { columnMenu = false; send("SortReset"); }}>{t("ui-ranked")}</button>
@@ -540,7 +541,7 @@
     <button type="button" class="new-above" onclick={() => send("NewAboveActivated")}>{t("ui-new-above", { count: view.new_above })}</button>
   {/if}
   {#if view.context_menu_open}
-    <ul class="menu context-menu" role="menu" style:left="{menuAt.x}px" style:top="{menuAt.y}px" use:clamp>
+    <ul class="menu context-menu" role="menu" style:left="{menuAt.x}px" style:top="{menuAt.y}px" use:clamp use:menuKeys={() => send("ContextMenuDismissed")}>
       {#each view.context_menu as item (item.action)}
         <li role="none">
           <button

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { clamp } from "../lib/clamp";
+  import { menuKeys } from "../lib/menu-keys";
   import { m, t } from "../lib/i18n.svelte";
   import type { ModelEvent, ViewState } from "../lib/types";
 
@@ -113,9 +114,9 @@
     >
     {#if view.can_save}
       <span class="save-wrap">
-        <button type="button" class="star" title={t("ui-save-search")} aria-label={t("ui-save-search")} aria-expanded={saveOpen} onclick={() => (saveOpen = !saveOpen)}>☆</button>
+        <button type="button" class="star" title={t("ui-save-search")} aria-label={t("ui-save-search")} aria-haspopup="menu" aria-expanded={saveOpen} onclick={() => (saveOpen = !saveOpen)}>☆</button>
         {#if saveOpen}
-          <ul role="menu" class="menu popover" use:clamp>
+          <ul role="menu" class="menu popover" use:clamp use:menuKeys={() => (saveOpen = false)}>
             {#each view.save_targets as store (JSON.stringify(store))}
               <li role="none">
                 <button
