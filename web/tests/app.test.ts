@@ -202,6 +202,13 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       expect(query().value).toBe("report");
     });
 
+    it("ends the toolbar with the preview toggle and the gear, as the desktop does", async () => {
+      await boot();
+      const buttons = [...document.querySelectorAll(".toolbar > button")].map((b) => b.getAttribute("aria-label"));
+      expect(buttons.slice(-2)).toEqual(["Preview", "Settings"]);
+      expect(within(screen.getByRole("navigation", { name: "Menu" })).queryByRole("button", { name: "Settings" })).toBeNull();
+    });
+
     it("opens from the gear and returns focus to it", async () => {
       await boot();
       const gear = screen.getByRole("button", { name: "Settings" });

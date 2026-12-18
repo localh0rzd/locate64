@@ -221,7 +221,7 @@ Agreed in design session, 2026-11-19. The GUI and the web app share one layout; 
   - Searches as you type (~150 ms debounce) for local Databases and Synced indexes; Server search runs on a typing pause or Enter.
   - Autocomplete for modifiers; History dropdown (↓ or Ctrl+H); ☆ saves the current search.
 - **Filter chips:** Type, Size, Modified, Ext, plus "+ filter" for Created, Path, Regex, Case, Fold. Sync is two-way: a chip writes its modifier into the Query, and a typed modifier lights up its chip. A modifier a chip cannot represent (e.g. inside an `OR` group) shows the chip as "custom".
-- **View switcher:** segmented Details | List | Thumbnails at the right of the toolbar (Ctrl+1/2/3); a size slider appears in Thumbnails view.
+- **View switcher:** segmented Details | List | Thumbnails at the right of the toolbar (Ctrl+1/2/3); a size slider appears in Thumbnails view. The Preview toggle and ⚙ follow as icon buttons and end the toolbar; on phones ⚙ is only in the Tools menu.
 - **Sidebar** (collapsible, Ctrl+B):
   - Sources tree: each Server with its Databases. Every row has a checkbox, health and "last synced" state, Update progress and a ⋯ menu.
   - Web: a per-Database "search locally" toggle that shows the Export size before downloading and never syncs automatically on metered connections.

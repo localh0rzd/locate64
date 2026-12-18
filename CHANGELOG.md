@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web: the toolbar ends as the desktop's does, with the Preview toggle and the Settings gear as icon buttons beside the thumbnail size slider; the gear is no longer in the menu bar. On a phone Settings is in the Tools menu only.
 - Desktop: a double-click on a thumbnail opens the Hit. The first click selected the tile, and the grid row then got a new list of tiles, so Slint made its tiles anew and the second click was a first click again. Each grid row now keeps its list of tiles and changes it in place.
 - Desktop: the scrollbar is as visible as the web's: a 6 px light-gray thumb on a faint track instead of a 2 px line at 8 % white (our own ScrollView and ListView, `ui/scroll.slint`); a press on the track pages. The Thumbnails grid leaves the bar's 14 px free at its right, also while there is no bar (as the web's stable gutter), so the tiles never run under it.
 - Desktop: a double-click opens the Hit again. It is a click and then Open at once, and Open waited for the check that the file exists, which the click had only just begun, so it did nothing. Open (also Enter and the row menu's Open) no longer waits for that check, as the Preview pane's Open button never did; a file found missing or unreachable still disables it with its reason. Open folder, Open with, Copy as file and dragging out still wait.

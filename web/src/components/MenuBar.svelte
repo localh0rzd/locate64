@@ -128,5 +128,4 @@
   <div class="menu-wrap"><button type="button" class="menu-title" disabled>{t("ui-menu-help")}</button></div>
   <span class="spacer"></span>
   {#if guest}<button type="button" onclick={() => send({ UserMenuItemChosen: { item: "SignIn", server: null } })}>{t("ui-SignIn")}</button>{/if}
-  <button type="button" class="gear" aria-label={t("ui-settings")} title={`${t("ui-settings")} (Ctrl+,)`} onclick={() => send({ MenuAction: "Settings" })}>⚙</button>
 </nav>

@@ -32,5 +32,14 @@
       onchange={(e) => send({ ThumbnailSizeChanged: Number(e.currentTarget.value) })}
     />
   {/if}
-  <button type="button" class="pane-toggle" aria-pressed={view.preview_open} title="Space" aria-label={t("ui-preview")} onclick={() => send("PreviewToggled")}><span class="icon" aria-hidden="true">▤</span><span class="label"> {t("ui-preview")}</span></button>
+  <!-- The desktop's toolbar ends with the same two icon buttons. -->
+  <button type="button" class="icon-button" aria-pressed={view.preview_open} title={`${t("ui-preview")} (Space)`} aria-label={t("ui-preview")} onclick={() => send("PreviewToggled")}>
+    <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2" /><path d="M10 2.5v11" /></svg>
+  </button>
+  <!-- A phone has Settings in the Tools menu: here it would take the Query's width. -->
+  {#if !view.phone}
+    <button type="button" class="icon-button" aria-label={t("ui-settings")} title={`${t("ui-settings")} (Ctrl+,)`} onclick={() => send({ MenuAction: "Settings" })}>
+      <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M6.9 1.5h2.2l.35 1.75 1.05.45 1.5-1 1.55 1.55-1 1.5.45 1.05 1.75.35v2.2l-1.75.35-.45 1.05 1 1.5-1.55 1.55-1.5-1-1.05.45-.35 1.75H6.9l-.35-1.75-1.05-.45-1.5 1-1.55-1.55 1-1.5-.45-1.05-1.75-.35V6.9l1.75-.35.45-1.05-1-1.5 1.55-1.55 1.5 1 1.05-.45z" /><circle cx="8" cy="8" r="2.1" /></svg>
+    </button>
+  {/if}
 </div>
