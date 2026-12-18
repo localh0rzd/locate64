@@ -4,6 +4,8 @@
 
 pub mod app_icon;
 pub mod appearance;
+#[cfg(target_os = "linux")]
+pub mod appimage_entry;
 pub mod clock;
 pub mod column_widths;
 pub mod config_watch;

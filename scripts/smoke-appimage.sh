@@ -25,6 +25,12 @@ set -e
 [ "$code" -eq 124 ] || { echo "the GUI exited early with $code" >&2; exit 1; }
 echo "ok: the GUI stayed up for 8 s on a virtual display"
 
+# 2b. It wrote the desktop entry its windows take their name and icon from.
+named="$XDG_DATA_HOME/applications/locate64-gui.desktop"
+grep -qx 'Name=locate64' "$named"
+[ -s "$(sed -n 's/^Icon=//p' "$named")" ] || { echo "the entry's icon is missing" >&2; exit 1; }
+echo "ok: the desktop entry names the app and its icon"
+
 # 3. Protocol registration names the AppImage file, not the mount inside it.
 timeout 60 "$image" --register-protocol
 entry="$XDG_DATA_HOME/applications/locate64-gui-url.desktop"

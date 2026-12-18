@@ -3,6 +3,7 @@
 
 mod app_icon;
 mod appearance;
+mod appimage_entry;
 #[path = "../../locate64-core/tests/common/mod.rs"]
 #[allow(unexpected_cfgs)]
 mod common;

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux AppImage: the dock and Alt-Tab show the name "locate64" and the app icon instead of "locate64-gui" and a generic icon. The desktop takes both from an installed `.desktop` file, which an AppImage does not have, so it now writes one at startup, hidden from the menus (`locate64-gui.desktop` in the user's data directory, with the icon). An entry another installation put there is left alone.
 - Web: the toolbar ends as the desktop's does, with the Preview toggle and the Settings gear as icon buttons beside the thumbnail size slider; the gear is no longer in the menu bar. On a phone Settings is in the Tools menu only.
 - Desktop: a double-click on a thumbnail opens the Hit. The first click selected the tile, and the grid row then got a new list of tiles, so Slint made its tiles anew and the second click was a first click again. Each grid row now keeps its list of tiles and changes it in place.
 - Desktop: the scrollbar is as visible as the web's: a 6 px light-gray thumb on a faint track instead of a 2 px line at 8 % white (our own ScrollView and ListView, `ui/scroll.slint`); a press on the track pages. The Thumbnails grid leaves the bar's 14 px free at its right, also while there is no bar (as the web's stable gutter), so the tiles never run under it.

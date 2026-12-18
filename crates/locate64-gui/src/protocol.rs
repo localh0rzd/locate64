@@ -260,7 +260,7 @@ pub mod freedesktop {
     /// quoted, and `"`, `` ` ``, `$` and `\` escaped (desktop entry spec),
     /// the backslashes doubled again for the key file's own escaping, and `%`
     /// written `%%` (a lone `%` starts a field code).
-    fn exec_line(exe: &Path) -> Result<String, RegistrationError> {
+    pub(crate) fn exec_line(exe: &Path) -> Result<String, RegistrationError> {
         let s = exe.to_str().ok_or(RegistrationError::UnusableProgramPath)?;
         if s.chars().any(char::is_control) {
             return Err(RegistrationError::UnusableProgramPath);

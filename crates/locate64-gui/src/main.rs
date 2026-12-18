@@ -1637,6 +1637,9 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     }
     #[cfg(not(unix))]
     drop(received_tx);
+    // before the first window, which the desktop names by it
+    #[cfg(target_os = "linux")]
+    locate64_gui::appimage_entry::install_for_this_process();
     let ui = MainWindow::new()?;
     locate64_gui::app_icon::set_app_id();
     appearance_app::start_mono_font(&ui);

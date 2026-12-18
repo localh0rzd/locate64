@@ -940,7 +940,10 @@ On Linux there is no installer, so the GUI asks once on its first run whether to
 register `locate64://` links and a nightly Update schedule, and does only what you
 tick. From an AppImage the links name the AppImage file; the schedule is not
 offered there (the CLI inside an AppImage is gone when the timer fires), so use the
-tarball or `locate64 schedule install`.
+tarball or `locate64 schedule install`. An AppImage also writes, at every start, a
+desktop entry hidden from the menus (`~/.local/share/applications/locate64-gui.desktop`)
+and its icon (`~/.local/share/icons/hicolor/scalable/apps/locate64.svg`): the desktop
+takes the window's name and icon from them. An entry that is already installed is kept.
 
 #### Flatpak
 
