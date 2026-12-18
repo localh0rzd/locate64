@@ -87,7 +87,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     const headings = () => screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
     await open();
     expect(headings()).toEqual(["Appearance", "History"]);
-    await fireEvent.click(screen.getByRole("button", { name: "Web links" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Opening files" }));
     expect(headings()).toEqual(["Web links", "Remap rules"]);
     await fireEvent.click(screen.getByRole("button", { name: "Account" }));
     expect(headings()).toEqual(["API tokens", "Saved searches"]);

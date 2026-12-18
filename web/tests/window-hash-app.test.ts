@@ -103,7 +103,7 @@ describe.skipIf(!existsSync(wasmFile))("the Window state in the address hash", (
     const { default: App } = await import("../src/App.svelte");
     render(App);
     const nav = within(await screen.findByRole("navigation", { name: "Settings categories" }));
-    expect(nav.getByRole("button", { name: "Web links" }).getAttribute("aria-current")).toBe("true");
+    expect(nav.getByRole("button", { name: "Opening files" }).getAttribute("aria-current")).toBe("true");
     expect(queryField().value).toBe("x");
   });
 

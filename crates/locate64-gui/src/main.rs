@@ -1942,6 +1942,17 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     modifier: click_modifier(command, shift),
                 });
             });
+            // A double-click opens the Hit with the system's default
+            // application, as Enter does: it becomes the only selection
+            // first, whatever a held Ctrl or Shift did to the two clicks.
+            ui.on_row_double_clicked(|source, path| {
+                use locate64_core::search_window::{Action, ClickModifier};
+                dispatch(SearchWindowEvent::HitClicked {
+                    hit: hit_key(&source, &path),
+                    modifier: ClickModifier::Plain,
+                });
+                dispatch(SearchWindowEvent::ActionInvoked(Action::Open));
+            });
             ui.on_row_context(|source, path, x, y, shift| {
                 APP.with(|app| {
                     if let Some(app) = app.borrow_mut().as_mut() {

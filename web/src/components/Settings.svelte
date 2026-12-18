@@ -159,7 +159,7 @@
       </section>
     {/if}
     {#if has("WebLinks") && view.web_links && open}
-      <WebLinks servers={view.web_links.servers} {send} title={m(open.label)} />
+      <WebLinks servers={view.web_links.servers} {send} title={t("ui-settings-web-links")} />
     {/if}
     {#if has("Remap")}
       <section id="remap" aria-labelledby="remap-title">

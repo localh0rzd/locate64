@@ -813,6 +813,8 @@ export component MainWindow inherits Window {
     callback chip-cleared(string);
     callback filter-added(string);
     callback row-clicked(string, string, bool, bool);
+    // A plain double-click on a row or tile: open the Hit with the default application.
+    callback row-double-clicked(string, string);
     callback action-invoked(int);
     callback context-action-invoked(int);
     /// A key press, before any widget sees it; true when it was used.
@@ -1785,6 +1787,7 @@ export component MainWindow inherits Window {
                                 border-width: tile.focused ? 1px : 0px;
                                 border-color: Pal.accent;
                                 tile-ta := TouchArea {
+                                    double-clicked => { root.row-double-clicked(tile.source-id, tile.published-path); }
                                     changed has-hover => { if !self.has-hover { root.leave-row(tile.source-id + "|" + tile.published-path); } }
                                     pointer-event(e) => {
                                         if e.kind == PointerEventKind.move {
@@ -1884,6 +1887,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                double-clicked => { root.row-double-clicked(row.source-id, row.published-path); }
                                 changed has-hover => { if !self.has-hover { root.leave-row(row.source-id + "|" + row.published-path); } }
                             }
                             // List view: a compact line, the name then its path.

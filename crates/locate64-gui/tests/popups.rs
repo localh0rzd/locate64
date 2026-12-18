@@ -2043,7 +2043,7 @@ mod settings_minimum {
             ..Default::default()
         }]));
         ui.set_categories(model(
-            ["General", "Indexed folders", "Web links", "Account"]
+            ["General", "Indexed folders", "Opening files", "Account"]
                 .map(|label| CategoryRowData {
                     label: label.into(),
                     note: text.clone(),

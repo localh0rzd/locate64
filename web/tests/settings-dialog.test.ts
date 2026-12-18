@@ -18,13 +18,13 @@ describe.skipIf(!built)("Settings dialog", () => {
 
   it("lists the Admin's categories with their notes, everyday first and Server last", async () => {
     await openSettings({ admin: true });
-    expect(names()).toEqual(["General", "Indexed folders", "Web links", "Account", "Server"]);
+    expect(names()).toEqual(["General", "Indexed folders", "Opening files", "Account", "Server"]);
     expect(nav().getByRole("button", { name: "Indexed folders" }).textContent).toContain("The folders and Databases that are searched.");
   });
 
   it("lists the User's categories", async () => {
     await openSettings({ admin: false, route });
-    expect(names()).toEqual(["General", "What you can search", "Web links", "Account"]);
+    expect(names()).toEqual(["General", "What you can search", "Opening files", "Account"]);
   });
 
   it("lists the Guest's categories, Sign in first", async () => {

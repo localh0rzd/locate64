@@ -406,7 +406,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
-    await category("Web links");
+    await category("Opening files");
     await fireEvent.input(await dialog().findByLabelText("Published path"), { target: { value: "/pics" } });
     await fireEvent.input(dialog().getByLabelText("Target on this machine"), { target: { value: "/mnt/pics" } });
     await fireEvent.click(dialog().getByRole("button", { name: "Add rule" }));

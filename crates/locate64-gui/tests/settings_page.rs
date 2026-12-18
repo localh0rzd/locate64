@@ -33,7 +33,7 @@ fn the_list_is_the_models_categories_with_the_open_one_selected() {
     let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(
         labels,
-        ["General", "Indexed folders", "Web links", "Account"]
+        ["General", "Indexed folders", "Opening files", "Account"]
     );
     assert_eq!(
         rows.iter().filter(|r| r.selected).count(),

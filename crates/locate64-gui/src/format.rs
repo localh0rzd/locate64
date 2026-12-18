@@ -1000,7 +1000,7 @@ pub fn message_text(message: &Message) -> String {
         "settings-category-general-guest-note" => "These settings are kept in this browser only.".into(),
         "settings-category-indexed-folders" => "Indexed folders".into(),
         "settings-category-indexed-folders-note" => "The folders and Databases that are searched.".into(),
-        "settings-category-web-links" => "Web links".into(),
+        "settings-category-web-links" => "Opening files".into(),
         "settings-category-web-links-note" => "Open a file in a browser or on this computer.".into(),
         "settings-category-account" => "Account".into(),
         "settings-category-account-note" => "Your sign-in, API tokens and saved searches.".into(),

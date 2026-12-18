@@ -207,7 +207,7 @@ pub enum SettingsCategory {
     /// The Databases that are indexed: local ones and Schedule natively, a
     /// Server's Databases and Global exclusions for its Admin.
     IndexedFolders,
-    /// Web links and Remap rules ("Paths on this computer").
+    /// "Opening files": Web links and Remap rules ("Paths on this computer").
     WebLinks,
     /// Sign-in state, API tokens, Saved searches (web); Servers (native).
     Account,
