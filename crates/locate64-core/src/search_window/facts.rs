@@ -177,6 +177,14 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    /// Why Open cannot run, if it cannot: as `file_reason`, but it does not wait for the
+    /// existence check, as the Preview pane's Open button does not (a gone file fails in the
+    /// host). A double-click is a click and then Open at once, before any answer.
+    pub(super) fn open_reason(&self) -> Option<Message> {
+        self.file_reason()
+            .filter(|reason| reason.id != "action-checking-path")
+    }
+
     /// Why file actions (and dragging out) cannot run, if they cannot: unmapped beats missing
     /// beats unreachable beats not yet checked, the first of each kind.
     pub(super) fn file_reason(&self) -> Option<Message> {
@@ -372,9 +380,8 @@ impl SearchWindow {
                     Action::CopyAsFile if !self.platform.can_copy_files => {
                         disabled("action-disabled-unsupported")
                     }
-                    Action::Open | Action::OpenFolder | Action::OpenWith | Action::CopyAsFile => {
-                        t.file_reason()
-                    }
+                    Action::Open => t.open_reason(),
+                    Action::OpenFolder | Action::OpenWith | Action::CopyAsFile => t.file_reason(),
                     Action::ExplorerMenu if t.several_folders => {
                         disabled("action-disabled-several-folders")
                     }

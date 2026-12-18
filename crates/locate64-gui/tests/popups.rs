@@ -4734,3 +4734,75 @@ mod focus_rule {
         assert_eq!(ui.get_editing_chip(), "ext");
     }
 }
+
+/// A double-click on a row: `row-double-clicked` must reach the host, also when the first click
+/// selected the row (the host redraws it in between, as `main.rs` does).
+mod double_click {
+    use super::*;
+    use slint::Model;
+
+    fn draw() {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let size = window.size();
+        let mut buf = vec![Rgb565Pixel(0); (size.width * size.height) as usize];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, size.width as usize);
+        });
+    }
+
+    fn double_clicks(select_on_click: bool) -> Vec<String> {
+        let ui = main_window();
+        ui.set_show_start(false);
+        let model = Rc::new(VecModel::from(
+            (0..50)
+                .map(|i| ui::RowData {
+                    name: SharedString::from(format!("IMG_{i}.jpg")),
+                    source_id: SharedString::from("s"),
+                    published_path: SharedString::from(format!("/p/IMG_{i}.jpg")),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        ));
+        ui.set_rows(ModelRc::from(model.clone()));
+        draw();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        ui.on_row_double_clicked(move |_, path| sink.borrow_mut().push(path.to_string()));
+        {
+            let model = model.clone();
+            ui.on_row_clicked(move |_, path, _, _| {
+                if select_on_click {
+                    for i in 0..model.row_count() {
+                        let mut row = model.row_data(i).unwrap();
+                        let want = row.published_path == path;
+                        if row.selected != want {
+                            row.selected = want;
+                            model.set_row_data(i, row);
+                        }
+                    }
+                }
+            });
+        }
+        let (x, y) = (500.0, 300.0);
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        press(&ui, x, y);
+        draw();
+        release(&ui, x, y);
+        draw();
+        advance(80);
+        press(&ui, x, y);
+        draw();
+        release(&ui, x, y);
+        draw();
+        opened.borrow().clone()
+    }
+
+    #[test]
+    fn a_double_click_on_a_row_opens_it() {
+        assert_eq!(double_clicks(false).len(), 1, "plain rows");
+        assert_eq!(double_clicks(true).len(), 1, "the first click selects the row");
+    }
+}

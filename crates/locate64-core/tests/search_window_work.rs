@@ -198,24 +198,24 @@ fn what_a_large_select_all_comes_to_is_made_over_work_ticks() {
     w.send(Ev::ColumnClicked(Column::Size));
     assert!(settle_asking(&mut w).is_empty());
     assert_eq!(w.view_window().selection.count, MANY);
-    let open = |w: &SearchWindow| {
+    let open_folder = |w: &SearchWindow| {
         w.view_window()
             .actions
             .iter()
-            .find(|i| i.action == Action::Open)
-            .expect("Open is offered")
+            .find(|i| i.action == Action::OpenFolder)
+            .expect("Open folder is offered")
             .enabled
     };
-    assert!(!open(&w), "the paths are being checked");
+    assert!(!open_folder(&w), "the paths are being checked");
 
     // the answer is applied over work ticks
     w.send(Ev::PathsChecked {
         batch,
         results: asked.into_iter().map(|p| (p, PathState::Exists)).collect(),
     });
-    assert!(!open(&w));
+    assert!(!open_folder(&w));
     assert!(settle_asking(&mut w).is_empty());
-    assert!(open(&w), "every path exists");
+    assert!(open_folder(&w), "every path exists");
 }
 
 #[test]

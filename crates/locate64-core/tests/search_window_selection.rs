@@ -315,13 +315,30 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
             }
         ]
     );
-    let i = item(&w, Action::Open);
+    // Open does not wait, as the Preview pane's Open button does not: a gone file fails in the host.
+    assert!(item(&w, Action::Open).enabled);
+    let i = item(&w, Action::OpenFolder);
     assert!(!i.enabled);
     assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
     answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     assert!(item(&w, Action::Open).enabled);
     assert!(item(&w, Action::OpenFolder).enabled);
     assert!(item(&w, Action::OpenWith).enabled);
+}
+
+/// A double-click is a click, then Open at once: the existence check the click began has no
+/// answer yet, and the Hit opens all the same.
+#[test]
+fn open_right_after_a_click_opens_while_the_path_is_being_checked() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::Open));
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Cmd::Open { targets } if targets.iter().map(|t| t.path.as_str()).eq(["/data/a.txt"]))),
+        "{cmds:?}"
+    );
 }
 
 #[test]
@@ -696,7 +713,7 @@ fn a_new_searchs_results_clear_confirmed_paths_and_check_again() {
     assert!(checks(&mut w).is_empty());
     w.send(Ev::DebounceElapsed { generation: 2 });
     answer(&mut w, "home", "a.txt", 2);
-    assert!(!item(&w, Action::Open).enabled);
+    assert!(!item(&w, Action::OpenFolder).enabled);
     assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
 }
 
@@ -748,7 +765,7 @@ fn a_late_answer_for_a_deselected_path_is_ignored_and_reselecting_checks_again()
     answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
-    assert!(!item(&w, Action::Open).enabled);
+    assert!(!item(&w, Action::OpenFolder).enabled);
 }
 
 #[test]
@@ -1439,7 +1456,7 @@ fn a_late_older_answer_does_not_close_the_newer_batch() {
     assert_ne!(old, new);
     // Only the newer batch holds b.txt; the older answer arrives first.
     w.send(answer_all(old, &old_paths, PathState::Exists));
-    let reason = item(&w, Action::Open).disabled_reason.unwrap();
+    let reason = item(&w, Action::OpenFolder).disabled_reason.unwrap();
     assert_eq!(reason.id, "action-checking-path");
     w.send(answer_all(new, &new_paths, PathState::Exists));
     assert!(item(&w, Action::Open).enabled);
@@ -1457,7 +1474,7 @@ fn a_path_deselected_and_selected_again_while_its_check_is_out_is_not_closed_by_
     assert_eq!(new_paths, ["/data/a.txt"]);
     w.send(answer_all(old, &old_paths, PathState::Exists));
     // Still waiting for its own answer.
-    let i = item(&w, Action::Open);
+    let i = item(&w, Action::OpenFolder);
     assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
     w.send(answer_all(new, &new_paths, PathState::Exists));
     assert!(item(&w, Action::Open).enabled);
@@ -1480,7 +1497,7 @@ fn an_answer_for_an_older_batch_leaves_the_paths_of_a_newer_batch_requested() {
     assert_ne!(old, new);
     assert_eq!(new_paths, ["/mnt/nas/b.txt"]);
     w.send(answer_all(old, &old_paths, PathState::Exists));
-    let reason = item(&w, Action::Open).disabled_reason.unwrap();
+    let reason = item(&w, Action::OpenFolder).disabled_reason.unwrap();
     assert_eq!(reason.id, "action-checking-path");
     w.send(answer_all(new, &new_paths, PathState::Exists));
     let i = item(&w, Action::Open);
