@@ -1062,3 +1062,90 @@ fn shift_down_twice_before_any_answer_ends_with_every_selected_path_checked_and_
     assert!(open.enabled, "{:?}", open.disabled_reason);
     assert!(open.disabled_reason.is_none());
 }
+
+/// Ten Hits in the Thumbnails grid, four tiles a row: rows 0–3, 4–7 and 8–9.
+fn grid() -> SearchWindow {
+    let mut entries = vec![dir("/data", 1)];
+    for i in 0..10 {
+        entries.push(file(&format!("/data/f{i}.txt"), 10, 1));
+    }
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: index_of(entries).search(&Query::parse("txt").unwrap()),
+        capped: false,
+    });
+    w.send(Ev::ViewSwitched(ViewMode::Thumbnails));
+    w.send(Ev::GridColumnsChanged { per_row: 4 });
+    w.drain_commands();
+    w
+}
+
+fn focused_at(w: &SearchWindow) -> usize {
+    let order = names(w);
+    let sel = selected(w);
+    assert_eq!(sel.len(), 1, "one Hit selected: {sel:?}");
+    order.iter().position(|n| *n == sel[0]).unwrap()
+}
+
+#[test]
+fn in_the_thumbnails_grid_the_arrows_move_as_the_tiles_are_laid_out() {
+    let mut w = grid();
+    press(&mut w, Key::Down, NONE); // from the Query: the first tile
+    assert_eq!(focused_at(&w), 0);
+    press(&mut w, Key::Right, NONE);
+    assert_eq!(focused_at(&w), 1, "Right: the next tile");
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(focused_at(&w), 5, "Down: the tile below");
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(focused_at(&w), 9, "the tile below");
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(focused_at(&w), 9, "no row below the last");
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(focused_at(&w), 5, "Up: the tile above");
+    press(&mut w, Key::Left, NONE);
+    assert_eq!(focused_at(&w), 4, "Left: the previous tile");
+    press(&mut w, Key::Left, NONE);
+    assert_eq!(focused_at(&w), 3, "Left wraps to the end of the row above");
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(focused_at(&w), 3, "no row above the first");
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(
+        focused_at(&w),
+        9,
+        "Down onto the shorter last row: its last tile"
+    );
+}
+
+#[test]
+fn shift_with_the_grid_arrows_extends_the_selection() {
+    let mut w = grid();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, SHIFT);
+    assert_eq!(selected(&w), names(&w)[0..=4].to_vec());
+    press(&mut w, Key::Right, SHIFT);
+    assert_eq!(selected(&w), names(&w)[0..=5].to_vec());
+}
+
+#[test]
+fn left_and_right_move_nothing_outside_the_grid_or_in_the_query_field() {
+    let mut w = grid();
+    for key in [Key::Left, Key::Right] {
+        assert!(!w.claims_key(key, NONE), "Query field: {key:?}");
+    }
+    press(&mut w, Key::Down, NONE);
+    w.send(Ev::ViewSwitched(ViewMode::List));
+    for key in [Key::Left, Key::Right] {
+        assert!(!w.claims_key(key, NONE), "List: {key:?}");
+    }
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(
+        focused_at(&w),
+        1,
+        "List: Down is the next Hit, whatever the grid's rows"
+    );
+}

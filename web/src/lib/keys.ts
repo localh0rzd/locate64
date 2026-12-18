@@ -23,6 +23,10 @@ function modelKey(key: string): unknown {
       return "Up";
     case "ArrowDown":
       return "Down";
+    case "ArrowLeft":
+      return "Left";
+    case "ArrowRight":
+      return "Right";
     case "PageUp":
       return "PageUp";
     case "PageDown":

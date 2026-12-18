@@ -326,6 +326,10 @@ pub enum Key {
     Up,
     /// Arrow down.
     Down,
+    /// Arrow left.
+    Left,
+    /// Arrow right.
+    Right,
     /// Page Up.
     PageUp,
     /// Page Down.
@@ -1151,6 +1155,12 @@ pub enum SearchWindowEvent {
     },
     /// The "↑ N new above" pill was activated: jump to the top.
     NewAboveActivated,
+    /// The Thumbnails grid now holds `per_row` tiles a row (its width or the tile size
+    /// changed): Up and Down move by a row of tiles.
+    GridColumnsChanged {
+        /// Tiles in a row; 0 is taken as 1.
+        per_row: usize,
+    },
     /// The last page of a Server search was received.
     ServerSearchFinished {
         /// Search counter of the request that started the search (not an Index version).
@@ -2389,11 +2399,21 @@ pub enum Sheet {
 enum KeyAction {
     Cancel,
     QueryDown,
-    MoveFocus { step: isize, extend: bool },
+    MoveFocus {
+        step: isize,
+        extend: bool,
+    },
+    /// Up or Down in the Thumbnails grid: to the tile above or below.
+    MoveFocusRow {
+        down: bool,
+        extend: bool,
+    },
     SubmitQuery,
     Invoke(Action),
     TogglePreview,
-    ContextMenu { plain_f10: bool },
+    ContextMenu {
+        plain_f10: bool,
+    },
     Shortcut(char),
     Type(char),
     HistoryDown,
@@ -2514,6 +2534,8 @@ pub struct SearchWindow {
     searches_begun: u64,
     /// How many rows the host last reported visible.
     visible_rows: usize,
+    /// Tiles in a row of the Thumbnails grid, as the host last reported (at least 1).
+    grid_columns: usize,
     /// Hits a stream inserted above the anchor row since the last jump to the top.
     new_above: u64,
     focus: Focus,
@@ -2802,6 +2824,7 @@ impl SearchWindow {
             scroll_top: 0,
             searches_begun: 0,
             visible_rows: 0,
+            grid_columns: 1,
             new_above: 0,
             // a phone's Query takes the focus only when it is tapped or asked for
             focus: if phone { Focus::Results } else { Focus::Query },
@@ -3493,6 +3516,9 @@ impl SearchWindow {
                 if top_row == 0 {
                     self.new_above = 0;
                 }
+            }
+            SearchWindowEvent::GridColumnsChanged { per_row } => {
+                self.grid_columns = per_row.max(1);
             }
             SearchWindowEvent::NewAboveActivated => {
                 self.scroll_top = 0;
@@ -5185,6 +5211,7 @@ impl SearchWindow {
                 }
             }
             KeyAction::MoveFocus { step, extend } => self.move_focus_hit(step, extend),
+            KeyAction::MoveFocusRow { down, extend } => self.move_focus_row(down, extend),
             KeyAction::SubmitQuery => self.handle(SearchWindowEvent::EnterPressed),
             KeyAction::Invoke(action) => self.invoke(action),
             KeyAction::TogglePreview => self.handle(SearchWindowEvent::PreviewToggled),
@@ -5244,6 +5271,20 @@ impl SearchWindow {
                 .map(KeyAction::AcceptSuggestion),
             Key::Escape => Some(KeyAction::Cancel),
             Key::Down if query && !modifiers.shift => Some(KeyAction::QueryDown),
+            // In the grid the arrows go as the tiles are laid out; elsewhere Left and Right are
+            // left alone (in the Query field they move the caret).
+            Key::Down | Key::Up if results && self.settings.view == ViewMode::Thumbnails => {
+                Some(KeyAction::MoveFocusRow {
+                    down: key == Key::Down,
+                    extend: modifiers.shift,
+                })
+            }
+            Key::Left | Key::Right if results && self.settings.view == ViewMode::Thumbnails => {
+                Some(KeyAction::MoveFocus {
+                    step: if key == Key::Right { 1 } else { -1 },
+                    extend: modifiers.shift,
+                })
+            }
             Key::Down | Key::Up if results => Some(KeyAction::MoveFocus {
                 step: if key == Key::Down { 1 } else { -1 },
                 extend: modifiers.shift,
@@ -5385,6 +5426,28 @@ impl SearchWindow {
     /// Moves the focused Hit by `step` rows (0 picks the first when there is
     /// none) and selects it, or extends the selection from the range anchor.
     fn move_focus_hit(&mut self, step: isize, extend: bool) {
+        self.move_focus_to(extend, |current, len| match current {
+            Some(i) => i.saturating_add_signed(step).min(len - 1),
+            None if step == isize::MAX => len - 1,
+            None => 0,
+        });
+    }
+
+    /// Moves the focus to the tile above or below in the Thumbnails grid. In the top row Up
+    /// stays; Down onto a shorter last row goes to its last tile, and in the last row stays.
+    fn move_focus_row(&mut self, down: bool, extend: bool) {
+        let per_row = self.grid_columns;
+        self.move_focus_to(extend, |current, len| match current {
+            None => 0,
+            Some(i) if !down => i.checked_sub(per_row).unwrap_or(i),
+            Some(i) if i / per_row < (len - 1) / per_row => (i + per_row).min(len - 1),
+            Some(i) => i,
+        });
+    }
+
+    /// Moves the focus to the row `target` picks from the focused row's position (if any) and
+    /// the number of rows; with `extend` the selection reaches it.
+    fn move_focus_to(&mut self, extend: bool, target: impl FnOnce(Option<usize>, usize) -> usize) {
         let order = self.row_order();
         if order.rows.is_empty() {
             return;
@@ -5393,11 +5456,7 @@ impl SearchWindow {
             .focused_hit
             .as_ref()
             .and_then(|k| self.row_position(&order, k));
-        let target = match current {
-            Some(i) => i.saturating_add_signed(step).min(order.rows.len() - 1),
-            None if step == isize::MAX => order.rows.len() - 1,
-            None => 0,
-        };
+        let target = target(current, order.rows.len());
         let key = self.row_key(&order, target);
         let modifier = if extend {
             ClickModifier::Range

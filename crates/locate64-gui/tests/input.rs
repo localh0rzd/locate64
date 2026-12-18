@@ -46,6 +46,8 @@ mod mapping {
         assert_eq!(key(&text(SKey::Escape)), Some(Key::Escape));
         assert_eq!(key(&text(SKey::UpArrow)), Some(Key::Up));
         assert_eq!(key(&text(SKey::DownArrow)), Some(Key::Down));
+        assert_eq!(key(&text(SKey::LeftArrow)), Some(Key::Left));
+        assert_eq!(key(&text(SKey::RightArrow)), Some(Key::Right));
         assert_eq!(key(&text(SKey::PageUp)), Some(Key::PageUp));
         assert_eq!(key(&text(SKey::PageDown)), Some(Key::PageDown));
         assert_eq!(key(&text(SKey::Home)), Some(Key::Home));
@@ -58,7 +60,7 @@ mod mapping {
     fn keys_the_model_does_not_know_are_not_forwarded() {
         for t in [
             text(SKey::Backspace),
-            text(SKey::LeftArrow),
+            text(SKey::Delete),
             text(SKey::Shift),
             text(SKey::Control),
             String::new(),

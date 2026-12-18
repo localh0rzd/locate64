@@ -147,11 +147,17 @@ fn ask_for_visible_tile_thumbnails(ui: &MainWindow) {
             ui.get_tile_columns() as usize,
             rows.total(),
         );
-        // Tell the model where the grid is, so that it holds the rows around it.
+        // Tell the model where the grid is, so that it holds the rows around it, and how many
+        // tiles a row holds, so that Up and Down go to the tile above and below.
+        let columns = (ui.get_tile_columns() as usize).max(1);
+        if GRID_COLUMNS.replace(columns) != columns {
+            let _ = slint::invoke_from_event_loop(move || {
+                dispatch(SearchWindowEvent::GridColumnsChanged { per_row: columns })
+            });
+        }
         let event = APP.with(|app| {
             app.borrow_mut().as_mut().and_then(|app| {
                 // a page of the grid is whole rows of tiles
-                let columns = (ui.get_tile_columns() as usize).max(1);
                 let page = (visible.len() / columns).max(1) * columns;
                 app.scroll.report_tiles(visible.start, page)
             })
@@ -884,6 +890,8 @@ static INBOX: std::sync::LazyLock<Inbox> = std::sync::LazyLock::new(Inbox::defau
 const INBOX_PACE: Duration = Duration::from_millis(60);
 
 thread_local! {
+    /// The tiles a row of the Thumbnails grid holds, as last told to the model (0: not yet).
+    static GRID_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// When the UI thread last looked at the `INBOX`.
     static LAST_DRAIN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }

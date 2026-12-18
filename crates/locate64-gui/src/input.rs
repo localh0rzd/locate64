@@ -22,7 +22,7 @@ pub struct KeyInput<'a> {
 }
 
 /// The model's key and modifiers for `input`; `None` for keys the model does
-/// not know (Backspace, Left, modifier keys alone, composed text).
+/// not know (Backspace, Delete, modifier keys alone, composed text).
 /// On macOS the toolkit swaps Control and Command, so they swap back.
 pub fn model_key(input: &KeyInput<'_>, macos: bool) -> Option<(Key, Modifiers)> {
     let mut chars = input.text.chars();
@@ -39,6 +39,10 @@ pub fn model_key(input: &KeyInput<'_>, macos: bool) -> Option<(Key, Modifiers)> 
         Key::Up
     } else if c == char::from(SlintKey::DownArrow) {
         Key::Down
+    } else if c == char::from(SlintKey::LeftArrow) {
+        Key::Left
+    } else if c == char::from(SlintKey::RightArrow) {
+        Key::Right
     } else if c == char::from(SlintKey::PageUp) {
         Key::PageUp
     } else if c == char::from(SlintKey::PageDown) {

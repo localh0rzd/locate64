@@ -364,6 +364,38 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     }
   });
 
+  it("moves the selection in the Thumbnails grid as the tiles are laid out: Left/Right a tile, Up/Down a row", async () => {
+    const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1000);
+    try {
+      const hits = [0, 1, 2, 3, 4, 5].map((i) => ({ ...HIT, path: `/pics/Beach${i}.jpg`, name: `Beach${i}.jpg` }));
+      const { runTimers } = await open(true, false, hits);
+      const field = screen.getByLabelText("Search files…");
+      await fireEvent.input(field, { target: { value: "beach" } });
+      await runTimers();
+      await waitFor(() => screen.getByText("Beach5.jpg", { exact: false }));
+      await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+      await fireEvent.change(screen.getByRole("slider"), { target: { value: "200" } });
+      // four tiles a row at 1000px
+      await waitFor(() => expect(document.querySelector<HTMLElement>(".window.grid")!.style.gridTemplateColumns).toMatch(/^repeat\(4, /));
+      const selected = () => [...document.querySelectorAll(".thumb.selected")].map((t) => t.getAttribute("title"));
+      const order = () => [...document.querySelectorAll(".thumb")].map((t) => t.getAttribute("title"));
+      field.focus();
+      await fireEvent.keyDown(field, { key: "ArrowDown" });
+      const scroller = document.querySelector(".scroller")!;
+      await waitFor(() => expect(selected()).toEqual([order()[0]]));
+      expect(await fireEvent.keyDown(scroller, { key: "ArrowRight" })).toBe(false);
+      await waitFor(() => expect(selected()).toEqual([order()[1]]));
+      await fireEvent.keyDown(scroller, { key: "ArrowDown" });
+      await waitFor(() => expect(selected()).toEqual([order()[5]]));
+      await fireEvent.keyDown(scroller, { key: "ArrowLeft" });
+      await waitFor(() => expect(selected()).toEqual([order()[4]]));
+      await fireEvent.keyDown(scroller, { key: "ArrowUp" });
+      await waitFor(() => expect(selected()).toEqual([order()[0]]));
+    } finally {
+      width.mockRestore();
+    }
+  });
+
   it("shows a tile's placeholder until its thumbnail loads, and the whole name as its tooltip", async () => {
     const { runTimers } = await open();
     await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });

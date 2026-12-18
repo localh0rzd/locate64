@@ -156,6 +156,15 @@
     untrack(() => send({ ScrollPositionChanged: { top_row, visible_rows } }));
   });
 
+  // The tiles a row holds, so that Up and Down in the grid go to the tile above and below.
+  let lastColumns = 0;
+  $effect(() => {
+    const per_row = perRow;
+    if (!thumbs || per_row === lastColumns) return;
+    lastColumns = per_row;
+    untrack(() => send({ GridColumnsChanged: { per_row } }));
+  });
+
   // The model moves the scroll position to keep the anchor row still.
   $effect(() => {
     if (scroller && view.scroll_top !== topRow) scroller.scrollTop = Math.floor(view.scroll_top / perRow) * lineH;
