@@ -2132,7 +2132,10 @@ mod tests {
             .create_oidc_session("kid", &hash_secret("o"), 5000, "t", Some("a"))
             .unwrap();
         assert_eq!(
-            store.session_oidc_account(&hash_secret("o")).unwrap().as_deref(),
+            store
+                .session_oidc_account(&hash_secret("o"))
+                .unwrap()
+                .as_deref(),
             Some("a")
         );
         store.purge_expired_sessions(6000).unwrap();

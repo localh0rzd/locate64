@@ -122,7 +122,10 @@ impl<T: Clone + PartialEq + 'static> NestedModels<T> {
         if models.len() >= NESTED_MODELS_KEPT && !models.contains_key(&row) {
             models.clear();
         }
-        let model = models.entry(row).or_insert_with(|| Rc::new(VecModel::default())).clone();
+        let model = models
+            .entry(row)
+            .or_insert_with(|| Rc::new(VecModel::default()))
+            .clone();
         drop(models);
         sync_rows(&model, items);
         ModelRc::from(model)

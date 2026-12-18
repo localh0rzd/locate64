@@ -97,7 +97,11 @@ fn syncs(commands: &[Cmd]) -> Vec<(SourceId, SyncTrigger)> {
 // --- header -----------------------------------------------------------
 
 fn header_user(platform: Platform) -> Option<String> {
-    SearchWindow::new(vec![], platform).view().header.unwrap().user
+    SearchWindow::new(vec![], platform)
+        .view()
+        .header
+        .unwrap()
+        .user
 }
 
 #[test]

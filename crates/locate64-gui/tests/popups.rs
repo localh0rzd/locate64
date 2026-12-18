@@ -4847,7 +4847,9 @@ mod double_click {
                 }
             }
         };
-        let grid = Rc::new(VecModel::from((0..5).map(|r| row_of(r, "")).collect::<Vec<_>>()));
+        let grid = Rc::new(VecModel::from(
+            (0..5).map(|r| row_of(r, "")).collect::<Vec<_>>(),
+        ));
         ui.set_tile_rows(ModelRc::from(grid.clone()));
         draw();
         let clicked = Rc::new(RefCell::new(0usize));
