@@ -208,6 +208,9 @@ struct TilesModel {
     columns: usize,
     state: RefCell<TilesState>,
     refresh_waits: Cell<bool>,
+    /// Each grid row's tiles, changed in place: a new list would make the row's tiles anew
+    /// between the two clicks of a double-click, which then never arrives.
+    tiles: locate64_gui::rows::NestedModels<TileData>,
 }
 
 struct TilesState {
@@ -315,7 +318,7 @@ impl slint::Model for TilesModel {
             })
             .collect();
         Some(TileRowData {
-            tiles: slint::ModelRc::new(slint::VecModel::from(tiles)),
+            tiles: self.tiles.model(i, tiles),
         })
     }
 
@@ -693,6 +696,7 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>,
             focused,
         }),
         refresh_waits: Cell::new(false),
+        tiles: Default::default(),
     });
     TILES_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
     ui.set_tile_rows(slint::ModelRc::from(model));

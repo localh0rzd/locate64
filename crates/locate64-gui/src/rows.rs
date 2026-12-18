@@ -1,6 +1,8 @@
 //! Keeps a Slint list model in step with new rows by changing it in place, so
 //! that widgets made from unchanged rows (a focused text field) survive.
 
+use std::rc::Rc;
+
 use slint::{Model, ModelRc, SharedString, VecModel};
 
 /// Makes `model` hold `rows`: rewrites only the rows that differ, then adds
@@ -94,6 +96,43 @@ pub fn sync_model_keeping<T: Clone + PartialEq + 'static>(
     }
     sync_rows(model, rows);
     current.clone()
+}
+
+/// The nested list models of an outer model's rows, one per row, kept across calls: a row whose
+/// nested list changes gets the same model back, changed in place, so Slint keeps the widgets made
+/// from it (a tile's `TouchArea` remembers the first click of a double-click). A new model in the
+/// row would make them anew.
+pub struct NestedModels<T> {
+    models: std::cell::RefCell<std::collections::HashMap<usize, Rc<VecModel<T>>>>,
+}
+
+/// Rows kept before the models are dropped and made anew (only rows scrolled past are lost).
+const NESTED_MODELS_KEPT: usize = 512;
+
+impl<T: Clone + PartialEq + 'static> NestedModels<T> {
+    pub fn new() -> Self {
+        NestedModels {
+            models: Default::default(),
+        }
+    }
+
+    /// The model of row `row`, now holding `items`.
+    pub fn model(&self, row: usize, items: Vec<T>) -> ModelRc<T> {
+        let mut models = self.models.borrow_mut();
+        if models.len() >= NESTED_MODELS_KEPT && !models.contains_key(&row) {
+            models.clear();
+        }
+        let model = models.entry(row).or_insert_with(|| Rc::new(VecModel::default())).clone();
+        drop(models);
+        sync_rows(&model, items);
+        ModelRc::from(model)
+    }
+}
+
+impl<T: Clone + PartialEq + 'static> Default for NestedModels<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// `new`, or `current` when both list the same strings: a nested model is compared by identity,

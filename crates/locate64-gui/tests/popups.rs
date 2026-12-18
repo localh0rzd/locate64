@@ -4807,6 +4807,86 @@ mod double_click {
         opened.borrow().clone()
     }
 
+    /// The Thumbnails grid: the first click selects a tile, so the host rewrites its grid row.
+    /// `keep_models`: the row gets its tile list back changed in place ([`rows::NestedModels`],
+    /// as `present.rs` does), or a new list (as it did, which made the tiles anew).
+    fn tile_double_clicks(keep_models: bool) -> (usize, Vec<String>) {
+        use slint::Model;
+        use ui::{TileData, TileRowData, ViewKind};
+        let ui = main_window();
+        ui.set_show_start(false);
+        ui.set_view_mode(ViewKind::Thumbnails);
+        ui.set_tile_size(180.0);
+        ui.set_tile_row_height(230.0);
+        const COLUMNS: usize = 6;
+        let tiles_of = |row: usize, selected: &str| -> Vec<TileData> {
+            (0..COLUMNS)
+                .map(|c| {
+                    let path = format!("/p/IMG_{}.jpg", row * COLUMNS + c);
+                    TileData {
+                        name: SharedString::from(path.clone()),
+                        selected: path == selected,
+                        source_id: SharedString::from("s"),
+                        published_path: SharedString::from(path),
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        };
+        let nested = Rc::new(rows::NestedModels::<TileData>::new());
+        let row_of = {
+            let nested = nested.clone();
+            move |row: usize, selected: &str| -> TileRowData {
+                let tiles = tiles_of(row, selected);
+                TileRowData {
+                    tiles: if keep_models {
+                        nested.model(row, tiles)
+                    } else {
+                        ModelRc::new(VecModel::from(tiles))
+                    },
+                }
+            }
+        };
+        let grid = Rc::new(VecModel::from((0..5).map(|r| row_of(r, "")).collect::<Vec<_>>()));
+        ui.set_tile_rows(ModelRc::from(grid.clone()));
+        draw();
+        let clicked = Rc::new(RefCell::new(0usize));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        ui.on_row_double_clicked(move |_, path| sink.borrow_mut().push(path.to_string()));
+        {
+            let (grid, clicked) = (grid.clone(), clicked.clone());
+            ui.on_row_clicked(move |_, path, _, _| {
+                *clicked.borrow_mut() += 1;
+                for r in 0..grid.row_count() {
+                    grid.set_row_data(r, row_of(r, &path));
+                }
+            });
+        }
+        let (x, y) = (400.0, 300.0);
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        press(&ui, x, y);
+        draw();
+        release(&ui, x, y);
+        draw();
+        advance(80);
+        press(&ui, x, y);
+        draw();
+        release(&ui, x, y);
+        draw();
+        let clicks = *clicked.borrow();
+        (clicks, opened.borrow().clone())
+    }
+
+    #[test]
+    fn a_double_click_on_a_tile_opens_it() {
+        let (clicks, opened) = tile_double_clicks(true);
+        assert!(clicks > 0, "the point is on a tile");
+        assert_eq!(opened.len(), 1, "the first click selects the tile");
+    }
+
     #[test]
     fn a_double_click_on_a_row_opens_it() {
         assert_eq!(double_clicks(false).len(), 1, "plain rows");

@@ -7,6 +7,12 @@
 
 import { Pal } from "pal.slint";
 
+// How wide the vertical bar is: it lies over the content's right edge, so a
+// view that must not run under it leaves this much room.
+export global ScrollBarSize {
+    out property <length> thickness: 14px;
+}
+
 component ScrollBar inherits Rectangle {
     in-out property <bool> horizontal;
     in-out property <length> maximum;
@@ -128,7 +134,7 @@ export component ScrollView {
 
     vertical-bar := ScrollBar {
         enabled: root.enabled;
-        width: 14px;
+        width: ScrollBarSize.thickness;
         x: flickable.width + flickable.x - self.width;
         y: flickable.y;
         height: horizontal-bar.visible ? parent.height - horizontal-bar.height : parent.height;
@@ -141,7 +147,7 @@ export component ScrollView {
 
     horizontal-bar := ScrollBar {
         enabled: root.enabled;
-        height: 14px;
+        height: ScrollBarSize.thickness;
         y: flickable.height + flickable.y - self.height;
         x: flickable.x;
         width: vertical-bar.visible ? parent.width - vertical-bar.width : parent.width;

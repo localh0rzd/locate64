@@ -2,7 +2,7 @@ import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
 import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton, MoreButton } from "widgets.slint";
 import { LineEdit, Palette, CheckBox, Button, Slider } from "std-widgets.slint";
-import { ListView, ScrollView } from "scroll.slint";
+import { ListView, ScrollView, ScrollBarSize } from "scroll.slint";
 export { SettingsWindow, AddServerDialog, SignInLinkDialog, SessionsDialog, CredLineData, CredKind, CredAct, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
 export struct SegmentData {
@@ -697,7 +697,9 @@ export component MainWindow inherits Window {
     in property <bool> show-thumb-slider;
     /// The width the grid has; the host cuts the Hits into rows from it.
     /// Starts as the focus area's; the grid's ListView then sets it to its
-    /// own visible width (without its scrollbar), so tiles never clip.
+    /// own visible width less the room of its scrollbar, so tiles never run
+    /// under the bar. The room is kept also while there is no bar (as the web
+    /// page's stable gutter): else the bar showing would change the columns.
     in-out property <length> tiles-width: fs.width;
     /// The grid's scroll position and visible height: the host asks for the thumbnails of the tiles in view.
     in-out property <length> tiles-content-y;
@@ -1756,12 +1758,12 @@ export component MainWindow inherits Window {
                         // (A two-way binding to a root property kept an offset the new rows
                         // no longer reach, after the grid shrank or was recreated.)
                         init => {
-                            root.tiles-width = self.visible-width;
+                            root.tiles-width = self.visible-width - ScrollBarSize.thickness;
                             root.tiles-visible-height = self.visible-height;
                             root.tiles-content-y = self.content-y;
                             root.tiles-scrolled();
                         }
-                        changed visible-width => { root.tiles-width = self.visible-width; }
+                        changed visible-width => { root.tiles-width = self.visible-width - ScrollBarSize.thickness; }
                         changed content-y => {
                             root.tiles-content-y = self.content-y;
                             root.tiles-scrolled();
