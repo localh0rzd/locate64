@@ -896,7 +896,12 @@ export component MainWindow inherits Window {
     public function focus-area(area: FocusArea) {
         if area == FocusArea.query { input.focus(); } else if area == FocusArea.results { fs.focus(); } else { side-fs.focus(); }
     }
-    public function show-context() { root.ctx-shown = true; ctx.show({ x: root.ctx-x, y: root.ctx-y }); }
+    // `ctx-x`/`ctx-y` are window coordinates, as a row's `absolute-position` and the OS file menu
+    // take them; `show` wants them relative to the area, which starts below a menu bar Slint draws.
+    public function show-context() {
+        root.ctx-shown = true;
+        ctx.show({ x: root.ctx-x - ctx.absolute-position.x, y: root.ctx-y - ctx.absolute-position.y });
+    }
     // The open menu holds a copy of its items: when they change under it (the Explorer menu
     // item enabled after its path check), they show at the next open. Showing it again from here
     // would bring back a menu closed by Esc or a click outside, which the window cannot see.

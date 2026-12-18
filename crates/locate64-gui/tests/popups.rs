@@ -15,10 +15,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use ui::{ActionData, MainWindow};
 
-/// The height of the MenuBar, drawn inside the window: popup coordinates (`ctx-y`) are relative to
-/// the content below it, pointer events to the window.
-const MENU_BAR_HEIGHT: f32 = 44.0;
-
 struct Headless;
 
 impl Platform for Headless {
@@ -155,7 +151,7 @@ mod context_menu {
         let at = scan(&ui, 100..320, 100..300, (6, 4), |ui, (x, y)| {
             menu(ui, &["Open", "Copy path"]);
             chosen.borrow_mut().clear();
-            click(ui, x, y + MENU_BAR_HEIGHT);
+            click(ui, x, y);
             chosen.borrow().as_slice() == [n]
         })
         .expect("an item is found");
@@ -164,11 +160,90 @@ mod context_menu {
 
     fn click_item(ui: &MainWindow, n: i32, x: f32) {
         let (dx, dy) = item_offset(n);
-        click(ui, x + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        click(ui, x + dx, 100.0 + dy);
     }
 
     fn click_second(ui: &MainWindow) {
         click_item(ui, 1, 100.0);
+    }
+
+    fn draw_1200() {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let size = window.size();
+        let mut buf = vec![Rgb565Pixel(0); (size.width * size.height) as usize];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, size.width as usize);
+        });
+    }
+
+    /// Right-clicks the list at window point `(x, y)` with the list scrolled down by `scrolled`
+    /// rows, opens the menu where `row-context` says (as `main.rs` does), and reports which item a
+    /// click just below and right of the pointer picks.
+    fn right_click_then_first_item(scrolled: f32, (x, y): (f32, f32)) -> (Vec<i32>, (f32, f32)) {
+        let ui = main_window();
+        ui.set_show_start(false);
+        let model = VecModel::from(
+            (0..300)
+                .map(|i| ui::RowData {
+                    name: SharedString::from(format!("IMG_{i}.jpg")),
+                    source_id: SharedString::from("s"),
+                    published_path: SharedString::from(format!("/p/IMG_{i}.jpg")),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        );
+        ui.set_rows(ModelRc::new(model));
+        draw_1200();
+        ui.set_list_content_y(-(scrolled * 22.0));
+        draw_1200();
+        let anchor = Rc::new(RefCell::new(None));
+        let sink = anchor.clone();
+        ui.on_row_context(move |_, _, ax, ay, _| *sink.borrow_mut() = Some((ax, ay)));
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        pointer(
+            &ui,
+            |position| WindowEvent::PointerPressed {
+                position,
+                button: slint::platform::PointerEventButton::Right,
+            },
+            x,
+            y,
+        );
+        pointer(
+            &ui,
+            |position| WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Right,
+            },
+            x,
+            y,
+        );
+        let (ax, ay) = anchor.borrow().expect("the row reports a right-click");
+        ui.set_context_actions(ModelRc::new(VecModel::from(vec![action("Open"), action("Copy path")])));
+        ui.set_ctx_x(ax);
+        ui.set_ctx_y(ay);
+        ui.invoke_show_context();
+        // The menu's corner is at the pointer: just below and right of it is its first item (the
+        // menu's padding, then 28px items). A fixed point, not `item_offset`, which would follow the
+        // menu wherever it opened.
+        click(&ui, x + 20.0, y + 16.0);
+        let got = chosen.borrow().clone();
+        (got, (ax, ay))
+    }
+
+    /// The menu opens at the pointer, wherever the list is scrolled.
+    #[test]
+    fn a_right_click_opens_the_menu_at_the_pointer() {
+        for scrolled in [0.0, 100.0] {
+            let (chosen, anchor) = right_click_then_first_item(scrolled, (500.0, 400.0));
+            assert_eq!(chosen, vec![0], "scrolled {scrolled} rows: the anchor was {anchor:?}");
+        }
     }
 
     #[test]
@@ -282,7 +357,7 @@ mod context_menu {
         menu(&ui, &["Open", "Checking"]);
         key(&ui, Key::Escape);
         items_change_under(&ui);
-        click(&ui, 100.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        click(&ui, 100.0 + dx, 100.0 + dy);
         assert!(chosen.borrow().is_empty(), "the menu did not come back");
     }
 
@@ -296,7 +371,7 @@ mod context_menu {
         menu(&ui, &["Open", "Checking"]);
         click(&ui, 5.0, 700.0);
         items_change_under(&ui);
-        click(&ui, 100.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        click(&ui, 100.0 + dx, 100.0 + dy);
         assert!(chosen.borrow().is_empty(), "the menu did not come back");
     }
 
@@ -402,7 +477,7 @@ mod context_menu {
         click_second(&ui);
         advance(2);
         // The new menu (x 600, y 100) is up: the trailing close did not take it down.
-        click(&ui, 600.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        click(&ui, 600.0 + dx, 100.0 + dy);
         assert_eq!(*chosen.borrow(), vec![1, 1]);
     }
 
@@ -1264,7 +1339,7 @@ mod across_renders {
         survives_renders(
             &ui,
             &|| ui.invoke_show_context(),
-            (150.0, 146.0 + MENU_BAR_HEIGHT),
+            (150.0, 146.0),
             &|| seen.borrow().len(),
             &|| seen.borrow_mut().clear(),
         );
