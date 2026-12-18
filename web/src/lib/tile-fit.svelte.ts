@@ -1,6 +1,6 @@
-// The Thumbnails grid on a phone: the tiles always fill the row, and the slider
-// only offers the sizes that change how many tiles a row holds. A size between
-// two of those would only leave unused room at the right of every row.
+// The Thumbnails grid: the tiles always fill the row, so a size between two that
+// change how many tiles a row holds would only leave unused room at the right of
+// every row. On a phone the slider offers only those sizes.
 
 /** The model's bounds of the thumbnail size (`MIN_THUMBNAIL_SIZE`, `MAX_THUMBNAIL_SIZE` in locate64-core). */
 export const THUMB_MIN = 48;

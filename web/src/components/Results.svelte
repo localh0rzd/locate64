@@ -57,7 +57,7 @@
 
   const thumbs = $derived(view.view_mode === "thumbnails");
   // A tile: the square picture plus room for two lines of name below it (12px font on 16px lines), inside 6px padding.
-  // The kept size says how many tiles a row holds; on a phone they then grow to fill it, no room left unused at the right.
+  // The kept size says how many tiles a row holds; they then grow to fill it, no room left unused at the right.
   const keptSize = $derived(view.thumbnail_size ?? 128);
   // (and never a row taller than the results, on a phone on its side)
   const perRow = $derived(!thumbs ? 1 : view.phone ? phoneColumns(viewportW, viewportH || Infinity, keptSize) : tilesPerRow(viewportW, keptSize));
@@ -66,7 +66,7 @@
     resultsBox.width = viewportW;
     resultsBox.height = viewportH;
   });
-  const thumbSize = $derived(thumbs && view.phone ? filledSize(viewportW, perRow) : keptSize);
+  const thumbSize = $derived(thumbs ? filledSize(viewportW, perRow) : keptSize);
   const cellW = $derived(thumbSize + CELL_EXTRA);
   const cellH = $derived(thumbSize + 6 + 4 + 32 + 6);
   const twoLine = $derived(view.phone && view.view_mode === "list");

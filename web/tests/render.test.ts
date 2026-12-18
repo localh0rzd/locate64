@@ -342,6 +342,28 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await waitFor(() => expect(requests.some((r) => r.url.includes("/thumbnail?") && r.url.includes("size=256"))).toBe(true));
   });
 
+  it("grows the tiles to fill the row at every slider size, no room left unused at the right", async () => {
+    const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1000);
+    try {
+      const { runTimers } = await open();
+      await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+      await runTimers();
+      await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+      await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+      const slider = screen.getByRole("slider") as HTMLInputElement;
+      for (const size of ["48", "100", "150", "200", "320"]) {
+        await fireEvent.change(slider, { target: { value: size } });
+        await waitFor(() => expect(document.querySelector(".thumb")).not.toBeNull());
+        const perRow = Number(document.querySelector<HTMLElement>(".window.grid")!.style.gridTemplateColumns.match(/^repeat\((\d+), /)![1]);
+        const cell = parseInt(document.querySelector<HTMLElement>(".thumb")!.style.width);
+        expect(1000 - perRow * cell, `size ${size}: ${perRow} tiles of ${cell}px`).toBeGreaterThanOrEqual(0);
+        expect(1000 - perRow * cell, `size ${size}: ${perRow} tiles of ${cell}px`).toBeLessThan(perRow);
+      }
+    } finally {
+      width.mockRestore();
+    }
+  });
+
   it("shows a tile's placeholder until its thumbnail loads, and the whole name as its tooltip", async () => {
     const { runTimers } = await open();
     await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
