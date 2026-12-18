@@ -1309,10 +1309,6 @@ export component MainWindow inherits Window {
                 changed has-focus => { if self.has-focus { root.moved(FocusArea.sidebar); } }
                 Rectangle { background: Pal.panel2; }
                 Rectangle { x: parent.width - 1px; width: 1px; background: Pal.border; }
-                Rectangle {
-                    border-width: side-fs.has-focus ? 2px : 0px;
-                    border-color: Pal.accent;
-                }
                 Flickable {
                     width: parent.width - 1px;
                     height: parent.height;
@@ -1993,12 +1989,6 @@ export component MainWindow inherits Window {
                         primary: true;
                         text: root.new-above-text;
                         clicked => { root.new-above-clicked(); }
-                    }
-                    // The focus ring, drawn over the rows; it takes no mouse input.
-                    Rectangle {
-                        z: 20;
-                        border-width: fs.has-focus ? 2px : 0px;
-                        border-color: Pal.accent;
                     }
                 }
             }
