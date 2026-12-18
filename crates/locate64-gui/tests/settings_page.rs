@@ -182,16 +182,24 @@ mod lines {
             assert!(shown.contains(&(AdminKind::GlobalHeader, server.into())));
         }
         assert!(shown.iter().all(|(k, _)| *k != AdminKind::History));
+        // the Server-wide Public URL is of Server administration, as on the web
+        assert!(shown.iter().all(|(k, _)| *k != AdminKind::PublicUrl));
     }
 
     #[test]
-    fn the_update_history_is_in_the_category_of_its_server() {
+    fn the_public_url_and_update_history_are_in_the_category_of_their_server() {
         let mut w = two_servers();
         w.send(Ev::ServerCategoryChosen {
             server: OTHER.into(),
         });
         let shown = page(&w);
-        assert_eq!(shown, [(AdminKind::History, OTHER.to_string())]);
+        assert_eq!(
+            shown,
+            [
+                (AdminKind::PublicUrl, OTHER.to_string()),
+                (AdminKind::History, OTHER.to_string())
+            ]
+        );
         w.send(Ev::CategoryChosen(Cat::General));
         assert!(page(&w).is_empty());
         assert!(server_section_shown_for(&w, OTHER).is_empty());

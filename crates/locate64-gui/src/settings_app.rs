@@ -1893,6 +1893,11 @@ fn render_page(open: &Open, view: &model::ViewState) {
     ui.set_show_databases(page::shows(view, Sec::Databases));
     ui.set_show_schedule(page::shows(view, Sec::Schedule));
     ui.set_show_servers(page::shows(view, Sec::Servers));
+    ui.set_admin_heading(if page::shows(view, Sec::ServerDatabases) {
+        "Server Databases".into()
+    } else {
+        Default::default()
+    });
     ui.set_show_appearance(page::shows(view, Sec::Appearance));
     ui.set_show_history(page::shows(view, Sec::History));
 }

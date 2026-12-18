@@ -691,7 +691,7 @@ component PublicUrlView inherits VerticalLayout {
     in property <bool> editable: true;
     callback accepted(string);
     spacing: Spacing.xs;
-    SubHeader { text: "Public URL"; }
+    SectionHeader { text: "Public URL"; }
     SettingsRow {
         title: "Address of this Server";
         description: root.hint;
@@ -1650,6 +1650,9 @@ export component SettingsWindow inherits Window {
 
     in property <[SettingsLine]> lines;
     in property <[AdminLineData]> admin-lines;
+    // The heading over the Server administration lines: "Server Databases" on Indexed folders,
+    // none on a Server's page.
+    in property <string> admin-heading;
     in property <[UserLineData]> user-lines;
     in property <[AccessLineData]> access-lines;
     in property <[SyncLineData]> sync-lines;
@@ -2435,13 +2438,195 @@ export component SettingsWindow inherits Window {
                     }
                 }
             }
+            if root.user-lines.length > 0 : VerticalLayout {
+                spacing: 0px;
+                SectionHeader { text: "Users"; }
+                // The lines of the forms and of the question are shown as dialogs and draw nothing:
+                // the gap between lines is a padding, so they draw no gap either.
+                for line[i] in root.user-lines : VerticalLayout {
+                    padding-top: line.kind == UserKind.server || line.kind == UserKind.user ? Spacing.s : 0px;
+                    spacing: Spacing.xs;
+                    if line.kind == UserKind.server : VerticalLayout {
+                        spacing: Spacing.xs;
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
+                            RowButton { text: "Refresh"; enabled: !line.busy; clicked => { root.user-press(i, UserAct.refresh); } }
+                            FocusButton { min-width: RowControl.button; text: "Add User\u{2026}"; focus-key: "users:" + i; clicked => { root.user-press(i, UserAct.open-add); } }
+                        }
+                        if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                    }
+                    if line.kind == UserKind.user : ListRow {
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; overflow: elide; }
+                            if line.is-admin : Badge { text: "Admin"; }
+                            if line.disabled : Badge { text: "Disabled"; warn: true; }
+                            Rectangle { horizontal-stretch: 1; }
+                            MoreSlot {
+                                MoreButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    focus-key: "users:" + i;
+                                    about: line.text;
+                                    clicked => { user-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
+                                }
+                                user-menu := ContextMenuArea {
+                                    enabled: false;
+                                    Menu {
+                                        MenuItem { title: "Reset password"; enabled: line.can-reset; activated => { root.user-press(i, UserAct.open-reset); } }
+                                        if line.show-disable : MenuItem {
+                                            title: line.disabled ? "Enable" : "Disable";
+                                            enabled: line.can-disable;
+                                            activated => { root.user-toggled(i, !line.disabled); }
+                                        }
+                                        MenuItem { title: "Sessions and tokens\u{2026}"; activated => { root.user-press(i, UserAct.open-credentials); } }
+                                        if line.show-delete : MenuItem { title: "Delete\u{2026}"; enabled: line.can-delete; activated => { root.user-press(i, UserAct.delete); } }
+                                    }
+                                }
+                            }
+                        }
+                        if line.reason != "" : Text { text: line.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                    }
+                }
+            }
+            if root.access-lines.length > 0 : VerticalLayout {
+                spacing: Spacing.s;
+                SectionHeader { text: "Access rules"; }
+                for line[i] in root.access-lines : VerticalLayout {
+                    spacing: Spacing.xs;
+                    if line.kind == AccessKind.server : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; }
+                    if line.kind == AccessKind.user-choice : LabelledCombo {
+                        label: "User";
+                        choices: line.choices;
+                        value: line.choice;
+                        selected(c) => { root.access-selected(i, c); }
+                    }
+                    if line.kind == AccessKind.database-filter : LabelledCombo {
+                        label: "Database";
+                        choices: line.choices;
+                        value: line.choice;
+                        selected(c) => { root.access-selected(i, c); }
+                    }
+                    if line.kind == AccessKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                    if line.kind == AccessKind.managed : Text { text: line.text; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                    if line.kind == AccessKind.explain : Text { text: line.text; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                    if line.kind == AccessKind.rule : ListRow {
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            Text { text: line.text; font-weight: line.editing ? Type.strong-weight : 400; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            RowButton { text: "Edit"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.edit); } }
+                            MoreSlot {
+                                MoreButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    focus-key: "access:" + i;
+                                    about: line.text;
+                                    clicked => { rule-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
+                                }
+                                rule-menu := ContextMenuArea {
+                                    enabled: false;
+                                    Menu {
+                                        MenuItem { title: "Delete"; enabled: line.enabled; activated => { root.access-press(i, AccessAct.delete); } }
+                                    }
+                                }
+                            }
+                        }
+                        if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                    }
+                    if line.kind == AccessKind.form-header : Text { text: line.saves ? "Edit the rule" : "Add a rule"; font-weight: Type.strong-weight; }
+                    if line.kind == AccessKind.form-database : LabelledCombo {
+                        label: "Database";
+                        combo-enabled: line.enabled;
+                        choices: line.choices;
+                        value: line.choice;
+                        selected(c) => { root.access-selected(i, c); }
+                    }
+                    if line.kind == AccessKind.form-path : HorizontalLayout {
+                        spacing: Spacing.m;
+                        Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { enabled: line.enabled; placeholder-text: "empty: the whole Database"; value: line.text; edited(t) => { root.access-edited(i, t); } }
+                        RowButton { text: "Folder\u{2026}"; enabled: line.can-browse && !line.picker-open; clicked => { root.access-press(i, AccessAct.browse); } }
+                    }
+                    if line.kind == AccessKind.form-effect : LabelledCombo {
+                        label: "Effect";
+                        combo-enabled: line.enabled;
+                        choices: line.choices;
+                        value: line.choice;
+                        selected(c) => { root.access-selected(i, c); }
+                    }
+                    if line.kind == AccessKind.form-permission : LabelledCombo {
+                        label: "Permission";
+                        combo-enabled: line.enabled;
+                        choices: line.choices;
+                        value: line.choice;
+                        selected(c) => { root.access-selected(i, c); }
+                    }
+                    if line.kind == AccessKind.form-tools : HorizontalLayout {
+                        spacing: Spacing.s;
+                        Button { text: line.saves ? "Save rule" : "Add rule"; enabled: line.enabled; primary: true; clicked => { root.access-press(i, AccessAct.submit); } }
+                        if line.saves : Button { text: "Cancel"; clicked => { root.access-press(i, AccessAct.cancel-edit); } }
+                    }
+                    if line.kind == AccessKind.picker-header : HorizontalLayout {
+                        spacing: Spacing.s;
+                        Text { text: line.database + ": " + line.text; font-weight: Type.strong-weight; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
+                        Button { text: "Use this folder"; primary: true; clicked => { root.access-press(i, AccessAct.use); } }
+                        MoreSlot {
+                            MoreButton {
+                                width: parent.width;
+                                height: parent.height;
+                                about: line.text;
+                                clicked => { picker-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
+                            }
+                            picker-menu := ContextMenuArea {
+                                enabled: false;
+                                Menu {
+                                    MenuItem { title: "Up"; enabled: line.can-go-up; activated => { root.access-press(i, AccessAct.up); } }
+                                    MenuItem { title: "Close"; activated => { root.access-press(i, AccessAct.close); } }
+                                }
+                            }
+                        }
+
+                    }
+                    if line.kind == AccessKind.picker-child : HorizontalLayout {
+                        spacing: Spacing.s;
+                        padding-left: Spacing.m;
+                        Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        Button { text: "Open"; clicked => { root.access-press(i, AccessAct.enter); } }
+                    }
+                    if line.kind == AccessKind.picker-note : VerticalLayout {
+                        padding-left: Spacing.m;
+                        if line.text != "" : Text { text: line.text; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                        if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                    }
+                    if line.kind == AccessKind.preview-tools : HorizontalLayout {
+                        spacing: Spacing.s;
+                        Button { text: "Preview"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.preview); } }
+                        if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
+                    }
+                    if line.kind == AccessKind.preview-database : Text { text: line.text; font-weight: Type.strong-weight; wrap: word-wrap; }
+                    if line.kind == AccessKind.preview-node : HorizontalLayout {
+                        spacing: Spacing.s;
+                        padding-left: Spacing.m + line.depth * Spacing.m;
+                        Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
+                        Text { text: line.status; font-size: Type.caption; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; overflow: elide; if line.status != "" : Tooltip { text: @markdown("\{line.status}"); } }
+                    }
+                }
+            }
+
             if root.admin-lines.length > 0 : VerticalLayout {
                 spacing: 0px;
-                SectionHeader { text: "Server administration"; }
+                // Indexed folders: "Server Databases"; a Server's page has none, its Public URL
+                // and Update history head themselves (after Users and Access rules, as on the web)
+                if root.admin-heading != "" : SectionHeader { text: root.admin-heading; }
                 // A line that only asks (delete-confirm) is shown as a dialog and draws nothing:
                 // the gap between lines is a padding, so it draws no gap either.
                 for line[i] in root.admin-lines : VerticalLayout {
-                    padding-top: line.kind == AdminKind.delete-confirm || (line.kind == AdminKind.new-database && i > 0 && root.admin-lines[i - 1].kind == AdminKind.update) ? 0px : Spacing.s;
+                    // the Update history after a Public URL is a section of its own: the page's gap
+                    padding-top: line.kind == AdminKind.delete-confirm || (line.kind == AdminKind.new-database && i > 0 && root.admin-lines[i - 1].kind == AdminKind.update) ? 0px
+                        : line.kind == AdminKind.history && i > 0 && root.admin-lines[i - 1].kind != AdminKind.history ? Spacing.l : Spacing.s;
                     spacing: Spacing.xs;
                     if line.kind == AdminKind.server : VerticalLayout {
                         spacing: Spacing.xs;
@@ -2491,19 +2676,16 @@ export component SettingsWindow inherits Window {
                         preset => { root.admin-press(i, AdminAct.preset, ""); }
                         update-all => { root.admin-press(i, AdminAct.update-all, ""); }
                     }
-                    // the Server-wide Public URL comes first; the Databases heading follows it
-                    if line.kind == AdminKind.public-url : VerticalLayout {
-                        spacing: Spacing.xs;
-                        PublicUrlView {
-                            value: line.text;
-                            hint: line.note;
-                            reason: line.reason;
-                            error: line.error;
-                            editable: line.enabled;
-                            accepted(t) => { root.admin-press(i, AdminAct.add, t); }
-                        }
-                        SubHeader { text: "Databases"; }
+                    if line.kind == AdminKind.public-url : PublicUrlView {
+                        value: line.text;
+                        hint: line.note;
+                        reason: line.reason;
+                        error: line.error;
+                        editable: line.enabled;
+                        accepted(t) => { root.admin-press(i, AdminAct.add, t); }
                     }
+                    // the first Update history of a Server's page heads the rest
+                    if line.kind == AdminKind.history && (i == 0 || root.admin-lines[i - 1].kind != AdminKind.history) : SectionHeader { text: "Update history"; }
                     if line.kind == AdminKind.database : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;
@@ -2700,184 +2882,6 @@ export component SettingsWindow inherits Window {
                     }
                 }
             }
-            if root.user-lines.length > 0 : VerticalLayout {
-                spacing: 0px;
-                SectionHeader { text: "Users"; }
-                // The lines of the forms and of the question are shown as dialogs and draw nothing:
-                // the gap between lines is a padding, so they draw no gap either.
-                for line[i] in root.user-lines : VerticalLayout {
-                    padding-top: line.kind == UserKind.server || line.kind == UserKind.user ? Spacing.s : 0px;
-                    spacing: Spacing.xs;
-                    if line.kind == UserKind.server : VerticalLayout {
-                        spacing: Spacing.xs;
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                            if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                            RowButton { text: "Refresh"; enabled: !line.busy; clicked => { root.user-press(i, UserAct.refresh); } }
-                            FocusButton { min-width: RowControl.button; text: "Add User\u{2026}"; focus-key: "users:" + i; clicked => { root.user-press(i, UserAct.open-add); } }
-                        }
-                        if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
-                    }
-                    if line.kind == UserKind.user : ListRow {
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; overflow: elide; }
-                            if line.is-admin : Badge { text: "Admin"; }
-                            if line.disabled : Badge { text: "Disabled"; warn: true; }
-                            Rectangle { horizontal-stretch: 1; }
-                            MoreSlot {
-                                MoreButton {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    focus-key: "users:" + i;
-                                    about: line.text;
-                                    clicked => { user-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
-                                }
-                                user-menu := ContextMenuArea {
-                                    enabled: false;
-                                    Menu {
-                                        MenuItem { title: "Reset password"; enabled: line.can-reset; activated => { root.user-press(i, UserAct.open-reset); } }
-                                        if line.show-disable : MenuItem {
-                                            title: line.disabled ? "Enable" : "Disable";
-                                            enabled: line.can-disable;
-                                            activated => { root.user-toggled(i, !line.disabled); }
-                                        }
-                                        MenuItem { title: "Sessions and tokens\u{2026}"; activated => { root.user-press(i, UserAct.open-credentials); } }
-                                        if line.show-delete : MenuItem { title: "Delete\u{2026}"; enabled: line.can-delete; activated => { root.user-press(i, UserAct.delete); } }
-                                    }
-                                }
-                            }
-                        }
-                        if line.reason != "" : Text { text: line.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-                    }
-                }
-            }
-            if root.access-lines.length > 0 : VerticalLayout {
-                spacing: Spacing.s;
-                SectionHeader { text: "Access rules"; }
-                for line[i] in root.access-lines : VerticalLayout {
-                    spacing: Spacing.xs;
-                    if line.kind == AccessKind.server : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; }
-                    if line.kind == AccessKind.user-choice : LabelledCombo {
-                        label: "User";
-                        choices: line.choices;
-                        value: line.choice;
-                        selected(c) => { root.access-selected(i, c); }
-                    }
-                    if line.kind == AccessKind.database-filter : LabelledCombo {
-                        label: "Database";
-                        choices: line.choices;
-                        value: line.choice;
-                        selected(c) => { root.access-selected(i, c); }
-                    }
-                    if line.kind == AccessKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
-                    if line.kind == AccessKind.managed : Text { text: line.text; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-                    if line.kind == AccessKind.explain : Text { text: line.text; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-                    if line.kind == AccessKind.rule : ListRow {
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            Text { text: line.text; font-weight: line.editing ? Type.strong-weight : 400; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                            RowButton { text: "Edit"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.edit); } }
-                            MoreSlot {
-                                MoreButton {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    focus-key: "access:" + i;
-                                    about: line.text;
-                                    clicked => { rule-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
-                                }
-                                rule-menu := ContextMenuArea {
-                                    enabled: false;
-                                    Menu {
-                                        MenuItem { title: "Delete"; enabled: line.enabled; activated => { root.access-press(i, AccessAct.delete); } }
-                                    }
-                                }
-                            }
-                        }
-                        if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-                    }
-                    if line.kind == AccessKind.form-header : Text { text: line.saves ? "Edit the rule" : "Add a rule"; font-weight: Type.strong-weight; }
-                    if line.kind == AccessKind.form-database : LabelledCombo {
-                        label: "Database";
-                        combo-enabled: line.enabled;
-                        choices: line.choices;
-                        value: line.choice;
-                        selected(c) => { root.access-selected(i, c); }
-                    }
-                    if line.kind == AccessKind.form-path : HorizontalLayout {
-                        spacing: Spacing.m;
-                        Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
-                        SyncedEdit { enabled: line.enabled; placeholder-text: "empty: the whole Database"; value: line.text; edited(t) => { root.access-edited(i, t); } }
-                        RowButton { text: "Folder\u{2026}"; enabled: line.can-browse && !line.picker-open; clicked => { root.access-press(i, AccessAct.browse); } }
-                    }
-                    if line.kind == AccessKind.form-effect : LabelledCombo {
-                        label: "Effect";
-                        combo-enabled: line.enabled;
-                        choices: line.choices;
-                        value: line.choice;
-                        selected(c) => { root.access-selected(i, c); }
-                    }
-                    if line.kind == AccessKind.form-permission : LabelledCombo {
-                        label: "Permission";
-                        combo-enabled: line.enabled;
-                        choices: line.choices;
-                        value: line.choice;
-                        selected(c) => { root.access-selected(i, c); }
-                    }
-                    if line.kind == AccessKind.form-tools : HorizontalLayout {
-                        spacing: Spacing.s;
-                        Button { text: line.saves ? "Save rule" : "Add rule"; enabled: line.enabled; primary: true; clicked => { root.access-press(i, AccessAct.submit); } }
-                        if line.saves : Button { text: "Cancel"; clicked => { root.access-press(i, AccessAct.cancel-edit); } }
-                    }
-                    if line.kind == AccessKind.picker-header : HorizontalLayout {
-                        spacing: Spacing.s;
-                        Text { text: line.database + ": " + line.text; font-weight: Type.strong-weight; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                        if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                        Button { text: "Use this folder"; primary: true; clicked => { root.access-press(i, AccessAct.use); } }
-                        MoreSlot {
-                            MoreButton {
-                                width: parent.width;
-                                height: parent.height;
-                                about: line.text;
-                                clicked => { picker-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
-                            }
-                            picker-menu := ContextMenuArea {
-                                enabled: false;
-                                Menu {
-                                    MenuItem { title: "Up"; enabled: line.can-go-up; activated => { root.access-press(i, AccessAct.up); } }
-                                    MenuItem { title: "Close"; activated => { root.access-press(i, AccessAct.close); } }
-                                }
-                            }
-                        }
-
-                    }
-                    if line.kind == AccessKind.picker-child : HorizontalLayout {
-                        spacing: Spacing.s;
-                        padding-left: Spacing.m;
-                        Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                        Button { text: "Open"; clicked => { root.access-press(i, AccessAct.enter); } }
-                    }
-                    if line.kind == AccessKind.picker-note : VerticalLayout {
-                        padding-left: Spacing.m;
-                        if line.text != "" : Text { text: line.text; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-                        if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
-                    }
-                    if line.kind == AccessKind.preview-tools : HorizontalLayout {
-                        spacing: Spacing.s;
-                        Button { text: "Preview"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.preview); } }
-                        if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                    }
-                    if line.kind == AccessKind.preview-database : Text { text: line.text; font-weight: Type.strong-weight; wrap: word-wrap; }
-                    if line.kind == AccessKind.preview-node : HorizontalLayout {
-                        spacing: Spacing.s;
-                        padding-left: Spacing.m + line.depth * Spacing.m;
-                        Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; if line.text != "" : Tooltip { text: @markdown("\{line.text}"); } }
-                        Text { text: line.status; font-size: Type.caption; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; overflow: elide; if line.status != "" : Tooltip { text: @markdown("\{line.status}"); } }
-                    }
-                }
-            }
-
             // TODO(fluent): the labels of the Appearance, History and Thumbnails parts
             if root.show-appearance : VerticalLayout {
                 spacing: Spacing.s;

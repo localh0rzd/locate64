@@ -60,12 +60,15 @@ pub fn server_section_shown(view: &ViewState, section: SettingsSection, server: 
             .is_none_or(|open| open == server)
 }
 
-/// A line of the Server administration list is on the open page: a
-/// Database's Update history is of Server administration, the rest
-/// (Databases, Global exclusions, Update, the form) of Indexed folders.
+/// A line of the Server administration list is on the open page: the Public
+/// URL and a Database's Update history are of its Server's category, as the
+/// web has them, the rest (Databases, Global exclusions, Update, the form) of
+/// Indexed folders.
 pub fn admin_line_shown(view: &ViewState, at: &AdminRef, line: &AdminLine) -> bool {
     match line.kind {
-        AdminKind::History => server_section_shown(view, SettingsSection::Admin, &at.server),
+        AdminKind::PublicUrl | AdminKind::History => {
+            server_section_shown(view, SettingsSection::Admin, &at.server)
+        }
         _ => shows(view, SettingsSection::ServerDatabases),
     }
 }
