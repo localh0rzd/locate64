@@ -158,19 +158,24 @@ const checks = {
     report(`${c.name}: phone second line carries the Folder size`, line.includes(c.size), line);
     await page.send("Emulation.setDeviceMetricsOverride", DESKTOP);
   },
+  // The page fetches the pictures itself and shows them as object URLs (`thumb-loader.ts`), so the size is in the requests, not in `src`.
   async thumbnails(page, c) {
     await page.goto(config.base);
     await page.waitFor("the Query field", `!!document.querySelector('input[aria-label="Search files…"]')`);
     await page.eval(`document.querySelector('input[aria-label="Search files…"]').focus()`);
     await page.type(c.name);
+    const before = page.requests.length;
+    const fetched = (size) => page.requests.slice(before).filter((r) => size.test(r.url) && r.status === 200).map((r) => r.url);
+    const small = /\/thumbnail\?path=.*&size=128$/;
+    const large = /\/thumbnail\?path=.*&size=(256|512)$/;
     await page.eval(`[...document.querySelectorAll('.segmented button')].find((b) => b.textContent === 'Thumbnails').click()`);
-    await page.waitFor("a thumbnail", `[...document.querySelectorAll('.thumb-image img')].some((i) => i.naturalWidth > 0)`);
-    const info = await page.eval(`(() => { const i = document.querySelector('.thumb-image img'); return { lazy: i.loading, src: i.src }; })()`);
-    report(`${c.name}: Thumbnails view loads lazy images from the thumbnail endpoint`, info.lazy === "lazy" && /\/thumbnail\?path=.*&size=128$/.test(info.src), info.src);
-    // the slider at its largest asks for a larger bucket
+    await page.waitFor("a thumbnail", `document.querySelector('.thumb-image.loaded img')?.naturalWidth > 0`);
+    const src = await page.eval(`document.querySelector('.thumb-image img').src`);
+    report(`${c.name}: Thumbnails view loads its images from the thumbnail endpoint`, src.startsWith("blob:") && fetched(small).length > 0 && fetched(large).length === 0, JSON.stringify(fetched(/\/thumbnail\?/)));
+    // the slider at its largest asks for a larger bucket and shows that picture
     await page.eval(`(() => { const r = document.querySelector('input[type=range]'); r.value = r.max; r.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-    await page.waitFor("a larger bucket", `[...document.querySelectorAll('.thumb-image img')].some((i) => /size=(256|512)$/.test(i.src))`);
-    report(`${c.name}: the slider changes the thumbnail bucket`, true);
+    await page.waitFor("another picture", `(() => { const i = document.querySelector('.thumb-image img'); return i?.src.startsWith('blob:') && i.src !== ${q(src)} && i.naturalWidth > 0; })()`);
+    report(`${c.name}: the slider changes the thumbnail bucket`, fetched(large).length > 0, JSON.stringify(fetched(large)));
   },
 };
 
