@@ -20,8 +20,10 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 toml = "1.2.3"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "macros", "sync", "time", "fs", "io-util", "process"] }
 sha2 = "0.11.3"
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+# Only for `prefer-post-quantum`; the code uses tokio-rustls's re-export.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "service", "http1", "http2"] }
 hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
 ring = "0.17"
@@ -35,6 +37,11 @@ tracing = "0.1.45"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+# aws-lc-sys ships no bindings for FreeBSD: generate them (needs libclang at
+# build time; see also .cargo/config.toml).
+[target.'cfg(target_os = "freebsd")'.dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["bindgen"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }

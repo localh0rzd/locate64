@@ -1,8 +1,9 @@
 //! A small HTTP(S) client for the Server's own requests to an OIDC provider.
 //!
-//! It uses rustls with the `ring` provider and bundled web PKI roots, so the
-//! static musl image needs neither OpenSSL nor a CA bundle. Every request is
-//! bounded in time and in response size, and redirects are never followed.
+//! It uses rustls with the `aws-lc-rs` provider (post-quantum key
+//! exchange preferred) and bundled web PKI roots, so the static musl image
+//! needs neither OpenSSL nor a CA bundle. Every request is bounded in time and
+//! in response size, and redirects are never followed.
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
@@ -13,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use url::Url;
 
 /// How long one request may take in all, connecting included.
@@ -56,13 +57,10 @@ impl Outbound {
                     .map_err(|e| format!("a certificate in {} is unusable: {e}", path.display()))?;
             }
         }
-        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
-        // crypto provider is chosen again.
-        #[allow(deprecated)]
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .expect("the ring provider supports the default protocol versions")
+            .expect("the aws-lc-rs provider supports the default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Outbound {

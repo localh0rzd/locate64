@@ -1,8 +1,9 @@
 //! A small HTTP(S) client for a Server's `/api/v1`, with certificate pinning.
 //!
-//! TLS is rustls with the `ring` provider and the bundled web PKI roots, so
-//! the static musl image needs neither OpenSSL nor a CA bundle. A Server
-//! with a self-signed certificate is trusted only by its pinned SHA-256
+//! TLS is rustls with the `aws-lc-rs` provider, which prefers the hybrid
+//! post-quantum key exchange X25519MLKEM768, and the bundled web PKI roots, so
+//! the static musl image needs neither OpenSSL nor a CA bundle. A Server with
+//! a self-signed certificate is trusted only by its pinned SHA-256
 //! fingerprint ([`Trust::Pinned`]); a certificate that is neither trusted
 //! nor pinned is reported with its fingerprint ([`ClientError::Untrusted`]) so
 //! that the caller can ask the user before pinning it.
@@ -85,16 +86,13 @@ fn failed(e: impl fmt::Display) -> ClientError {
     ClientError::Failed(e.to_string())
 }
 
-/// Installs ring as the process's default rustls crypto provider, once. HTTP
+/// Installs aws-lc-rs as the process's default rustls crypto provider, once. HTTP
 /// stacks that do not take a provider from us (a plain `reqwest` client) need
 /// one; a provider installed by someone else first is left alone.
 pub fn install_default_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
-        // crypto provider is chosen again.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let _ = provider.install_default();
     });
 }
@@ -500,10 +498,7 @@ impl Tls {
         trust: Trust,
         extra_roots: &[CertificateDer<'static>],
     ) -> Result<Tls, ClientError> {
-        // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
-        // crypto provider is chosen again.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -636,8 +631,7 @@ mod tests {
 
     /// Serves `HTTP 200` over TLS with the certificate of `pki`; returns the port.
     fn serve(rt: &tokio::runtime::Runtime, pki: &Pki) -> u16 {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -704,6 +698,24 @@ mod tests {
                 other.map(|_| ())
             ),
         }
+    }
+
+    #[test]
+    fn the_key_exchange_is_post_quantum() {
+        let rt = runtime();
+        let pki = pki();
+        let port = serve(&rt, &pki);
+        let tls = Tls::new_with_roots(Trust::System, std::slice::from_ref(&pki.ca)).unwrap();
+        let group = rt.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let name = ServerName::try_from("localhost").unwrap();
+            let stream = tls.connector.connect(name, tcp).await.unwrap();
+            let group = stream.get_ref().1.negotiated_key_exchange_group();
+            group.unwrap().name()
+        });
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
     }
 
     fn runtime() -> tokio::runtime::Runtime {

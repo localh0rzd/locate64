@@ -835,6 +835,10 @@ All lines are in the Server's log (Docker: `docker logs`).
 
 ## The self-signed certificate
 
+(Any HTTPS the Server serves itself, with this or your own certificate, uses the
+post-quantum key exchange X25519MLKEM768 with clients that support it and a
+classical one with the others. Behind a proxy that terminates TLS, the proxy decides.)
+
 Without `LOCATE64_TLS=off` (or `--insecure-http`) and without
 `LOCATE64_TLS_CERT` and `LOCATE64_TLS_KEY` (PEM files, set together), the
 Server serves HTTPS with a self-signed certificate for `localhost`,

@@ -1,3 +1,8 @@
 # Tests and benches for wasm32-wasip1 run under Node's WASI (Node 22+).
 [target.wasm32-wasip1]
 runner = "scripts/wasm-runner.mjs"
+
+# aws-lc-sys builds FreeBSD with CMake by default, which leaves out the assembly
+# when cross-compiling with zig, so linking fails. Use its cc builder instead.
+[env]
+AWS_LC_SYS_CMAKE_BUILDER_x86_64_unknown_freebsd = "0"

@@ -271,7 +271,8 @@ Agreed in design session, 2026-11-19. The GUI and the web app share one layout; 
 
 ### Bare metal
 
-- TLS is built in (rustls) and uses cert/key files.
+- TLS is built in (rustls with the `aws-lc-rs` provider) and uses cert/key files.
+- The key exchange is the hybrid post-quantum X25519MLKEM768 (TLS 1.3) whenever the other side supports it, else a classical one. Certificates and their signatures stay classical.
 - If no certificate is configured, the server generates a **self-signed certificate** on first run and prints its fingerprint. Native clients pin it on first use.
 - `--insecure-http` allows plain HTTP for LAN or proxy setups.
 - No built-in ACME.

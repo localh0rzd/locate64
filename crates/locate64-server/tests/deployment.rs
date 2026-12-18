@@ -187,6 +187,66 @@ async fn a_configured_certificate_is_used_and_a_client_trusting_it_connects_over
     assert!(cookie.contains("; Secure"), "{cookie}");
 }
 
+/// The key exchange the Server at `addr` agrees on with a client that offers `groups`.
+async fn key_exchange(
+    addr: std::net::SocketAddr,
+    cert: &Path,
+    groups: Vec<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup>,
+) -> tokio_rustls::rustls::NamedGroup {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(cert).unwrap())
+        .unwrap();
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = groups;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let group = tls.get_ref().1.negotiated_key_exchange_group();
+    group.unwrap().name()
+}
+
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_unless_the_client_cannot() {
+    use tokio_rustls::rustls::NamedGroup;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+    let (state, fixtures, certs) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (_, cert, key) = write_cert(certs.path());
+    let server = Server::start(ServerOptions {
+        tls: Tls::Files {
+            cert: cert.clone(),
+            key,
+        },
+        ..options(state.path(), fixtures.path())
+    })
+    .await
+    .unwrap();
+
+    // chosen even when the client lists the classical group first
+    assert_eq!(
+        key_exchange(server.addr(), &cert, vec![X25519, X25519MLKEM768]).await,
+        NamedGroup::X25519MLKEM768
+    );
+    // an older client still connects
+    assert_eq!(
+        key_exchange(server.addr(), &cert, vec![X25519]).await,
+        NamedGroup::X25519
+    );
+}
+
 #[tokio::test]
 async fn without_a_certificate_one_is_generated_logged_and_reused_after_a_restart() {
     let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

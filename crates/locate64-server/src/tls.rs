@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::{ServerConfig, crypto::ring};
+use tokio_rustls::rustls::{ServerConfig, crypto::aws_lc_rs};
 
 const GENERATED_CERT: &str = "tls-cert.pem";
 const GENERATED_KEY: &str = "tls-key.pem";
@@ -50,10 +50,7 @@ pub fn acceptor(tls: &Tls, data_dir: &Path) -> Result<Option<TlsAcceptor>, Start
         "TLS certificate SHA-256 fingerprint: {}",
         locate64_core::Fingerprint::of_der(&certs[0])
     );
-    // ring has no post-quantum key exchange (deprecated in rustls 0.23.48); kept until the
-    // crypto provider is chosen again.
-    #[allow(deprecated)]
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| fail(format!("TLS setup: {e}")))?
