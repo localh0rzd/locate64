@@ -506,6 +506,18 @@ mod update_controls {
     }
 
     #[test]
+    fn a_server_row_shows_the_phase_while_its_database_updates() {
+        let mut w = mixed();
+        let media = SourceId::new("media@srv");
+        w.send(Ev::UpdatePhaseReported {
+            source: media,
+            phase: UpdatePhase::Scanning,
+        });
+        let l = lines(&mut w);
+        assert_ne!(l[3].detail, "", "the Server row shows no update state");
+    }
+
+    #[test]
     fn a_queued_row_shows_queued_and_stops_at_once() {
         let mut w = mixed();
         let home = SourceId::new("home");

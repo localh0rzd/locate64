@@ -1855,6 +1855,10 @@ fn database_outcome(
                         state: ServerUpdateState::from_wire(d["update_state"].as_str()?)?,
                         last_updated: d["last_updated"].as_u64(),
                         entries: d["entries"].as_u64().unwrap_or(0),
+                        progress: crate::update_host::progress_report(
+                            &d["update_progress"],
+                            std::time::SystemTime::now(),
+                        ),
                     })
                 })
                 .collect(),

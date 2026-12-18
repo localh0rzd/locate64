@@ -1134,3 +1134,155 @@ async fn account_saved_searches_changes_reach_only_their_owner() {
         "another User's Saved searches are private: {got:?}"
     );
 }
+
+/// A stream opened while an Update runs learns its state at once, instead of
+/// waiting for the next phase change or snapshot (which can be minutes away
+/// on a big Database).
+#[tokio::test]
+async fn a_stream_opened_during_a_scan_learns_the_running_update_at_once() {
+    let hold = support::Gate::closed();
+    let h = harness_with(
+        EventSettings::default(),
+        UpdateSettings {
+            during_scan: Some(hold.hook()),
+            ..UpdateSettings::default()
+        },
+    )
+    .await;
+    h.update("main").await;
+    hold.wait_entered(1).await;
+
+    for token in [&h.admin, &h.limited] {
+        let mut late = h.subscribe(token, None).await;
+        let first = late
+            .event(Duration::from_secs(5))
+            .await
+            .expect("a stream opened during an Update got nothing about it");
+        assert_eq!(first.name, "update_progress", "{first:?}");
+        assert_eq!(first.data["database"], "main");
+        assert_eq!(first.data["phase"], "scanning");
+        assert!(first.data.get("files").is_none(), "{first:?}");
+        // not a buffered event: it does not move the replay cursor
+        assert!(first.id.is_none(), "{first:?}");
+    }
+    hold.open();
+}
+
+#[tokio::test]
+async fn a_stream_opened_after_writing_gets_the_phase_and_the_admin_the_held_detail() {
+    let hold = support::Gate::closed();
+    let h = harness_with(
+        EventSettings::default(),
+        UpdateSettings {
+            after_write: Some(hold.hook()),
+            ..UpdateSettings::default()
+        },
+    )
+    .await;
+    h.update("main").await;
+    hold.wait_entered(1).await;
+
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let a1 = admin.event(Duration::from_secs(5)).await.expect("nothing");
+    let a2 = admin
+        .event(Duration::from_secs(5))
+        .await
+        .expect("no detail");
+    assert_eq!(
+        (a1.name.as_str(), &a1.data["phase"]),
+        ("update_progress", &Value::from("writing")),
+        "{a1:?}"
+    );
+    assert_eq!(a2.name, "update_detail", "{a2:?}");
+    assert_eq!(a2.data["database"], "main");
+    assert!(!a2.data["files"].is_null(), "{a2:?}");
+
+    let mut limited = h.subscribe(&h.limited, None).await;
+    let l1 = limited
+        .event(Duration::from_secs(5))
+        .await
+        .expect("nothing");
+    assert_eq!(l1.name, "update_progress", "{l1:?}");
+    // the restricted User gets no counts: what follows is the Update's end
+    hold.open();
+    let rest = limited.until("update_finished").await;
+    assert!(!names(&rest).contains(&"update_detail"), "{rest:?}");
+}
+
+#[tokio::test]
+async fn a_stream_opened_after_an_update_gets_no_stale_update_state() {
+    let h = harness(EventSettings::default()).await;
+    let mut live = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+    live.until("index_updated").await;
+    h.wait_until_idle("main").await;
+
+    let mut fresh = h.subscribe(&h.admin, None).await;
+    let after = h.marker(&mut fresh).await;
+    assert!(
+        after.iter().all(|e| e.data["database"] == "secret"),
+        "{after:?}"
+    );
+}
+
+impl Harness {
+    /// The Databases list entry of `database`, as `token` sees it.
+    async fn listed(&self, token: &str, database: &str) -> Value {
+        let v: Value = self
+            .http
+            .get(format!("{}/api/v1/databases", self.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == database)
+            .unwrap()
+            .clone()
+    }
+}
+
+/// A Settings window opened during an Update shows its counts at once: the
+/// Databases list carries the newest snapshot to unrestricted viewers.
+#[tokio::test]
+async fn the_databases_list_carries_the_running_updates_newest_snapshot() {
+    let hold = support::Gate::closed();
+    let h = harness_with(
+        EventSettings::default(),
+        UpdateSettings {
+            after_write: Some(hold.hook()),
+            ..UpdateSettings::default()
+        },
+    )
+    .await;
+    assert!(h.listed(&h.admin, "main").await["update_progress"].is_null());
+    h.update("main").await;
+    hold.wait_entered(1).await;
+
+    let admin = h.listed(&h.admin, "main").await;
+    assert_eq!(admin["update_state"], "running");
+    let p = &admin["update_progress"];
+    assert_eq!(p["phase"], "writing", "{admin}");
+    for k in [
+        "files",
+        "folders",
+        "bytes",
+        "errors",
+        "recent_dir",
+        "started",
+    ] {
+        assert!(!p[k].is_null(), "{k} in {p}");
+    }
+    assert_eq!(p["previous_entries"], 2);
+    // a restricted User sees neither the counts nor the paths
+    assert!(h.listed(&h.limited, "main").await["update_progress"].is_null());
+
+    hold.open();
+    h.wait_until_idle("main").await;
+    assert!(h.listed(&h.admin, "main").await["update_progress"].is_null());
+}

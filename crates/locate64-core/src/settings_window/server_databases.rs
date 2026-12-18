@@ -212,6 +212,10 @@ pub struct ServerDatabaseStatus {
     pub last_updated: Option<u64>,
     /// Entries in the Index.
     pub entries: u64,
+    /// The running Update's newest snapshot, for an unrestricted viewer
+    /// (`update_progress`); its clock is when the answer came.
+    #[cfg_attr(feature = "json", serde(default))]
+    pub progress: Option<ProgressReport>,
 }
 
 /// A path the scan could not read.
@@ -924,8 +928,12 @@ impl DatabasesState {
                     }
                     match s.state {
                         ServerUpdateState::Queued => entry.control.queued(),
-                        // the phase is not in the status: SSE tells it
-                        ServerUpdateState::Running => entry.control.phase_only(None, self.clock),
+                        // a status without a snapshot (a restricted viewer)
+                        // has no phase either: SSE tells it
+                        ServerUpdateState::Running => match s.progress.clone() {
+                            Some(report) => entry.control.seed(report),
+                            None => entry.control.phase_only(None, self.clock),
+                        },
                         state if !state.is_updating() => entry.control.settle(),
                         _ => {}
                     }
@@ -942,6 +950,7 @@ impl DatabasesState {
                         state,
                         last_updated: None,
                         entries: 0,
+                        progress: None,
                     });
                     // the end was seen before this reply: the Update is over
                     let over = !entry.control.is_active();

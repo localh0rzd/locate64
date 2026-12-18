@@ -1878,15 +1878,48 @@ fn databases_status_reads_the_update_state_of_each() {
                 state: ServerUpdateState::Running,
                 last_updated: Some(1_800_000_000),
                 entries: 42,
+                progress: None,
             },
             ServerDatabaseStatus {
                 name: "new".into(),
                 state: ServerUpdateState::NeverUpdated,
                 last_updated: None,
                 entries: 0,
+                progress: None,
             },
         ]))
     );
+}
+
+#[test]
+fn databases_status_reads_the_snapshot_of_a_running_update() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/databases",
+        200,
+        json!([
+            {"name": "main", "entries": 2, "update_state": "running",
+             "update_progress": {"phase": "building", "files": 7, "folders": 3,
+                 "bytes": 99, "errors": 1, "recent_dir": "/r/a",
+                 "started": 1800000000u64, "previous_entries": 5}},
+        ]),
+    );
+    let Ok(AdminOutcome::ServerDatabaseStatuses(list)) = databases(&f, Db::Status) else {
+        panic!("not a status list");
+    };
+    let report = list[0].progress.clone().expect("no snapshot");
+    assert_eq!(report.progress.phase, locate64_core::UpdatePhase::Building);
+    assert_eq!(
+        (
+            report.progress.files,
+            report.progress.folders,
+            report.progress.errors
+        ),
+        (7, 3, 1)
+    );
+    assert_eq!(report.progress.recent_dir, "/r/a");
+    assert_eq!(report.previous_entries, Some(5));
 }
 
 #[test]

@@ -964,6 +964,31 @@ pub fn server_update_call(
     }
 }
 
+/// An Update snapshot as the Server sends it (`update_detail`, and a
+/// Database's `update_progress` in the Databases list); `now` is the clock it
+/// is read by.
+pub(crate) fn progress_report(json: &Value, now: SystemTime) -> Option<ProgressReport> {
+    let phase = match json["phase"].as_str()? {
+        "scanning" => UpdatePhase::Scanning,
+        "building" => UpdatePhase::Building,
+        "writing" => UpdatePhase::Writing,
+        _ => return None,
+    };
+    Some(ProgressReport {
+        progress: UpdateProgress {
+            phase,
+            files: json["files"].as_u64()?,
+            folders: json["folders"].as_u64()?,
+            bytes: json["bytes"].as_u64()?,
+            errors: json["errors"].as_u64()?,
+            recent_dir: json["recent_dir"].as_str()?.to_string(),
+            started: UNIX_EPOCH + Duration::from_secs(json["started"].as_u64()?),
+        },
+        previous_entries: json["previous_entries"].as_u64(),
+        now,
+    })
+}
+
 /// The news in one SSE data line of event `name`.
 pub fn server_news(server: &str, name: &str, data: &str, now: SystemTime) -> Option<UpdateNews> {
     let json: Value = serde_json::from_str(data).ok()?;
@@ -983,19 +1008,7 @@ pub fn server_news(server: &str, name: &str, data: &str, now: SystemTime) -> Opt
     let kind = match name {
         "update_started" => NewsKind::Phase(UpdatePhase::Scanning),
         "update_progress" => NewsKind::Phase(phase_of(&json["phase"])?),
-        "update_detail" => NewsKind::Progress(ProgressReport {
-            progress: UpdateProgress {
-                phase: phase_of(&json["phase"])?,
-                files: json["files"].as_u64()?,
-                folders: json["folders"].as_u64()?,
-                bytes: json["bytes"].as_u64()?,
-                errors: json["errors"].as_u64()?,
-                recent_dir: json["recent_dir"].as_str()?.to_string(),
-                started: UNIX_EPOCH + Duration::from_secs(json["started"].as_u64()?),
-            },
-            previous_entries: json["previous_entries"].as_u64(),
-            now,
-        }),
+        "update_detail" => NewsKind::Progress(progress_report(&json, now)?),
         "update_finished" => finished(UpdateOutcome::Succeeded, None),
         "update_failed" => finished(
             UpdateOutcome::Failed,

@@ -337,7 +337,7 @@ const DOCS = {
 };
 const MEDIA = { ...DOCS, name: "media", schedule: null, managed_by: "seed", roots: [{ scan_path: "/srv/media", published_path: "/pub/media", exclude: [], global_exclude: false }], remap_suggestions: [] };
 
-function databasesServer(state: { exclude: string[]; updating: boolean }, extra: Route = () => undefined): Route {
+function databasesServer(state: { exclude: string[]; updating: boolean; progress?: object }, extra: Route = () => undefined): Route {
   return (r) => {
     const own = extra(r);
     if (own !== undefined) return own;
@@ -349,7 +349,7 @@ function databasesServer(state: { exclude: string[]; updating: boolean }, extra:
     }
     if (r.path === "api/v1/databases" && r.method === "GET")
       return json([
-        { name: "docs", update_state: state.updating ? "running" : "idle", last_updated: 1_700_000_000, entries: 1234 },
+        { name: "docs", update_state: state.updating ? "running" : "idle", last_updated: 1_700_000_000, entries: 1234, update_progress: (state.updating && state.progress) || null },
         { name: "media", update_state: "never_updated", last_updated: null, entries: 0 },
       ]);
     if (r.path === "api/v1/admin/databases/docs/update" && r.method === "POST") {
@@ -529,6 +529,16 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     const history = await screen.findByRole("region", { name: "Update history" });
     const docs = within(history).getByRole("heading", { name: "docs" }).closest("li") as HTMLElement;
     await waitFor(() => expect(within(docs).getByText("Update history (2 Updates)")).toBeTruthy());
+  });
+
+  it("shows the counts of an Update already running when it opens, before any event", async () => {
+    const progress = { phase: "scanning", files: 4321, folders: 87, bytes: 1000, errors: 0, recent_dir: "/srv/docs/deep", started: 1_700_000_000, previous_entries: 1234 };
+    await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: true, progress }) });
+    const list = within(databases()).getByRole("list", { name: "Databases" });
+    const docs = within(list).getAllByRole("listitem").find((li) => li.classList.contains("database"))!;
+    await waitFor(() => expect(within(docs).getByText("Files")).toBeTruthy());
+    expect(docs.textContent).toContain("4,321");
+    expect(docs.textContent).toContain("/srv/docs/deep");
   });
 
   it("asks before stopping an Update that needs it, and stops it", async () => {

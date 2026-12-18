@@ -250,6 +250,15 @@ impl UpdateControl {
         }));
     }
 
+    /// A snapshot read on request (the Databases list), which may be older
+    /// than one the event stream has brought: taken only when it is newer.
+    pub fn seed(&mut self, report: ProgressReport) {
+        match &self.stage {
+            Stage::Running(r) if r.now >= report.now => {}
+            _ => self.progress(report),
+        }
+    }
+
     /// The Update is known to run, with its phase if that is known; `now` is
     /// the event clock if there is one. Never drops what a snapshot said: a
     /// running row only takes the newer phase.

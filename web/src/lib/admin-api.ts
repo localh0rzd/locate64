@@ -1,4 +1,5 @@
 import { apiUrl } from "./base";
+import { reportFrom } from "./server-events";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS, errorCode, fetchServerInfo } from "./http";
 import type {
   AccessAction,
@@ -260,7 +261,9 @@ function databaseOutcome(a: ServerDatabaseAction, json: Json): AdminOutcome {
       ServerDatabaseStatuses: items(body).flatMap((d) => {
         const state = isStr(d.update_state) ? UPDATE_STATES[d.update_state] : undefined;
         if (!isStr(d.name) || state === undefined) return [];
-        return [{ name: d.name, state, last_updated: isNum(d.last_updated) ? d.last_updated : null, entries: isNum(d.entries) ? d.entries : 0 }];
+        // the running Update's newest snapshot, read by the clock of the answer
+        const progress = d.update_progress && typeof d.update_progress === "object" ? reportFrom(d.update_progress, Math.floor(Date.now() / 1000)) : null;
+        return [{ name: d.name, state, last_updated: isNum(d.last_updated) ? d.last_updated : null, entries: isNum(d.entries) ? d.entries : 0, progress }];
       }),
     };
   }

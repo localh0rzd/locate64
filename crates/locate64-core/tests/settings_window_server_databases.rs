@@ -316,6 +316,7 @@ fn status(name: &str, state: ServerUpdateState) -> ServerDatabaseStatus {
         state,
         last_updated: Some(1_800_000_000),
         entries: 42,
+        progress: None,
     }
 }
 
@@ -1081,6 +1082,54 @@ fn a_status_poll_keeps_the_detail_of_a_running_update() {
         db_view(&w, "notes").update.line.unwrap().id,
         "update-compact-estimate"
     );
+}
+
+/// Settings opened during an Update: the status brings the newest snapshot,
+/// so the counts show before the next `update_detail`.
+#[test]
+fn a_status_with_a_snapshot_shows_the_counts_at_once() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateProgressRequested {
+        server: SRV.into(),
+        now: at(10),
+    });
+    w.drain_commands();
+    let mut s = status("notes", ServerUpdateState::Running);
+    s.progress = Some(scan_report(250, Some(1000), 10));
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![s])),
+    );
+    let v = db_view(&w, "notes");
+    assert_eq!(v.update.line.unwrap().id, "update-compact-estimate");
+    assert!(
+        v.update_details
+            .iter()
+            .any(|f| f.label.id == "update-field-files"),
+        "{:?}",
+        v.update_details
+    );
+}
+
+#[test]
+fn a_polled_snapshot_never_replaces_a_newer_detail() {
+    let mut w = with_databases();
+    poll(&mut w, ServerUpdateState::Running, 1);
+    w.send(detail("notes", 900, 5));
+    let mut s = status("notes", ServerUpdateState::Running);
+    s.progress = Some(scan_report(250, Some(1000), 4));
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![s])),
+    );
+    let files = db_view(&w, "notes")
+        .update_details
+        .into_iter()
+        .find(|f| f.label.id == "update-field-files")
+        .unwrap();
+    assert!(format!("{:?}", files.value).contains("900"), "{files:?}");
 }
 
 #[test]

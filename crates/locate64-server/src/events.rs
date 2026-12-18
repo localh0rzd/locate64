@@ -52,6 +52,13 @@
 //! and the stream goes on from there. Without `Last-Event-ID` the stream
 //! starts at the newest event.
 //!
+//! A stream that starts without `Last-Event-ID`, or gets `resync`, is first
+//! told what is already running, since the events that announced it are
+//! past: for each Database it can see whose Update is running, one
+//! `update_progress` with the current phase, and for an unrestricted
+//! subscriber the held `update_detail` after it. Neither has an `id`. A held
+//! `update_detail` is dropped when the next Update of its Database starts.
+//!
 //! A comment line (`: keepalive`) is sent whenever the stream has been silent
 //! for the keepalive interval, counted on the Server's clock. A User may hold
 //! `max_streams_per_user` streams; more get 429 `too_many_streams`.
@@ -215,6 +222,11 @@ impl EventBus {
 
     /// Records an event about `database`.
     pub fn publish(&self, kind: EventKind, database: &str, mut data: Value) {
+        // the snapshot held from the Database's previous Update says nothing
+        // about this one: a stream opened now must not show it as running
+        if matches!(kind, EventKind::UpdateStarted) {
+            self.buffer.lock().unwrap().details.remove(database);
+        }
         data["database"] = json!(database);
         self.push(kind, Audience::Database(database.to_string()), data);
     }
@@ -266,6 +278,28 @@ impl EventBus {
         let newest = buffer.next_seq - 1;
         drop(buffer);
         self.latest.send_replace(newest);
+    }
+
+    /// The newest snapshot of `database`'s current or last Update, without
+    /// its name. Whether that Update still runs is the caller's to check.
+    pub(crate) fn held_detail(&self, database: &str) -> Option<Value> {
+        let buffer = self.buffer.lock().unwrap();
+        let mut data = buffer.details.get(database)?.data.clone();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("database");
+        }
+        Some(data)
+    }
+
+    /// The snapshot held for each Database whose current or last Update
+    /// published one.
+    fn held_details(&self) -> HashMap<String, Value> {
+        let buffer = self.buffer.lock().unwrap();
+        buffer
+            .details
+            .iter()
+            .map(|(db, d)| (db.clone(), d.data.clone()))
+            .collect()
     }
 
     /// The counter of the newest detail published so far.
@@ -394,6 +428,42 @@ async fn send(
     }
 }
 
+/// What a subscriber that knows nothing yet (a new stream, or one told to
+/// resync) needs to show the Updates already running: for each one it can
+/// see, `update_progress` with the current phase, and for an unrestricted
+/// subscriber the held `update_detail` too. Neither has an id, so the replay
+/// cursor does not move. Without this, a client that connects during a long
+/// scan learns of it only at the next phase change.
+fn running_state(app: &AppState, owner: &str) -> Vec<Bytes> {
+    let running = app.updates.running();
+    if running.is_empty() {
+        return Vec::new();
+    }
+    let Ok(visible) = app.visibility_of(owner, &running) else {
+        return Vec::new();
+    };
+    let held = app.events.held_details();
+    let mut names: Vec<&String> = visible.keys().collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let detail = held.get(name);
+        let phase = detail
+            .and_then(|d| d["phase"].as_str())
+            .unwrap_or("scanning");
+        out.push(Bytes::from(format!(
+            "event: update_progress\ndata: {}\n\n",
+            json!({"database": name, "phase": phase})
+        )));
+        if let Some(detail) = detail
+            && visible[name] == crate::access::Visibility::Full
+        {
+            out.push(EventBus::render_detail(detail));
+        }
+    }
+    out
+}
+
 /// Feeds one subscriber until it disconnects or the Server shuts down.
 /// `last_id` is `None` for a new stream, `Some(None)` for an id that cannot
 /// be replayed.
@@ -415,6 +485,16 @@ async fn pump(
     };
     let mut last_sent = app.clock.now();
     let mut detail_seen = bus.detail_generation();
+    // A new stream starts at the newest event: what is running already
+    // comes first. A replay (`Last-Event-ID`) brings its own events.
+    if last_id.is_none() {
+        for line in running_state(&app, &owner) {
+            last_sent = app.clock.now();
+            if !send(&tx, &mut shutdown, &mut guest_end, line).await {
+                return;
+            }
+        }
+    }
     loop {
         // a disabled User, a revoked token or an ended session closes the stream
         if !app.still_signed_in(&user) {
@@ -494,6 +574,8 @@ async fn pump(
                     data: json!({}),
                 }));
                 flush(u64::MAX, &mut out);
+                // the client reloads its state: what runs now is part of it
+                out.extend(running_state(&app, &owner));
             }
         }
         if !out.is_empty() {

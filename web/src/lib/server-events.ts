@@ -24,7 +24,7 @@ const CONFIG_PARTS: Record<string, string> = {
 };
 
 /** The full progress of an `update_detail` event, as the models take it; `nowSecs` is the event clock. */
-function reportFrom(data: any, nowSecs: number) {
+export function reportFrom(data: any, nowSecs: number) {
   return {
     progress: {
       phase: data.phase,

@@ -207,6 +207,18 @@ impl Updates {
         self.active.lock().unwrap().get(database).copied()
     }
 
+    /// The Databases whose Update is running or finishing (not queued, not
+    /// an Admin's create or delete).
+    pub(crate) fn running(&self) -> Vec<String> {
+        self.active
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| matches!(p, Phase::Running | Phase::Finishing))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Whether no Database is being updated, created or deleted.
     pub fn is_idle(&self) -> bool {
         self.active.lock().unwrap().is_empty()

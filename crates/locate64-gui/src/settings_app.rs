@@ -1026,7 +1026,7 @@ fn wire_cred_dialog(d: &SessionsDialog) {
     let weak = d.as_weak();
     d.on_wanted_height_changed(move || {
         if let Some(d) = weak.upgrade() {
-            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+            locate64_gui::window_fit::follow_height_soon(&d, SessionsDialog::get_wanted_height);
         }
     });
 }
@@ -1043,7 +1043,7 @@ fn wire_link_dialog(dialog: &SignInLinkDialog) {
     let weak = dialog.as_weak();
     dialog.on_wanted_height_changed(move || {
         if let Some(d) = weak.upgrade() {
-            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+            locate64_gui::window_fit::follow_height_soon(&d, SignInLinkDialog::get_wanted_height);
         }
     });
     dialog.window().on_close_requested(|| {
@@ -2161,7 +2161,7 @@ fn wire_add_server(d: &AddServerDialog) {
             return;
         }
         if let Some(d) = weak.upgrade() {
-            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+            locate64_gui::window_fit::follow_height_soon(&d, AddServerDialog::get_wanted_height);
         }
     });
     let weak = d.as_weak();
@@ -2562,7 +2562,7 @@ fn wire_prompt_dialogs(plain: &PromptDialog, choice: &ChoicePromptDialog) {
             return;
         }
         if let Some(d) = weak.upgrade() {
-            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+            locate64_gui::window_fit::follow_height_soon(&d, PromptDialog::get_wanted_height);
         }
     });
     let weak = choice.as_weak();
@@ -2571,7 +2571,7 @@ fn wire_prompt_dialogs(plain: &PromptDialog, choice: &ChoicePromptDialog) {
             return;
         }
         if let Some(d) = weak.upgrade() {
-            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+            locate64_gui::window_fit::follow_height_soon(&d, ChoicePromptDialog::get_wanted_height);
         }
     });
     choice.window().on_close_requested(|| {

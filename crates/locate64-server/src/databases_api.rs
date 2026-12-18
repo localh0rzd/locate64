@@ -77,7 +77,8 @@ async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>,
             let file = locate64_core::index_path(&app.data_dir, &def.name);
             let file_exists = std::fs::metadata(&file).is_ok();
             let last_ok = app.store.last_successful_update(&def.name)?;
-            let state = match app.updates.phase(&def.name) {
+            let phase = app.updates.phase(&def.name);
+            let state = match phase {
                 Some(phase) if phase.is_update_in_progress() => phase.name(),
                 // an Admin change in progress is not an Update state
                 _ => match app.store.last_update(&def.name)? {
@@ -99,8 +100,19 @@ async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>,
                     .map(|d| d.as_secs()),
                 None => None,
             };
+            // what `update_detail` last said, for a view opened mid-Update:
+            // counts and paths, so only to unrestricted viewers
+            let progress = match phase {
+                Some(Phase::Running | Phase::Finishing)
+                    if visibility[&def.name] == Visibility::Full =>
+                {
+                    app.events.held_detail(&def.name)
+                }
+                _ => None,
+            };
             out.push(json!({
                 "name": def.name,
+                "update_progress": progress,
                 "index_version": index.map(|i| i.version()),
                 "last_updated": last_updated,
                 "entries": index.map_or(0, |i| i.len()),

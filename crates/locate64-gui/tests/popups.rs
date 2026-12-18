@@ -3058,6 +3058,63 @@ mod prompt_dialogs {
         assert_eq!(ui.window().size(), first);
     }
 
+    /// The sign-in step of a guest Server's "Sign in": it opens connecting, then the offers come.
+    /// The window follows the step after the callback that says so, never from inside it: a
+    /// window resized while its frame is prepared shows that frame at the old size on Wayland
+    /// (the offers cut off, the rest unpainted) until something else redraws it. The headless
+    /// platform draws no stale frame, so this holds the order, and the hand check the picture.
+    #[test]
+    fn the_sign_in_step_is_followed_on_the_turn_after_its_height_changes() {
+        platform();
+        let ui = AddServerDialog::new().unwrap();
+        let inside = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let (sink, weak) = (inside.clone(), ui.as_weak());
+        ui.on_wanted_height_changed(move || {
+            let ui = weak.upgrade().unwrap();
+            locate64_gui::window_fit::follow_height_soon(&ui, AddServerDialog::get_wanted_height);
+            sink.borrow_mut().push(ui.window().size().height);
+        });
+        ui.set_step(1);
+        ui.set_server("https://l64.example.test".into());
+        ui.set_opened(1);
+        ui.show().unwrap();
+        locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+            ui.get_wanted_height()
+        });
+        lay_out(ui.window());
+        let connecting = ui.window().size().height;
+        inside.borrow_mut().clear();
+        ui.set_step(2);
+        ui.set_password_offered(true);
+        ui.set_sso_offered(true);
+        ui.set_token_note("The token is kept in the system keychain.".into());
+        for _ in 0..3 {
+            // the follow is a timer: it runs before the size is read for drawing
+            slint::platform::update_timers_and_animations();
+            lay_out(ui.window());
+        }
+        assert!(
+            !inside.borrow().is_empty(),
+            "the height change was not told"
+        );
+        assert!(
+            inside.borrow().iter().all(|h| *h == connecting),
+            "resized inside the callback: {:?} from {connecting}",
+            inside.borrow()
+        );
+        let h = ui
+            .window()
+            .size()
+            .to_logical(ui.window().scale_factor())
+            .height;
+        assert!(h > connecting as f32, "{h} after {connecting}");
+        assert!(
+            h + 0.5 >= ui.get_wanted_height(),
+            "cut off: {h} < {}",
+            ui.get_wanted_height()
+        );
+    }
+
     #[test]
     fn escape_cancels_a_prompt_dialog_with_a_button_focused() {
         platform();

@@ -15,3 +15,19 @@ pub fn follow_height(window: &slint::Window, wanted_height: f32) {
     let width = window.size().to_logical(window.scale_factor()).width;
     window.set_size(slint::LogicalSize::new(width, wanted_height));
 }
+
+/// `follow_height` for a dialog's `changed` callback: the window follows on the next turn of the
+/// event loop, at the height the content wants then. Slint runs those callbacks while it prepares
+/// a frame; a window resized right there (on Wayland) shows that frame, laid out at the old size,
+/// in the new one, with the rest unpainted, until something else has it drawn again.
+pub fn follow_height_soon<C: slint::ComponentHandle + 'static>(
+    dialog: &C,
+    wanted_height: fn(&C) -> f32,
+) {
+    let weak = dialog.as_weak();
+    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+        if let Some(d) = weak.upgrade() {
+            follow_height(d.window(), wanted_height(&d));
+        }
+    });
+}

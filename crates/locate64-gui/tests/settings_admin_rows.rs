@@ -82,6 +82,7 @@ fn window() -> SettingsWindow {
                 state: ServerUpdateState::Idle,
                 last_updated: Some(1_700_000_000),
                 entries: 1234,
+                progress: None,
             },
         ])),
     );
@@ -769,6 +770,7 @@ fn a_status_call_waits_for_its_answer_before_the_next_poll() {
                 state: ServerUpdateState::Running,
                 last_updated: None,
                 entries: 0,
+                progress: None,
             },
         ])),
     );
@@ -934,6 +936,7 @@ fn the_progress_timer_polls_only_servers_with_a_running_update() {
                 state: ServerUpdateState::Running,
                 last_updated: None,
                 entries: 0,
+                progress: None,
             },
         ])),
     );
@@ -961,6 +964,7 @@ fn stopping_an_update_sends_the_stop_event() {
                 state: ServerUpdateState::Running,
                 last_updated: None,
                 entries: 0,
+                progress: None,
             },
         ])),
     );

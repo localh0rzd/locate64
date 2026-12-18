@@ -661,7 +661,7 @@ export type AdminOutcome =
       }[];
     }
   | { ServerExclusions: { patterns: string[]; managed_by: ManagedBy | null } }
-  | { ServerDatabaseStatuses: { name: string; state: ServerUpdateState; last_updated: number | null; entries: number }[] }
+  | { ServerDatabaseStatuses: { name: string; state: ServerUpdateState; last_updated: number | null; entries: number; progress: Record<string, unknown> | null }[] }
   | { UpdateStarted: ServerUpdateState }
   | {
       ServerUpdateHistory: {
