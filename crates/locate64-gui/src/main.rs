@@ -43,8 +43,8 @@ use locate64_gui::storage::{
 use locate64_gui::tile_thumbs::{TileThumbnails, make_tile, tile_jobs};
 use locate64_gui::views::{
     StopStep, confirmed_stop_event, preview_content, preview_width_px, sync_now_event,
-    thumbnail_size_px, update_all_event, update_start_event, update_stop_step, user_menu_event,
-    visible_tiles,
+    thumbnail_drag_size, thumbnail_size_px, update_all_event, update_start_event, update_stop_step,
+    user_menu_event, visible_tiles,
 };
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
@@ -2082,6 +2082,13 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 dispatch(SearchWindowEvent::PreviewWidthChanged(preview_width_px(
                     width,
                 )));
+            });
+            ui.on_thumbnail_size_dragged(|value| {
+                let Some(ui) = current_ui() else { return };
+                let columns = ui.get_tile_columns() as usize;
+                if let Some(size) = thumbnail_drag_size(ui.get_tiles_width(), columns, value) {
+                    dispatch(SearchWindowEvent::ThumbnailSizeChanged(size));
+                }
             });
             ui.on_thumbnail_size_released(|size| {
                 dispatch(SearchWindowEvent::ThumbnailSizeChanged(thumbnail_size_px(

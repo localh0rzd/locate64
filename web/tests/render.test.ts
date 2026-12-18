@@ -342,6 +342,26 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await waitFor(() => expect(requests.some((r) => r.url.includes("/thumbnail?") && r.url.includes("size=256"))).toBe(true));
   });
 
+  it("changes the tiles while the slider is dragged, before it is released", async () => {
+    const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1000);
+    try {
+      const { runTimers } = await open();
+      await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+      await runTimers();
+      await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+      await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+      const slider = screen.getByRole("slider") as HTMLInputElement;
+      for (const [size, perRow] of [["200", 4], ["210", 4], ["320", 2], ["48", 15]] as const) {
+        await fireEvent.input(slider, { target: { value: size } });
+        await waitFor(() => expect(document.querySelector<HTMLElement>(".window.grid")!.style.gridTemplateColumns).toMatch(new RegExp(`^repeat\\(${perRow}, `)));
+        // the handle stays where the pointer has it
+        expect(slider.value).toBe(size);
+      }
+    } finally {
+      width.mockRestore();
+    }
+  });
+
   it("grows the tiles to fill the row at every slider size, no room left unused at the right", async () => {
     const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1000);
     try {

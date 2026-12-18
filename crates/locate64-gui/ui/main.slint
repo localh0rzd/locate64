@@ -841,6 +841,8 @@ export component MainWindow inherits Window {
     callback preview-open-clicked();
     /// The Preview splitter was released at this width.
     callback preview-resized(length);
+    /// The thumbnail slider moved to this size and is not released yet.
+    callback thumbnail-size-dragged(float);
     /// The thumbnail slider was released at this size.
     callback thumbnail-size-released(float);
     callback tiles-width-changed(length);
@@ -1190,10 +1192,16 @@ export component MainWindow inherits Window {
                     property <float> wanted: root.thumb-size;
                     init => { self.value = self.wanted; }
                     changed wanted => { self.value = self.wanted; }
-                    // Released, not changed: every change is stored.
+                    // The exact size is sent on release only: every size sent is stored.
                     released(v) => { thumb-timer.running = false; root.thumbnail-size-released(v); }
-                    // Keyboard steps send no release: the size is sent once they pause.
-                    changed(v) => { root.pending-thumb = v; thumb-timer.running = false; thumb-timer.running = true; }
+                    // Meanwhile the host applies the sizes that change the grid.
+                    // Keyboard steps may send no release: the size is sent once they pause.
+                    changed(v) => {
+                        root.pending-thumb = v;
+                        thumb-timer.running = false;
+                        thumb-timer.running = true;
+                        root.thumbnail-size-dragged(v);
+                    }
                 }
             }
             IconToggle {

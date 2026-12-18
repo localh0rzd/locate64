@@ -51,5 +51,5 @@ export function sizeForColumns(width: number, perRow: number): number {
   return Math.min(THUMB_MAX, Math.max(THUMB_MIN, size));
 }
 
-/** The phone's results box, as Results measured it last: the View menu's slider steps by it. Zero until Results is shown. */
+/** The results box, as Results measured it last: the toolbar's slider and the phone's in the View menu step by it. Zero until Results is shown. */
 export const resultsBox = $state({ width: 0, height: 0 });

@@ -517,3 +517,11 @@ pub fn preview_width_px(width: f32) -> u32 {
 pub fn thumbnail_size_px(value: f32) -> u32 {
     clamp_px(value, MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE)
 }
+
+/// The size to apply while the thumbnail slider is dragged to `value` in a grid `available_px` wide
+/// that shows `columns` tiles a row: only one that changes that count. The tiles fill the row, so
+/// any other size looks the same, and every applied size is stored.
+pub fn thumbnail_drag_size(available_px: f32, columns: usize, value: f32) -> Option<u32> {
+    let size = thumbnail_size_px(value);
+    (tile_columns(available_px, size) != columns).then_some(size)
+}

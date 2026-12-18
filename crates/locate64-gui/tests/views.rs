@@ -354,6 +354,24 @@ fn dragged_widths_and_sizes_become_whole_pixels_within_range() {
     assert_eq!(thumbnail_size_px(9999.0), MAX_THUMBNAIL_SIZE);
 }
 
+#[test]
+fn dragging_the_thumbnail_slider_applies_only_sizes_that_change_the_grid() {
+    use locate64_gui::views::{thumbnail_drag_size, tile_columns};
+    let width = 1000.0;
+    let mut columns = tile_columns(width, 128);
+    let mut applied = 0;
+    for px in 128..=320 {
+        if let Some(size) = thumbnail_drag_size(width, columns, px as f32) {
+            assert_eq!(size, px);
+            columns = tile_columns(width, size);
+            applied += 1;
+        }
+        // the grid is always the one of the slider's place
+        assert_eq!(columns, tile_columns(width, px));
+    }
+    assert!((2..10).contains(&applied), "{applied}");
+}
+
 mod update_controls {
     use super::*;
     use locate64_core::search_window::{ProgressReport, UpdatePhase, UpdateProgress};

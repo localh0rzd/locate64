@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web and desktop: the thumbnails change while the size slider is dragged, not only once it is released.
 - Web: an open menu keeps its keys. View and Tools let every key but ↑, ↓ and Esc through to the hit list and the Query, and the User, filter, column, save-search and right-click menus never took the focus, so all of their keys went there. Every menu now takes the focus on its first item; ↑, ↓, Home and End move between the items, Esc closes it and gives the focus back, and Tab or a press outside closes it.
 - Web: the menu bar has only View and Tools; File, Edit and Help never had an item.
 - Linux AppImage: the dock and Alt-Tab show the name "locate64" and the app icon instead of "locate64-gui" and a generic icon. The desktop takes both from an installed `.desktop` file, which an AppImage does not have, so it now writes one at startup, hidden from the menus (`locate64-gui.desktop` in the user's data directory, with the icon). An entry another installation put there is left alone.

@@ -2,6 +2,7 @@
   import type { Snippet } from "svelte";
   import { watchMedia, NARROW_TOOLBAR_QUERY } from "../lib/media";
   import { t } from "../lib/i18n.svelte";
+  import { resultsBox, tilesPerRow } from "../lib/tile-fit.svelte";
   import type { ModelEvent, ViewMode, ViewState } from "../lib/types";
 
   let { view, send, query }: { view: ViewState; send: (e: ModelEvent) => void; /** The Query field, which takes the room between the buttons. */ query: Snippet } = $props();
@@ -9,6 +10,12 @@
   // Below 560px the segments are gone; the View menu keeps the modes.
   let narrow = $state(false);
   $effect(() => watchMedia(NARROW_TOOLBAR_QUERY, (matches) => (narrow = matches)));
+  // While the slider is dragged only a size that changes how many tiles a row holds is sent: the tiles
+  // fill the row, so any other looks the same, and every size sent is stored. The release sends the exact one.
+  function sizeDragged(size: number) {
+    if (view.thumbnail_size === null) return;
+    if (tilesPerRow(resultsBox.width, size) !== tilesPerRow(resultsBox.width, view.thumbnail_size)) send({ ThumbnailSizeChanged: size });
+  }
 </script>
 
 <div class="toolbar">
@@ -29,6 +36,7 @@
       min="48"
       max="320"
       value={view.thumbnail_size}
+      oninput={(e) => sizeDragged(Number(e.currentTarget.value))}
       onchange={(e) => send({ ThumbnailSizeChanged: Number(e.currentTarget.value) })}
     />
   {/if}
