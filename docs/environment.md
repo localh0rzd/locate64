@@ -1,35 +1,17 @@
-# Environment variables
+# Configuration reference
 
-Every environment variable that locate64 reads, by who needs it. Terms follow
-[CONTEXT.md](../CONTEXT.md).
-
-- [The Server](#the-server): settings of `locate64 serve`
-- [The Docker image and the example compose files](#the-docker-image-and-the-example-compose-files)
-- [The CLI and the desktop app](#the-cli-and-the-desktop-app)
-- [Building](#building)
-- [Tests, benchmarks and helper scripts](#tests-benchmarks-and-helper-scripts)
+Reference for Server, client, build and test configuration. For deployment steps,
+see [deployment.md](deployment.md).
 
 ## The Server
 
-Read by `locate64 serve`, and by `locate64 healthcheck` to find the Server it
-asks. What the settings mean in practice is in [deployment.md](deployment.md).
-
-- Each variable has a key in the optional seed file (`serve --config FILE`,
-  TOML): the name without `LOCATE64_`, in lower case. Exceptions:
-  `LOCATE64_LOG` is `log_level`, and Databases are tables (see
-  [Databases](#databases)).
-- The order is default, seed file, variable, flag; the last one that is set
-  wins.
-- An **empty variable counts as unset**.
-- Switches take `true`, `1`, `yes` or `on`, and `false`, `0`, `no` or `off`.
-- Numbers are whole numbers of at least 1, unless the table says that 0 is
-  allowed. An invalid value stops the Server at start with an error.
-- `locate64 -v serve` logs how each setting was resolved. Secrets show only as
-  `set` or `unset`.
-- Users with their Access rules (`[users.<name>]`) and Web links (`web_links`)
-  can be stated only in the seed file; they have no variable.
-- A [Service](deployment.md#run-as-a-service) is configured through its seed
-  file, not through variables.
+Precedence is defaults, TOML seed (`serve --config FILE`), environment, then
+CLI flags. Seed keys are the lowercase variable names without `LOCATE64_`,
+except `LOCATE64_LOG` maps to `log_level`. Installed Services use their seed file.
+Empty variables are unset. Switches accept `true`/`1`/`yes`/`on` and
+`false`/`0`/`no`/`off`. Numeric values are positive integers unless specified;
+invalid settings fail startup. Use `locate64 -v serve` to inspect resolved
+settings (secrets are redacted).
 
 ### Basics
 
@@ -59,14 +41,23 @@ See [ADR 0018](adr/0018-server-runs-cloudflared-on-its-own-port.md).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LOCATE64_TUNNEL_TOKEN` | none | The tunnel token. Setting it turns the Tunnel on: the Server then also listens on the tunnel port. A secret: never logged, the startup summary says only set or unset. Empty counts as unset |
-| `LOCATE64_TUNNEL_BIND` | `127.0.0.1:26465` | The tunnel port, plain HTTP, serving the same app under the same base path. Loopback addresses only; any other is a start error. Type `http://localhost:26465` as the service URL in Cloudflare's dashboard, and do not change this default once a Tunnel uses it. On this port the client address is `CF-Connecting-IP` (when it holds exactly one valid address, else the peer's), `X-Forwarded-For`, `LOCATE64_TRUSTED_PROXIES` and the trusted header are ignored, and every cookie carries `Secure`. A taken port is logged as an error and the Server keeps running |
-| `LOCATE64_CLOUDFLARED_PATH` | `cloudflared` | The cloudflared program the Server runs for the Tunnel: a path, or a name looked up in `PATH` (on Windows the system looks it up). The Server starts it as `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:<free port> [--output json] --grace-period <shutdown grace>s run` once the Admin has a password and the tunnel port listens (until then the log says the Tunnel waits, and setting the password starts it with no restart). `--output json` is added from cloudflared 2025.6.1 on, by reading `cloudflared --version`. The token is passed only as `TUNNEL_TOKEN` in the child's environment, which holds nothing else of the Server's: only `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, the proxy variables and, on Windows, `SystemRoot`, `SystemDrive`, `TEMP`, `TMP`, `USERPROFILE` and `ProgramData`. "Connected" is read from cloudflared's `/ready` on its metrics port. A missing program, an exit or a taken tunnel port is logged as an error and the Server keeps serving; it starts again after 1 s, doubling to 5 min, back to 1 s after 10 min of running. cloudflared's warnings and errors go to the Server's log, the token never. On shutdown it gets SIGTERM and is killed at the end of `LOCATE64_SHUTDOWN_GRACE_SECONDS` (on Windows it is killed at once). It does not outlive a killed Server: on Linux it gets SIGKILL when the Server dies, on Windows a Job Object ends it |
-| `LOCATE64_CLOUDFLARE_ACCESS_TEAM` | none | The Cloudflare Access team domain, a host name such as `example.cloudflareaccess.com` (no `http://`, port or path; any of those is a start error). Setting it turns Cloudflare Access on for the tunnel port; it needs `LOCATE64_CLOUDFLARE_ACCESS_AUD` too, and the reverse (a start error otherwise). Without a tunnel token it logs a warning and does nothing. With it on, every request on the tunnel port, static files, `healthz` and `server-info` included, needs a valid `Cf-Access-Jwt-Assertion` token (RS256, signed by a key of `https://<team>/cdn-cgi/access/certs`, issuer `https://<team>`, the audience tag among `aud`, `exp` and `nbf` checked with 60 s leeway), else the answer is 403 `cloudflare_access_required`. Keys are cached for an hour, fetched again for a key id not seen before (at most every 30 s) and after a failed fetch (after 5 s); while none can be had the tunnel port refuses and the normal port is unaffected. The normal port neither needs nor believes the header. `CF_Authorization` cookies are not read |
-| `LOCATE64_CLOUDFLARE_ACCESS_AUD` | none | The application's audience tag, from its page in Cloudflare's dashboard. Set together with the team |
+| `LOCATE64_TUNNEL_TOKEN` | none | Tunnel token. Enables the dedicated tunnel port and starts cloudflared when the Admin has a password. Secret. |
+| `LOCATE64_TUNNEL_BIND` | `127.0.0.1:26465` | Loopback-only HTTP listener for the tunnel. Set Cloudflare’s service URL to `http://localhost:26465` by default. Uses `CF-Connecting-IP` for client addresses and Secure cookies. |
+| `LOCATE64_CLOUDFLARED_PATH` | `cloudflared` | Path or executable name for cloudflared. The Server manages its startup, retries and shutdown; see [ADR 0018](adr/0018-server-runs-cloudflared-on-its-own-port.md). |
+| `LOCATE64_CLOUDFLARE_ACCESS_TEAM` | none | Team hostname, e.g. `example.cloudflareaccess.com` (no scheme, port or path). Set together with the audience. All tunnel requests require a valid `Cf-Access-Jwt-Assertion` JWT when enabled; the primary port is unaffected. |
+| `LOCATE64_CLOUDFLARE_ACCESS_AUD` | none | Application Audience tag from Cloudflare Access. Required with the team. |
 | `LOCATE64_CLOUDFLARE_ACCESS_AUTO_CREATE` | `false` | Create a User on first sign-in through Cloudflare Access instead of treating them as unknown |
 
-With Cloudflare Access on, a request on the tunnel port is signed in, in this order, as: (1) the bearer token it carries (a bad one is a 401); (2) its valid locate64 session, so the Admin can sign in with the password whoever Cloudflare Access names; (3) the User named like the token's `email` claim, never the Admin and never a disabled User, created if auto-create is on (a stale session cookie does not block this step); (4) the Guest, when guest access is on and the token has no `email` claim and no session cookie was sent, else a 401: a token that names an `email` is never the Guest, whether the name is unknown (auto-create off), disabled or the Admin's. A token without `email` passes the gate and names nobody. A User signed in by the `email` needs the `X-Locate64-Csrf` header on unsafe requests, as with a session cookie. `GET /api/v1/user` reports how: `sign_in` is `session`, `token`, `trusted_header` or `cloudflare_access`. For the Admin signed in on the web through the OIDC admin group, it also reports `oidc_account`, the provider account's `preferred_username` (else its `sub`), kept with the browser session; the web header shows `admin (a)`. Refused requests are audited with an anonymous actor, at most once a minute per client address. Sign-ins of unknown or disabled names and Users created on first sight are audited with `actor_kind` `cloudflare_access` (unknown names at most once a minute per name). Audit records of actions by a User signed in by the trusted header or Cloudflare Access carry a `via` field (`trusted_header` or `cloudflare_access`).
+Cloudflare Access validates RS256 JWTs and requires its team and audience
+settings together. Authentication priority is a bearer token, a valid local
+session, then a User matching the JWT’s email (case-sensitive, enabled,
+non-Admin), or the Guest when enabled and no email or session was supplied.
+Unsafe cookie/header/Access requests require `X-Locate64-Csrf`. The normal
+Server port uses its own authentication independently.
+
+The cloudflared child receives the token as `TUNNEL_TOKEN` and inherits only
+`PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, proxy variables and, on Windows,
+`SystemRoot`, `SystemDrive`, `TEMP`, `TMP`, `USERPROFILE` and `ProgramData`.
 
 ### Databases
 
@@ -85,9 +76,33 @@ a letter or digit turned into `_` (`my-db` becomes `MY_DB`). See
 | `LOCATE64_EXCLUDE` | none | Comma-separated Global exclusions. Replaces the seed file's `exclude` and makes the list read-only in the web app |
 | `LOCATE64_MAX_CONCURRENT_UPDATES` | `2` | Updates that run at once, at most 64 |
 
-In the seed file the per-Database settings are the keys `roots`, `transform`,
-`one_filesystem` and `schedule` of `[databases.<name>]`; `exclude` is set on
-each Root.
+### Seed file tables
+
+These keys also support local Databases (the `schedule` key is Server-only).
+Paths are absolute. `published_path` defaults to `scan_path`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `exclude` | `[]` | Global gitignore-style Exclusions |
+| `[databases.<name>].one_filesystem` | `true` | Remain on one filesystem (Unix) |
+| `[databases.<name>].transform` | none | `none`, `accent-folding` or a compiled Transform ID |
+| `[databases.<name>].schedule` | none | Server Update interval or five-field UTC cron |
+| `[[databases.<name>.roots]].scan_path` | required | Directory to scan |
+| `[[databases.<name>.roots]].published_path` | Scan path | Path exposed to clients |
+| `[[databases.<name>.roots]].exclude` | `[]` | Additional per-Root Exclusions |
+| `[[databases.<name>.roots]].global_exclude` | `true` | Apply Global exclusions to this Root |
+| `[users.<name>].password` | none | Server User password; absent preserves a stored password |
+| `[users.<name>].disabled` | omitted | Disable/enable User; absent preserves stored status |
+| `[[users.<name>.rules]].database` | required | Database covered by the rule |
+| `[[users.<name>.rules]].path` | whole Database | Published subtree covered by the rule |
+| `[[users.<name>.rules]].effect` | `allow` | `allow` or `deny` (deny wins) |
+| `[[users.<name>.rules]].permission` | `metadata` | `metadata` or `content` |
+| `web_links` | omitted | Admin list of `{ prefix, url }` rules for Published paths |
+
+A supplied User rule list replaces the stored list; an omitted list preserves
+it. A User created without a password cannot sign in until one is set. User
+rules and Web links have no corresponding environment variables. Guest rules
+are configured in Administration. See the [seed examples](deployment.md#configuration).
 
 ### Trusted proxies and header sign-in
 
@@ -117,7 +132,7 @@ an error. See [OIDC sign-in](deployment.md#oidc-sign-in).
 | `LOCATE64_OIDC_AUTO_CREATE` | `false` | Switch: create an unknown User on first sign-in instead of refusing |
 | `LOCATE64_OIDC_CA_FILE` | none | PEM file of CA certificates to trust besides the bundled web roots |
 | `LOCATE64_OIDC_ALLOW_HTTP` | `false` | Switch: allow an `http` provider that is not on a loopback host |
-| `LOCATE64_OIDC_PROVIDER_LOGOUT` | `true` | Switch: signing out of the web UI also ends the provider's session (OIDC RP-Initiated Logout), when the provider announces an `end_session_endpoint`. `false` ends only the Server's session. The browser stays on the provider's "logged out" page; no post-logout address is registered |
+| `LOCATE64_OIDC_PROVIDER_LOGOUT` | `true` | Also sign out of the OIDC provider when it advertises an `end_session_endpoint`. Set false for local sign-out only. |
 | `LOCATE64_OIDC_EXTERNAL_URL` | none | Old alias: its value plus the base path is the Public URL when `LOCATE64_PUBLIC_URL` is not set |
 
 ### Guest access
@@ -202,9 +217,7 @@ the Server itself does not read the first two:
 
 ## The CLI and the desktop app
 
-The local commands (`update`, `search`, `schedule`, `remote`) and
-`locate64-gui` take their settings from the config file and flags. Only these
-variables of their own change them:
+Settings come from the TOML config file, flags and these variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -212,8 +225,55 @@ variables of their own change them:
 | `LOCATE64_SYNC_DIR` | `locate64/sync` in the platform cache directory | Where Synced indexes are kept |
 | `LOCATE64_RUNTIME_DIR` | Linux: `$XDG_RUNTIME_DIR/locate64`, or the Local data directory without one; elsewhere `locate64` in the temp directory | Where a running Update publishes its progress and receives a stop request. The CLI and the desktop app must agree on it to see each other's Updates |
 
-There is no variable for the config file or the Local data directory: use
-`--config` and `--data-dir`.
+Use `--config` and `--data-dir` to override the local config and Index paths.
+Defaults are `locate64/config.toml` under the platform config directory and
+`locate64/` under the platform data directory (Linux: `~/.config` and
+`~/.local/share`, Windows: `%APPDATA%`, macOS: `~/Library/Application Support`).
+For all command flags, run `locate64 --help`, `locate64 <command> --help`,
+`locate64 remote <command> --help` or `locate64-gui --help`.
+
+### Command options
+
+| Command | Main options |
+|---|---|
+| All CLI commands | `--config`, `--data-dir`, `-v`/`-vv`, `-q` |
+| `update [DB…]` | `--wait`, `--stop`, `--log FILE` |
+| `search` / `remote search` | `--ext`, `--type`, `--size`, `--modified`, `--db`, `--case`, `--sort`, `--reverse`, `--limit`, `--count`, `--null`, `--columns`, `--json`, `--ndjson`; remote also accepts `--server URL` / `--url URL` |
+| `schedule install` | `--daily HH:MM` or `--every Nh`, `--dry-run` |
+| `serve` | `--insecure-http` |
+| `service install` | `--bind`, `--group` (Linux), `--dry-run` |
+| `remote login` | `--username`, `--password-stdin`, `--guest`, `--fingerprint` |
+| `remote sync [DB…]` | `--server`, `--forget` |
+| `locate64-gui` | `--config`, `--data-dir`, `-v`/`-vv`, `-q`, `--register-protocol`, `--unregister-protocol` and optional `locate64://` link |
+
+### Local configuration file
+
+Use the Database and Root keys from [Seed file tables](#seed-file-tables).
+The desktop Settings window edits the following local settings. Web clients
+store the corresponding appearance, History, Remap and view preferences in
+the browser or account.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `[appearance].theme` | `system` | `system`, `light` or `dark` |
+| `[appearance].language` | system language | `en` or `de` |
+| `[history].limit` | `100` | Queries retained, 0 to 1000 |
+| `[thumbnails].slow_link` | `false` | Disable local thumbnail generation on network shares |
+| `[thumbnails].network_limit_mb` | `16` | Default network file thumbnail size limit in MiB |
+| `[thumbnails.mount_limit_mb]."<mount path>"` | inherited | Per-mount size limit in MiB (1–10000) |
+| `[servers."<url>"].username` | none | Signed-in User |
+| `[servers."<url>"].token_id` | none | Stored API token identifier |
+| `[servers."<url>"].token_storage` | `keychain` | `keychain` or `file`; CLI-created tokens use a protected file |
+| `[servers."<url>"].tls_fingerprint` | none | Pinned SHA-256 certificate fingerprint |
+| `[servers."<url>"].guest` | `false` | Connect without an account |
+| `[[servers."<url>".remap]]` | `[]` | `{ from, to }` Published-path substitutions, tried in order |
+| `[servers."<url>".synced.<database>].folded_names` | `true` | Include the Folded-name stream when syncing |
+| `[servers."<url>".synced.<database>].automatic` | `false` | Automatically sync from the desktop app |
+
+Server entries and token IDs are maintained by login and Settings. Local view
+mode, sort, visible columns, thumbnail size, sidebar and Preview preferences
+are saved per Database or Saved search. Local Update schedules are managed by
+`locate64 schedule` or the desktop Settings window.
 
 ### Variables of the system
 
@@ -241,6 +301,7 @@ These belong to libraries locate64 is built with and may change with them:
 | Variable | Used for |
 |---|---|
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (also in lower case) | Desktop app: the proxy for connections to a Server. The CLI's `remote` commands connect directly |
+| `SLINT_BACKEND` | Desktop app: select the Slint rendering backend (e.g. `winit-software`) |
 | `SLINT_SCALE_FACTOR` | Desktop app: overrides the display's scale factor, e.g. `1.5` |
 | `RAYON_NUM_THREADS` | The number of threads a search uses (default: all cores) |
 
@@ -251,10 +312,14 @@ Read while compiling, not by the finished programs. See
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `LOCATE64_VERSION` | `0.0.0-<commit>` | Output package version used by the container build scripts and Docker build arg |
 | `LOCATE64_COMMIT` | the checkout's `HEAD` | The commit shown by `locate64 --version` (12 characters, a `-dirty` suffix is kept). Also a build argument of the [Dockerfile](../Dockerfile) |
 | `LOCATE64_WEB_DIST` | `web/dist` | The web bundle to embed in the binary, relative to the repository |
 | `WASM_BINDGEN` | `wasm-bindgen` from `PATH`, else from `$CARGO_HOME/bin` | The `wasm-bindgen` program for `scripts/build-wasm.sh` |
 | `CARGO_HOME` | `~/.cargo` | Where `scripts/build-wasm.sh` looks for `wasm-bindgen` |
+| `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR` | Cargo defaults | Override Cargo output and build cache directories |
+| `CLOUDFLARED_VERSION` | pinned in `Dockerfile` | Build arg for the bundled cloudflared version; update checksums when changing it |
+| `XWIN_CRT_VERSION_PIN`, `XWIN_SDK_VERSION_PIN` | pinned in `Dockerfile` | Build args for the Windows cross-build CRT and SDK versions |
 
 Packaging, as the release workflow does it (see [Releases](deployment.md#releases)):
 

@@ -1,141 +1,84 @@
 # SSO with authentik
 
-How to sign Users in to the Server through [authentik](https://goauthentik.io)
-with OIDC. The settings themselves are described in
-[OIDC sign-in](deployment.md#oidc-sign-in). Menu names are those of authentik
-2025.x.
-
-The examples use `https://auth.example.com` for authentik and
-`https://files.example.com` as the Server's [Public URL](deployment.md#public-url),
-with the application slug `locate64`.
+Configure OIDC in authentik (2025.x) and locate64. The examples use
+`https://auth.example.com` for authentik and `https://files.example.com` as
+locate64's [Public URL](deployment.md#public-url).
 
 ## 1. Choose the flows
 
-An authentik provider runs three flows. The defaults work; change them only if
-you want to.
-
-- **Authentication flow**: how a User proves who they are (name, password,
-  MFA). Leave it empty to use the brand's default. For a stricter one, go to
-  **Flows and Stages > Flows > Create**, designation *Authentication*, then on
-  its **Stage Bindings** tab bind, in order, an Identification stage, a
-  Password stage, an Authenticator Validation stage (for MFA) and a User Login
-  stage.
-- **Authorization flow**: what happens after sign-in, before going back to the
-  Server. `default-provider-authorization-implicit-consent` goes straight back;
-  `default-provider-authorization-explicit-consent` asks the User to agree
-  first.
-- **Invalidation flow**: the page authentik shows when you sign out of the
-  Server. Choose `default-provider-invalidation-flow`: it
-  shows "You've logged out of locate64." with **Go back to overview**, **Log
-  out of authentik** and **Log back into locate64**. It leaves the authentik
-  session open until you choose **Log out of authentik**.
-  `default-invalidation-flow` instead ends the authentik session at once.
+- **Authentication:** leave empty to use the brand's default flow. For a custom
+  flow, bind Identification, Password, Authenticator Validation (MFA), and
+  User Login stages in order.
+- **Authorization:** `default-provider-authorization-implicit-consent` skips
+  consent; `default-provider-authorization-explicit-consent` asks for it.
+- **Invalidation:** `default-provider-invalidation-flow` displays authentik's
+  logout page and offers to log out of authentik; `default-invalidation-flow`
+  ends the authentik session immediately.
 
 ## 2. Create the application and provider
 
-1. **Applications > Applications > Create with Provider.**
-2. **Application**: name `locate64`, slug `locate64`. Next.
-3. **Provider type**: *OAuth2/OpenID Provider*. Next.
-4. **Provider**:
-   - **Authorization flow**: the one chosen above.
-   - **Client type**: *Confidential*.
-   - Copy the **Client ID** and **Client Secret**.
-   - **Redirect URIs/Origins**: *Strict*,
-     `https://files.example.com/api/v1/oidc/callback` (the Public URL plus
-     `/api/v1/oidc/callback`, base path included). The desktop app signs in
-     through the same callback. No logout redirect URI is needed: after a
-     sign-out authentik shows its own page.
-   - **Signing Key**: pick a certificate, e.g. *authentik Self-signed
-     Certificate*. Without one authentik signs with HS256, which the Server
-     refuses (it accepts only RS256).
-   - **Advanced flow settings > Authentication flow**: the one chosen above,
-     or empty.
-   - **Advanced protocol settings > Subject mode**: see step 4.
-   - Next.
-5. **Configure Bindings** (optional): bind a group or a policy to allow only
-   some authentik users into the application. Next, then **Submit**.
+In **Applications > Applications > Create with Provider**:
 
-The issuer is shown on the provider's page as **OpenID Configuration Issuer**:
-`https://auth.example.com/application/o/locate64/`. Copy it whole, trailing
-slash included: the Server compares it exactly.
+1. Name and slug `locate64`, provider type **OAuth2/OpenID Provider**.
+2. Select the flows above and client type **Confidential**. Copy Client ID
+   and Client Secret.
+3. Set strict Redirect URIs/Origins to
+   `https://files.example.com/api/v1/oidc/callback` (include the base path if
+   configured). The desktop app uses the same callback.
+4. Select a Signing Key certificate to produce RS256 ID tokens. Set Subject
+   mode as described below.
+5. Optionally bind a group or policy to restrict access, then save.
+
+Copy the provider's **OpenID Configuration Issuer**, including its trailing
+slash, e.g. `https://auth.example.com/application/o/locate64/`.
 
 ## 3. Configure the Server
 
 ```yaml
-    environment:
-      LOCATE64_PUBLIC_URL: https://files.example.com
-      LOCATE64_OIDC_ISSUER: https://auth.example.com/application/o/locate64/
-      LOCATE64_OIDC_CLIENT_ID: <Client ID>
-      LOCATE64_OIDC_CLIENT_SECRET: <Client Secret>
-      # Create a User on first sign-in instead of refusing them.
-      LOCATE64_OIDC_AUTO_CREATE: "true"
+environment:
+  LOCATE64_PUBLIC_URL: https://files.example.com
+  LOCATE64_OIDC_ISSUER: https://auth.example.com/application/o/locate64/
+  LOCATE64_OIDC_CLIENT_ID: <Client ID>
+  LOCATE64_OIDC_CLIENT_SECRET: <Client Secret>
+  LOCATE64_OIDC_AUTO_CREATE: "true"
 ```
 
-If authentik uses a certificate from a private CA, mount the CA and set
-`LOCATE64_OIDC_CA_FILE` (see [OIDC sign-in](deployment.md#oidc-sign-in)).
-
-Restart the Server. Its start-up log shows `Authentication: OIDC issuer ...`.
+Mount and set `LOCATE64_OIDC_CA_FILE` when using a private CA. Restart the
+Server and check its OIDC startup log. See [OIDC settings](environment.md#oidc-sign-in)
+for all options.
 
 ## 4. Match authentik users to Users
 
-The Server names the User after the `sub` claim by default. Pick one:
+| Method | Configuration |
+|---|---|
+| Hashed ID (`sub`, default) | Keep authentik's default Subject mode. Enable `LOCATE64_OIDC_AUTO_CREATE` to create Users automatically. |
+| Username | Set Subject mode to the username and create matching Users in locate64. Disable user-controlled username changes in authentik. |
+| Email | Set `LOCATE64_OIDC_USER_CLAIM=email` and `LOCATE64_OIDC_SCOPES=email`. Include `email_verified: true` in the ID token and prevent untrusted address changes. |
 
-- **Let the Server create Users** (simplest): keep authentik's default subject
-  mode (*Based on the User's hashed ID*) and set
-  `LOCATE64_OIDC_AUTO_CREATE=true`. Each authentik user gets a User named by
-  their hashed ID on first sign-in.
-- **Use names you create yourself**: set **Subject mode** to *Based on the
-  User's username* and create each User in the Server with the same name
-  (case matters). Keep *Allow users to change username* off in authentik
-  (**System > Settings**), or a user could rename themselves to someone else.
-- **Use e-mail addresses**: set `LOCATE64_OIDC_USER_CLAIM=email` and
-  `LOCATE64_OIDC_SCOPES=email`. The Server accepts the address only when the
-  token says `email_verified: true`. If authentik's default *email* scope
-  mapping does not, add your own scope mapping (**Customization > Property
-  Mappings**) that sets it, and only if users cannot change their address.
+Usernames and group names are case-sensitive. If customizing email scope
+mappings, configure them in **Customization > Property Mappings**.
 
 ## 5. Give the Admin role (optional)
 
-Members of one authentik group sign in as the Admin.
-
-1. **Directory > Groups > Create**: name `locate64-admins`. Open it, **Users >
-   Add existing user**, and add the people who should be Admin.
-2. On the provider, under **Advanced protocol settings**, keep the *profile*
-   scope mapping selected (it puts the `groups` claim in the token) and
-   *Include claims in id_token* on.
-3. On the Server:
+1. Create a group named `locate64-admins` in **Directory > Groups** and add
+   only administrators.
+2. In the provider's advanced protocol settings, include the `profile` scope
+   mapping and enable **Include claims in id_token** to expose the groups claim.
+3. Configure the Server:
 
    ```yaml
-         LOCATE64_OIDC_SCOPES: profile
-         LOCATE64_OIDC_ADMIN_GROUP: locate64-admins
+   LOCATE64_OIDC_SCOPES: profile
+   LOCATE64_OIDC_ADMIN_GROUP: locate64-admins
    ```
 
-   Add `email` to the scopes if you also use the e-mail claim
-   (`LOCATE64_OIDC_SCOPES: "profile email"`).
-
-The group name must match exactly, case included. Everyone in the group signs in
-as the Admin; the Server's audit log records which authentik user it was. This
-works only once setup is done (the Admin has a password). Removing someone from
-the group does not end an Admin session or API token they already have: revoke
-it in Settings or change the Admin password. A username alone never makes someone Admin: a token that maps to the
-name `admin` is still refused.
-
-The Admin password keeps working as a fallback, for example while authentik is
-down: open `https://files.example.com/?sign-in=password`.
+Use `"profile email"` when matching by email. This grants full Admin access
+once first-run setup is complete. Revoke active sessions/tokens when removing
+Admin access from a provider user. The password fallback is always available
+at `https://files.example.com/?sign-in=password`.
 
 ## 6. Sign in
 
-- **Browser**: open `https://files.example.com`. With OIDC on, the web UI has
-  no password form: it sends you to authentik and back. After signing out, or
-  when sign-in failed, it shows a **Sign in** button instead, so authentik does
-  not sign you straight back in. Signing out takes you to authentik's "You've
-  logged out of locate64." page (see the invalidation flow in step 1). With guest access on you browse as the Guest
-  until you choose **Sign in** in the Account menu; a failed sign-in shows as a
-  notice there.
-- **Desktop app**: **Add Server**, enter the address, **Sign in with SSO**.
-- **Admin without the admin group**: open
-  `https://files.example.com/?sign-in=password` and sign in with the Admin
-  password.
-
-If it fails, the web UI says so briefly; the Server's log says why (wrong
-issuer, unknown User, ...) and authentik's **Events > Logs** shows its side.
+Open the web UI, or choose **Add Server > Sign in with SSO** in the desktop app.
+The browser redirects to authentik. Sign-out follows the invalidation flow;
+Guest access allows browsing until the User chooses Sign in. For problems,
+check the Server logs and authentik's **Events > Logs**.

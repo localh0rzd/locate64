@@ -1,10 +1,8 @@
 # locate64 — Design
 
-Status: agreed in design session, 2026-11-18. Vocabulary follows [CONTEXT.md](../CONTEXT.md). Key trade-offs are recorded in [docs/adr/](adr/).
-
-locate64 is a cross-platform successor to locate32: a file-name index that also records sizes and timestamps, searchable from a CLI, a native GUI and a web app — locally, against a Server, or against a Synced index of a Server's Database.
-
----
+Architecture and domain design. See [CONTEXT.md](../CONTEXT.md) for vocabulary,
+[ADRs](adr/) for decisions, and the [configuration reference](environment.md)
+for supported settings.
 
 ## 1. Scope
 
@@ -35,8 +33,6 @@ No native mobile apps.
 - **After v1:** live content search ("grep the Hits"); change-journal / watcher based incremental Updates (NTFS USN/MFT, FSEvents, fanotify); Linux service menus (KDE, Thunar) and macOS Services in the context menu; optional trigram index for native clients.
 - **Out of scope:** indexed full-text search; locate32 database import; Office document previews; native mobile apps.
 
----
-
 ## 2. Architecture
 
 Everything is written in **Rust** around one core crate (ADR-0001).
@@ -56,8 +52,6 @@ web/                Svelte web UI, embedded into the server binary
 - **Binaries:** `locate64` (CLI and `serve`) and `locate64-gui`. Both can use local Databases, one or more Servers, or both at once.
 - **Licence:** core crates are MIT OR Apache-2.0. The GUI uses Slint under its royalty-free licence (or GPLv3).
 - **GUI toolkit:** Slint (ADR-0002). The web UI is a separate, thin Svelte app; logic lives in the core.
-
----
 
 ## 3. Index
 
@@ -86,9 +80,7 @@ Not stored: atime, owner, mode, inode numbers.
 
 - Columns, memory-mappable, in **stable path order** (depth-first, sorted by name). Parent references are positions in that order, not volatile IDs, so a local change only moves nearby bytes. This is what makes chunked sync efficient (ADR-0004).
 - Name blob: all names back to back, with an offset column. An optional **Folded-name** column exists when the Database has a Transform.
-- **Folder size** is a derived column, never stored in an Export or synced (ADR-0010). It is one backwards pass over the size column in path order, each Entry adding its size to its parent: O(n), roughly 20–50 ms for 10M Entries natively. It is computed wherever an Index is loaded: after an Update, after a sync, and when the server builds each Rule set's Export, so totals only ever include Entries the Rule set can see. Native local Databases may cache it in a file next to the local Index file.
-  - Counts apparent size (file length), not allocated blocks. Symlinks count as 0 and are never followed. Excluded subtrees and other filesystems are not indexed and so not counted. Hard links are counted once per link. The UI calls it "indexed size" in tooltips so it is not mistaken for `du`.
-  - The same pass also yields a per-folder Entry count.
+- **Folder size** is derived on load with a backwards O(n) pass over Entries. It includes only visible indexed Entries, counts apparent file length, counts hard links independently, and skips symlink contents. The same pass computes each folder's Entry count. Native local Indexes may cache the totals alongside the Index; Exports omit them (ADR-0010).
 - Search is a **multi-threaded SIMD scan** of the name blob; there is no auxiliary index (ADR-0003). Target: 10M Entries in under 100 ms natively; roughly 100–300 ms single-threaded in WASM. 100M+ Entries is a stretch goal and may need sharding.
 
 ### Text matching
@@ -101,8 +93,6 @@ Not stored: atime, owner, mode, inode numbers.
 - Hits: a Hit that matched only through its Folded name carries that flag and the Folded name. Highlight ranges always refer to the original name: a Folded-only match highlights nothing in the name, while other terms of the same Query that match the original name are still highlighted. Ranked order takes, per term, the better of its original-name and Folded-name class (a Folded-name match is not demoted).
 - Changing a Database's Transform requires a full Update.
 
----
-
 ## 4. Query language
 
 One grammar, parsed in the core and shared by every client. GUI and web filter widgets only edit the Query string. CLI flags are shorthand that get translated into it.
@@ -113,33 +103,22 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 
 - **Bare terms** match the name: substring by default; `*`/`?` wildcards turn the term into a whole-name glob. A term that contains a path separator matches the full path.
 - Terms are **ANDed**. `-term` negates. `OR` and parentheses group alternatives.
-- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (see below), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
-- `size:` grammar: `N` (exact), `>N`, `<N`, `>=N`, `<=N`, or an inclusive range `A..B` (both ends required, `A <= B`). `N` is digits with an optional unit `K`, `M`, `G` or `T` (case-insensitive, binary multiples: `K` = 1024); a bare number is bytes. No other unit spellings (`GB`, `KiB`) and no decimals; a bad value is a parse error positioned at the offending bound. By default `size:` matches files only (never folders or symlinks). It matches folders by Folder size when a positive `type:dir` is among the operands of the same or an enclosing AND (a parenthesised group counts: `(type:dir foo) size:>1G`). The scope is inherited by everything nested in that AND, including `-size:` and `OR` groups; `OR` alternatives are scoped independently (`(type:dir size:>1G) OR size:>10M` is files-only on the right), and a negated `-type:dir` never scopes its siblings.
-- `path:` takes a value starting with `/` (or a drive such as `C:/`) as a **subtree**: the directory itself and everything beneath it (a trailing `/` is ignored; whole path components are matched, so `path:/srv/media` matches neither `/srv/media-old` nor `/srv/medi`, and `path:/srv/med` does not match `/srv/media`). Any other value is a substring of the Published path. No wildcards; case-insensitive unless a bare `case:` is present.
-- `ext:` takes one extension or a comma list (`ext:mkv,mp4`; a leading `.` is allowed), always case-insensitive. The extension is the text after the name's last `.`; a dotfile such as `.mkv` has none. It applies to every Entry type. An empty item is a parse error.
-- `type:file|dir|link` selects the Entry type.
-- `db:name` restricts to the Database of that name (exact match). It is evaluated per Database, so it composes with `-`, `OR` and parentheses. The parser accepts any name; checking it against the configured Databases is a separate step (`Databases::check`), which rejects an unknown name with an error positioned at the name (just inside the quote when quoted). A configured Database that has no usable Index still counts as known.
-- `source:name` is accepted so that Queries written for multi-Source clients parse. `source:local` (any casing) has no effect. Any other value evaluates as false for every Entry (so `source:x` matches nothing and `-source:x` matches everything) and is reported as an unavailable-Source warning positioned at the value.
-- A search over several Databases (`Databases::search`) merges every Database's Hits into one list in the requested order (Ranked order or a column sort, then Published path, then Database order) and applies the limit to the merged list. Each Hit names its Database. A Database that has never been updated, or whose Index cannot be read, is reported as a warning next to the Hits and never blocks the others.
-- `modified:` / `created:` compare against the Entry's mtime / birth time. Times have one-second resolution. Calendar dates count days in the **Query time zone** (the searcher's IANA zone, see [ADR 0013](adr/0013-query-dates-in-the-searchers-time-zone.md)); relative ages and "now" have no zone. Values:
-  - a date `YYYY`, `YYYY-MM` or `YYYY-MM-DD` (zero-padded, validated), meaning that whole year, month or day in the Query time zone (a range across a daylight-saving change still starts and ends at local midnight; a day whose midnight does not exist starts at the first instant that does); bare, it matches that period;
-  - a relative age `N` followed by `h`, `d` or `w` (hours, days, weeks; no month or year units), measured back from "now";
-  - an optional `>`, `>=`, `<`, `<=` in front; or a range `A..B` with both ends required.
-  - On dates, `>2024-03` means after the end of March, `<2024-03` before its start, `>=` and `<=` include the period. In a range both ends are inclusive and cover whole periods, so `2024-03..2024-06` runs from 1 March 00:00:00 to 30 June 23:59:59 local time. Ends run oldest first (`14d..7d`), may mix dates and relative ages, and a start later than its end is a parse error when both ends are dates or both are relative; an inverted mixed range (e.g. `2030..7d`) is not rejected and simply matches nothing.
-  - A relative value is an age: bare `7d` and `<=7d` mean "at most 7 days old", `<7d` younger than, `>7d` older than, `>=7d` at least that old. Future times count as age zero, so `7d` includes them.
-  - Directories and links have an mtime, so `modified:` applies to every type. `created:` is false for an Entry with no birth time, which is therefore excluded (and included by `-created:...`).
-  - The Query time zone is part of the search context too (`SearchContext::zone`, a `QueryZone`): parsing is zone-free, so one parsed Query serves searchers in different zones. Local search (GUI, CLI) uses the system zone, and UTC when it cannot be found. A Server search uses the zone named by the optional request field `"time_zone"` (see Server search API): the GUI and the CLI send the system zone's name, and the web host will send the browser's through the `time_zone` of `StartServerSearch` (the model takes it from `Platform::time_zone`).
-  - "Now" is part of the search context (`SearchContext::now`), so tests and callers can fix it; `Index::search` (system clock, read once per search) exists only with the `native` feature, because `SystemTime::now` panics on wasm32; WASM callers use `search_with`.
+- `regex:^IMG_\d+` matches a regular expression on names (or full paths when the expression contains `/`). `case:term` forces a case-sensitive term; bare `case:` applies query-wide. `fold:off` disables Folded-name matching for that Query.
+- `size:` accepts `N`, `>N`, `<N`, `>=N`, `<=N`, or `A..B` (inclusive, both bounds required). `N` is an integer byte count with an optional binary suffix `K`, `M`, `G` or `T`. With a positive `type:dir` in the same or enclosing AND, size uses Folder size; otherwise it matches files. AND scopes propagate to nested operands, OR branches have independent scope, and `-type:dir` does not set scope.
+- `path:` matches whole Published path components when absolute (including Windows drives); otherwise it is a case-insensitive substring. Trailing slashes are ignored; wildcards are unsupported. Bare `case:` makes path comparison case-sensitive.
+- `ext:mkv,mp4` matches extensions case-insensitively (leading dot optional); dotfiles alone have no extension. Empty list items are invalid.
+- `type:file|dir|link` selects Entry type. `db:name` restricts the exact Database name. Unknown Databases produce a query error. `source:local` is unrestricted in the core; unavailable Sources produce a warning and match nothing.
+- Multi-Database searches merge Hits in the requested order, then by Published path and Database order, applying the limit to that merged list. Missing or unreadable Indexes produce warnings.
+- `modified:` and `created:` compare mtime or birth time (second resolution). Values can be calendar periods (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`), ages (`7h`, `7d`, `7w`), comparisons, or inclusive ranges with both bounds. Dates use the Query time zone (default UTC on the Server). For dates, `>2024-03` means after March, `>=` includes it, and ranges include entire end periods. For ages, `7d` and `<=7d` mean at most seven days old, `>` means older; future times count as age zero. Ranges run oldest first (`14d..7d`), may mix dates and ages, and inverted mixed ranges match nothing. Directory and link mtime can match; missing birth times never match `created:` unless negated.
+- Local clients use the system zone (UTC fallback); remote clients send `time_zone` from the searcher's system or browser (ADR 0013). WASM supplies both time zone and “now” through `SearchContext`.
 - Case-insensitive by default.
-
----
 
 ## 5. Server
 
 ### Configuration and scheduling
 
 - State lives in SQLite under the data directory: Users, Access rules, Databases, Roots, schedules, Saved searches.
-- `locate64 serve --config seed.toml` seeds state declaratively. Every key also has a `LOCATE64_*` environment variable. The exception is `LOCATE64_UPDATE_POLL_MS`, an undocumented test-only hook of `locate64 update`.
+- `locate64 serve --config seed.toml` seeds state declaratively. Most settings also have `LOCATE64_*` variables; the [configuration reference](environment.md) lists all options and seed-only fields.
 - Desktop and standalone setups use a TOML config, which the GUI edits.
 - The Server runs Updates with its own scheduler. On the desktop, the installer offers to register an OS timer (systemd user timer, Task Scheduler or launchd) that runs `locate64 update`.
 
@@ -165,11 +144,7 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
   - a request field `"stream": false` opts out and always gets JSON pages; a stream that ends without a trailer is incomplete;
   - a configurable per-User limit on concurrent searches (default 4) is refused with `429 too_many_searches`.
 - An optional request field `"time_zone"` names the searcher's IANA time zone (`Asia/Tokyo`), in which calendar dates of `modified:` / `created:` count days (ADR 0013). It is UTC when absent, never the Server's own zone. An unknown name is `400 invalid_request`.
-- **Web links** (ADR-0016, setup in `docs/deployment.md`): every Hit the Server returns (paged, Streaming mode) may carry an optional string field `web_link`, the address of the file on a web file server; it is absent when no link matches. A Hit may also carry an optional string field `web_folder_link`, the address of its folder (a file gives the folder it lies in, a folder gives itself, a symlink counts as a file; always ending in `/`); it is absent when `web_link` is, and for a file or symlink exactly at a link's prefix unless some rule covers its parent folder. Neither depends on the viewer's Permission. Three endpoints:
-  - `GET /api/v1/web-links`: for a User `{"admin": [...], "own": [...]}`; for the Guest `{"admin": [...]}`, only the prefixes it can see. Each link is `{"prefix", "url"}`.
-  - `PUT /api/v1/admin/web-links` (Admin): body `{"links": [...]}` replaces the Admin's list and returns `{"admin": [...]}`.
-  - `PUT /api/v1/web-links/own` (any User, not the Guest): the same for the caller's own list, returning `{"own": [...]}`.
-  - A bad list is `400 invalid_web_links` with `args.errors` of `{"field": "links[i].prefix"|"links[i].url", "problem": "invalid_prefix"|"invalid_url"|"duplicate_prefix"}`; nothing is stored.
+- **Web links** (ADR-0016): Hits may include `web_link` and `web_folder_link` (the containing folder, or the folder itself, with a trailing slash). They are independent of metadata/content Permission. Admins manage the shared list via `PUT /api/v1/admin/web-links`, Users manage their own via `PUT /api/v1/web-links/own`; `GET /api/v1/web-links` returns visible rules. Each link has `prefix` and `url`. Invalid lists return `400 invalid_web_links`. See [configuration](deployment.md#web-links).
 - Hit cap: configurable, default 1M. Beyond it the response reports "1M+, refine your Query".
   - In Streaming mode a capped result holds the *first* `max_hits` Hits found, unsorted, not the best `max_hits` as in paged mode (the stream is unsorted, so nothing better is known); the trailer's `capped: true` and `complete: false` flag this.
 - **Narrowing locally:** if the previous result was complete (not capped) and the new Query only narrows it, the client filters the Hits it already has without asking the server.
@@ -194,8 +169,6 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 - Folded names form a **separate Chunk stream**, so clients can skip them.
 - Chunks unused by the last N Index versions are garbage-collected.
 
----
-
 ## 6. Clients
 
 ### Common
@@ -213,30 +186,15 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 
 ### Search window
 
-Agreed in design session, 2026-11-19. The GUI and the web app share one layout; native-only and web-only parts are marked. Settings (Databases, Roots, Transforms, Servers, Remap rules, schedules) are a separate window, reached via ⚙ / Tools.
+Native and web clients share the search/Settings model, with the following views:
 
-- **Style:** dense content in a modern shell — a compact table with filter chips, not a card layout. One search per window (no tabs in v1). Light/dark follows the OS, with an override.
-- **Header (web only):** Server name, User menu (API tokens, account Saved searches, sign out), language picker. On native these items live in each Server's ⋯ menu in the sidebar.
-- **Query field:**
-  - Searches as you type (~150 ms debounce) for local Databases and Synced indexes; Server search runs on a typing pause or Enter.
-  - Autocomplete for modifiers; History dropdown (↓ or Ctrl+H); ☆ saves the current search.
-- **Filter chips:** Type, Size, Modified, Ext, plus "+ filter" for Created, Path, Regex, Case, Fold. Sync is two-way: a chip writes its modifier into the Query, and a typed modifier lights up its chip. A modifier a chip cannot represent (e.g. inside an `OR` group) shows the chip as "custom".
-- **View switcher:** segmented Details | List | Thumbnails at the right of the toolbar (Ctrl+1/2/3); a size slider appears in Thumbnails view, and the tiles follow it while it is dragged. The Preview toggle and ⚙ follow as icon buttons and end the toolbar; on phones ⚙ is only in the Tools menu.
-- **Sidebar** (collapsible, Ctrl+B):
-  - Sources tree: each Server with its Databases. Every row has a checkbox, health and "last synced" state, Update progress and a ⋯ menu.
-  - Web: a per-Database "search locally" toggle that shows the Export size before downloading and never syncs automatically on metered connections.
-  - Saved searches below the Sources.
-- **Results:**
-  - Details columns: Name (with icon), Path, Size (Folder size for folders; sorting by Size mixes folders and files), Modified, Source (shown only when more than one Source is active). Optional: Created, Ext, Type, Flags. Path shows the remapped path when a Remap rule matches, with the Published path in a tooltip.
-  - **Ranked order** by default; clicking a column header switches to a plain column sort.
-  - In Streaming mode, Hits are inserted in sorted position, but the row in view or selected stays anchored; a "↑ N new above" pill jumps to the top.
-  - Matched text is highlighted in Name and Path. A Hit that matched only through its Folded name gets a ≈ marker, with the Folded name in a tooltip.
-- **Start panel** when there is no Query: recent History, Saved searches, a syntax cheat sheet and Source status.
-- **Action bar** on selection, alongside the context menu: Open, Open folder, Copy path, Open with ▸ (native); Download, `locate64://` link (web). File actions are greyed out, with a tooltip, when no Remap rule reaches a local path; Copy path always works.
-- **Preview pane:** right side; for a folder it shows "Folder · N Entries · Folder size"; toggled by Space or a toolbar button, resizable, remembered per Database or Saved search.
-- **Status bar:** Hit count ("1M+ — refine your Query" when capped), time taken, selection count and total size (folders count with their Folder size); during Streaming mode, progress and Cancel (or Esc); Source-health warnings, e.g. "1 Source unreachable — showing Synced index from 2 h ago" (also shown as an icon in the sidebar).
-- **Keyboard:** typing anywhere goes to the Query; ↓ moves into the results, Esc goes back (or cancels a Stream). In results: Enter opens, Ctrl+Enter opens the containing folder, Ctrl+C copies path(s), Space toggles Preview, Shift+F10 / Menu key opens the context menu. Ctrl+L focuses the Query, Ctrl+S saves the search. On macOS, Ctrl becomes Cmd.
-- **Mobile web:** Query field, a sideways-scrolling chip row, and results as two-line rows (name + icon; path · size · date). No Details table on phones. Sources and Preview open as sheets; the Action bar sticks to the bottom.
+- Query field searches while typing (~150 ms debounce locally); Enter starts remote search. Modifier autocomplete, History (Down/Ctrl+H), and Saved searches (star/Ctrl+S).
+- Filter chips synchronize with the Query (Type, Size, Modified, Ext; additional Created, Path, Regex, Case and Fold). "Custom" represents a modifier too complex for its chip.
+- Details, List and adjustable Thumbnails (Ctrl+1/2/3). The sidebar (Ctrl+B) contains Sources, health, Update controls and Saved searches; the web offers per-Database local sync.
+- Details columns include Name, Path, Size, Modified, Source and optional Created, Ext, Type, Flags. Ranked order is default; column clicks choose a plain sort. Match ranges are highlighted; Folded-only matches show an ≈ marker.
+- Streaming preserves the viewed or selected row position; the status bar reports Hits, elapsed time, selection, progress and Source warnings.
+- Preview (Space) shows content or folder totals. Actions include Open, Open folder, Copy path, Open with, Download and `locate64://` links when supported. Local actions require a reachable remapped path.
+- Ctrl+L focuses Query; Down enters results; Escape returns or cancels an active search; Enter opens, Ctrl+Enter opens the folder, Ctrl+C copies paths. Shift+F10 opens the context menu. macOS uses Cmd. Mobile web uses two-line rows and Sources/Preview sheets.
 
 ### CLI
 
@@ -265,39 +223,16 @@ Agreed in design session, 2026-11-19. The GUI and the web app share one layout; 
 - **Open:** copy the remapped path, or use a `locate64://` link, a protocol the native GUI registers.
 - Previews use the browser's own media players and pdf.js. The bundled icon set is always used.
 
----
-
 ## 7. Deployment
 
-### Bare metal
+See [deployment.md](deployment.md) for native Services, Docker, proxy,
+authentication and release steps. All environment and TOML settings are in
+[environment.md](environment.md).
 
-- TLS is built in (rustls with the `aws-lc-rs` provider) and uses cert/key files.
-- The key exchange is the hybrid post-quantum X25519MLKEM768 (TLS 1.3) whenever the other side supports it, else a classical one. Certificates and their signatures stay classical.
-- If no certificate is configured, the server generates a **self-signed certificate** on first run and prints its fingerprint. Native clients pin it on first use.
-- `--insecure-http` allows plain HTTP for LAN or proxy setups.
-- No built-in ACME.
-
-### Docker
-
-- Multi-arch image (amd64, arm64) on GHCR: a static musl binary on a distroless base. A `-ffmpeg` tag adds video thumbnails.
-- Image defaults:
-  - `LOCATE64_TLS=off`
-  - `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12`
-  - `LOCATE64_BASE_PATH` for hosting under a subpath (unset = root)
-- Volumes:
-  - `/config` for SQLite, the Chunk store and the thumbnail cache;
-  - Roots mounted read-only under `/data/...`, with the Published path set to the host or NAS path.
-- `PUID`/`PGID`, a `/healthz` endpoint and a Docker `HEALTHCHECK`.
-- Example `compose.yaml` files:
-  - **Traefik:** labels, plus an optional forward-auth middleware;
-  - **Caddy:** `reverse_proxy` + `flush_interval -1`.
-
-### Releases
-
-- GitHub releases (static binaries for every target), Homebrew and Scoop.
-- Other channels are left to the community.
-
----
+Native HTTPS uses rustls/aws-lc-rs, with hybrid X25519MLKEM768 when supported.
+The Server generates a localhost certificate on first start unless a custom
+certificate is configured. TLS termination and ACME can be handled by a proxy.
+Docker provides amd64/arm64 distroless images and the FFmpeg variant.
 
 ## 8. Open risks
 
