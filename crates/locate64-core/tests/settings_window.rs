@@ -1,8 +1,8 @@
 use crate::common;
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, FieldId, MessageArg,
-    Platform, RevokeFailure, Secret, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev, SignInFailure,
+    CloseAnswer, ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, FieldId,
+    MessageArg, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_core::{Config, ConfigError, TokenStorage};
 
@@ -1641,4 +1641,251 @@ fn without_a_local_data_directory_there_is_nothing_to_open() {
     assert_eq!(w.view().local_data_dir, None);
     w.send(Ev::OpenLocalDataDirRequested);
     assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn a_database_removed_before_it_was_answered_does_not_come_back_after_a_reload_and_a_failure() {
+    let mut w = window(DOC);
+    w.send(Ev::AddDatabase);
+    let added = w.view().databases.last().unwrap().clone();
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(added.id),
+        path: common::root("/added"),
+    });
+    let adding = write_id(&w.drain_commands());
+    w.send(Ev::RemoveDatabaseRequested { database: added.id });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    let removing = write_id(&w.drain_commands());
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "**/one".into(),
+    });
+    let third = write_id(&w.drain_commands());
+    // the file changes outside: one write carries everything again
+    let outside = pdoc().replace("\"kept\"", "\"changed\"");
+    w.send(Ev::ConfigReloaded {
+        text: outside.clone(),
+    });
+    let fourth = write_id(&w.drain_commands());
+    for id in [adding, removing, third] {
+        w.send(Ev::ConfigWriteRefused {
+            id,
+            current: outside.clone(),
+        });
+    }
+    w.send(Ev::ConfigWriteFailed { id: fourth });
+    assert_eq!(names(&w), ["media", "docs"]);
+    w.drain_commands();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "**/two".into(),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        !config_text(&cmds).contains("[databases.database]"),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn a_late_refusal_of_a_write_a_reload_replaced_does_not_turn_the_view_back() {
+    let (mut w, _, b) = two_writes();
+    // the watcher reports a newer file that has both renames: nothing is left
+    // to write
+    let newer = b.replace("\"kept\"", "\"newer\"");
+    w.send(Ev::ConfigReloaded {
+        text: newer.clone(),
+    });
+    assert!(w.drain_commands().is_empty());
+    // what the host found when it refused the first one is older than that
+    let older = pdoc().replace("\"kept\"", "\"older\"");
+    w.send(Ev::ConfigWriteRefused {
+        id: 1,
+        current: older.clone(),
+    });
+    w.send(Ev::ConfigWriteRefused {
+        id: 2,
+        current: older,
+    });
+    assert_eq!(names(&w), ["movies", "notes"]);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn globs_added_while_writes_are_in_flight_are_not_taken_for_the_ones_they_stand_beside() {
+    let mut w = window(
+        "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\nexclude = [\"**/g2\", \"**/g3\"]\n",
+    );
+    let root = w.view().databases[0].roots[0].id;
+    let globs = |w: &SettingsWindow| -> Vec<String> {
+        w.view().databases[0].roots[0]
+            .exclude
+            .iter()
+            .map(|g| g.glob.clone())
+            .collect()
+    };
+    w.send(Ev::ExcludeRemoved { root, index: 1 });
+    w.send(Ev::ExcludeAdded {
+        root,
+        glob: "**/a21".into(),
+    });
+    let file = config_text(&w.drain_commands());
+    w.send(Ev::ExcludeAdded {
+        root,
+        glob: "**/a22".into(),
+    });
+    w.send(Ev::ExcludeRemoved { root, index: 0 });
+    w.drain_commands();
+    // the file has what an older write made, and a change from outside
+    w.send(Ev::ConfigReloaded {
+        text: format!("outside = 1\n{file}"),
+    });
+    assert_eq!(globs(&w), ["**/a21", "**/a22"]);
+}
+
+#[test]
+fn an_index_is_still_deleted_when_the_write_carrying_the_deletion_fails_after_the_file_lost_the_database()
+ {
+    let mut w = window(DOC);
+    let remove = |w: &mut SettingsWindow, name: &str| {
+        let database = row(w, name);
+        w.send(Ev::RemoveDatabaseRequested { database });
+        w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+        write_id(&w.drain_commands())
+    };
+    let first = remove(&mut w, "media");
+    let second = remove(&mut w, "docs");
+    // the file has lost the first one, and has a change from outside
+    let without_media = {
+        let doc = pdoc();
+        let from = doc.find("# the media disk").unwrap();
+        let to = doc.find("[databases.docs]").unwrap();
+        format!("outside = 1\n{}{}", &doc[..from], &doc[to..])
+    };
+    w.send(Ev::ConfigReloaded {
+        text: without_media.clone(),
+    });
+    let third = write_id(&w.drain_commands());
+    for id in [first, second] {
+        w.send(Ev::ConfigWriteRefused {
+            id,
+            current: without_media.clone(),
+        });
+    }
+    w.send(Ev::ConfigWriteFailed { id: third });
+    let deleted: Vec<String> = w
+        .drain_commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::DeleteIndex { database } => Some(database),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deleted, ["media"]);
+    // the removal that did not happen is taken back, the other is not
+    assert_eq!(names(&w), ["docs"]);
+}
+
+#[test]
+fn discarding_a_refused_published_path_leaves_the_default_following_the_scan_path() {
+    let mut w = window(
+        "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/r8\"\n\n[[databases.media.roots]]\nscan_path = \"/r12\"\n",
+    );
+    let second = w.view().databases[0].roots[1].id;
+    let commit = |w: &mut SettingsWindow, field: FieldId, value: String| {
+        w.send(Ev::FieldEdited {
+            field: field.clone(),
+            value,
+        });
+        w.send(Ev::FieldCommitted { field });
+    };
+    commit(&mut w, FieldId::PublishedPath(second), common::root("/r8/"));
+    assert!(w.drain_commands().is_empty(), "refused as a duplicate");
+    commit(&mut w, FieldId::ScanPath(second), common::root("/r6"));
+    let id = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWritten { id });
+    w.send(Ev::CloseRequested);
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
+    let root = w.view().databases[0].roots[1].clone();
+    assert!(root.published_is_default);
+    assert_eq!(root.published_path, root.scan_path);
+}
+
+#[test]
+fn a_glob_typed_on_past_our_own_write_stays_one_row_in_conflict() {
+    let mut w = window(
+        "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\nexclude = [\"**/a\"]\n",
+    );
+    let root = w.view().databases[0].roots[0].id;
+    let field = FieldId::Exclude(root, 0);
+    w.send(Ev::FieldEdited {
+        field: field.clone(),
+        value: "**/g".into(),
+    });
+    w.send(Ev::FieldCommitted {
+        field: field.clone(),
+    });
+    let file = config_text(&w.drain_commands());
+    w.send(Ev::FieldEdited {
+        field,
+        value: "**/gt".into(),
+    });
+    w.send(Ev::ConfigReloaded {
+        text: format!("outside = 1\n{file}"),
+    });
+    let globs = w.view().databases[0].roots[0].exclude.clone();
+    let shown: Vec<&str> = globs.iter().map(|g| g.glob.as_str()).collect();
+    assert_eq!(shown, ["**/gt"]);
+    assert_eq!(globs[0].conflict.as_deref(), Some("**/g"));
+}
+
+#[test]
+fn no_index_is_deleted_for_a_database_an_older_write_put_into_the_file_after_a_reload() {
+    let mut w = window(DOC);
+    let media = row(&w, "media");
+    rename(&mut w, media, "movies");
+    let mut ids = vec![write_id(&w.drain_commands())];
+    let outside = format!("outside = 1\n{}", pdoc());
+    let reload = |w: &mut SettingsWindow| {
+        w.send(Ev::ConfigReloaded {
+            text: outside.clone(),
+        });
+        w.drain_commands()
+    };
+    // the rename, planned again on the file's text
+    let cmds = reload(&mut w);
+    ids.push(write_id(&cmds));
+    let renamed = config_text(&cmds);
+    // enough writes for that text to be forgotten as one of ours
+    for i in 0..9 {
+        w.send(Ev::GlobalExcludeAdded {
+            pattern: format!("**/p{i}"),
+        });
+        ids.push(write_id(&w.drain_commands()));
+    }
+    let database = row(&w, "movies");
+    w.send(Ev::RemoveDatabaseRequested { database });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    ids.push(write_id(&w.drain_commands()));
+    ids.push(write_id(&reload(&mut w)));
+    let last = ids.pop().unwrap();
+    for (n, id) in ids.into_iter().enumerate() {
+        w.send(match n {
+            1 => Ev::ConfigWritten { id },
+            0 => Ev::ConfigWriteRefused {
+                id,
+                current: outside.clone(),
+            },
+            _ => Ev::ConfigWriteRefused {
+                id,
+                current: renamed.clone(),
+            },
+        });
+    }
+    w.send(Ev::ConfigWriteFailed { id: last });
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::DeleteIndex { .. })),
+        "{cmds:?}"
+    );
 }

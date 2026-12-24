@@ -2845,6 +2845,12 @@ pub struct SettingsWindow {
     /// The close question lists commits still queued: Discard drops them.
     asked_queued: bool,
     next_write_id: u64,
+    /// Writes with a lower id were issued before, or by, the last reported
+    /// change.
+    first_write_since_reload: u64,
+    /// What the file held when the host last said, by any of its answers or
+    /// reports. `disk` is what the next write is planned on and may be older.
+    told: String,
     write_error: Option<Message>,
     /// What the file holds once the writes in flight have landed: the text
     /// last read from it, or the text of the newest write. The base of the
@@ -3143,8 +3149,10 @@ impl SettingsWindow {
             close_question: None,
             asked_queued: false,
             next_write_id: 1,
+            first_write_since_reload: 1,
             write_error: None,
             disk: config_text.to_string(),
+            told: config_text.to_string(),
             refused_in_a_row: 0,
             unsaved: ConfigPatch::default(),
             landed_deletions: BTreeSet::new(),
@@ -4384,10 +4392,16 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::ConfigReloaded { text } => {
+                self.told.clone_from(&text);
                 self.global_error = None;
-                self.config_reloaded(&text, true)
+                if self.config_reloaded(&text, true) {
+                    // what the host found for a write issued before this is
+                    // older than what the file has now
+                    self.first_write_since_reload = self.next_write_id;
+                }
             }
             SettingsWindowEvent::ConfigObserved { text } => {
+                self.told.clone_from(&text);
                 if self.pending_writes.is_empty() {
                     if text == self.applied.to_string() {
                         self.echoes.clear();
@@ -4673,6 +4687,9 @@ impl SettingsWindow {
                 };
                 // the answers come in order: older ones are as good as answered
                 let done: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+                if let Some(written) = done.last() {
+                    self.told.clone_from(&written.text);
+                }
                 self.refused_in_a_row = 0;
                 // the limit is announced only now that the file has it
                 if let Some(limit) = done.last().map(|w| w.history_limit)
@@ -4704,6 +4721,7 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::ConfigWriteRefused { id, current } => {
+                self.told.clone_from(&current);
                 self.config_write_refused(id, &current)
             }
             SettingsWindowEvent::SecretStoreFailed { url, token_id } => {
@@ -5368,13 +5386,14 @@ impl SettingsWindow {
     }
 
     /// `echo_ok`: a text of ours that comes back is our own write's echo, not a change.
-    fn config_reloaded(&mut self, text: &str, echo_ok: bool) {
+    /// Returns whether `text` was news: readable, and not a text of ours.
+    fn config_reloaded(&mut self, text: &str, echo_ok: bool) -> bool {
         let doc: DocumentMut = match text.parse() {
             Ok(doc) => doc,
             Err(_) => {
                 self.external_error =
                     Some(Message::plain("settings-error-external-config-invalid"));
-                return;
+                return false;
             }
         };
         self.external_error = None;
@@ -5391,13 +5410,13 @@ impl SettingsWindow {
             self.echoes.drain(..self.echoes.len() - 1);
         }
         if echo {
-            return;
+            return false;
         }
         if !self.pending_writes.is_empty() {
             // writes in flight were planned on an older text: what they
             // changed goes on top of the file's, and one write carries it all
             self.rebase(text, doc);
-            return;
+            return true;
         }
         let mut doc = doc;
         let mut unsaved = std::mem::take(&mut self.unsaved);
@@ -5419,6 +5438,7 @@ impl SettingsWindow {
         if !self.save() {
             self.unsaved = unsaved;
         }
+        true
     }
 
     /// `current` is what the file holds and the writes in flight were not
@@ -5584,12 +5604,14 @@ impl SettingsWindow {
         if self.pending_writes[i].superseded {
             // the write that replaced it was planned on a newer text. This
             // file may be newer still, unless a newer write that has not been
-            // replaced is still to be answered: its answer is the news
+            // replaced is still to be answered: its answer is the news. What
+            // was found for a write issued before the last reload is not
+            let stale = id < self.first_write_since_reload;
             let answered = self.pending_writes.remove(i);
             // that text never was the file's
             self.echoes.retain(|e| *e != answered.text);
             let decided = self.pending_writes.iter().skip(i).any(|w| !w.superseded);
-            self.superseded_answered(i, answered, (!decided).then_some(current));
+            self.superseded_answered(i, answered, (!decided && !stale).then_some(current));
             return;
         }
         let Ok(doc) = current.parse::<DocumentMut>() else {
@@ -5662,8 +5684,14 @@ impl SettingsWindow {
                 }
             });
         }
-        // rows that were never written stay as the user's drafts
-        rows.extend(taken.into_iter().flatten().filter(|d| d.applied.is_none()));
+        // rows that were never written stay as the user's drafts, unless the
+        // user removed them
+        rows.extend(
+            taken
+                .into_iter()
+                .flatten()
+                .filter(|d| d.applied.is_none() && d.live()),
+        );
         self.databases = rows;
         if self
             .pending_removal_row
@@ -6034,7 +6062,20 @@ impl SettingsWindow {
         self.conflicts.retain(|f| !is_ours(f));
         let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
         let ext_refs: Vec<&str> = ext.iter().map(String::as_str).collect();
-        let pairs = match_by(&base_refs, &ext_refs, true);
+        let mut pairs = match_by(&base_refs, &ext_refs, true);
+        // a glob we hold already, as another entry, is not the file's new value
+        // of this one (one of our writes put it there)
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            let held_elsewhere = |g: &String| {
+                state
+                    .iter()
+                    .enumerate()
+                    .any(|(k, ours)| ours == g && at.get(k).copied().flatten() != Some(i))
+            };
+            if pair.is_some_and(|j| ext[j] != base[i] && held_elsewhere(&ext[j])) {
+                *pair = None;
+            }
+        }
         // what we removed and the file still has as it was stays removed
         let dropped: BTreeSet<usize> = (0..base.len())
             .filter(|i| !at.contains(&Some(*i)))
@@ -6867,8 +6908,16 @@ impl SettingsWindow {
             self.hand_on_patch(i, failed.patch);
             return;
         }
-        // the file is as it was before this write
+        // the next write is planned on what this one was planned on
         self.disk = failed.disk_before;
+        // the file may have moved on since: a Database it no longer has is
+        // gone, and the deletion it was confirmed with is owed
+        if let Ok(doc) = self.told.parse() {
+            let mut gone = failed.delete_indexes;
+            let has = read_databases(&doc);
+            gone.retain(|name| has.iter().all(|d| d.settings.name != *name));
+            self.landed_deletions.extend(gone);
+        }
         // the oldest state: the later writes were planned on top of it
         if let Some(before) = failed.before_apply.into_iter().next() {
             self.restore(before, false);
@@ -8218,8 +8267,9 @@ fn take_back(w: &mut DatabaseDraft, base: &DbState, fault: &Fault) {
             match *fault {
                 Fault::Scan(_) => r.set_scan_path(b.scan_path.clone()),
                 Fault::Published(_) => {
-                    r.state.published_edited = b.published_edited;
-                    r.state.published_path = b.published_path.clone();
+                    // a default one follows the Scan path as it is now
+                    let text = b.published_in_config().unwrap_or_default().to_string();
+                    r.state.set_published_text(text);
                 }
                 Fault::Exclude(_, k) => match k {
                     // back to the glob it replaced; one that replaced none is dropped

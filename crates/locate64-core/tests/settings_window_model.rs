@@ -15,10 +15,10 @@
 use crate::common;
 use locate64_core::settings_window::{
     AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
-    CloseAnswer, ExcludePreset, FieldId, FooterButton, PickTarget, Platform, RootRowId,
-    ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret, ServerDatabaseForm,
-    ServerDatabaseSpec, ServerRootSpec, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev, Theme,
+    CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, PickTarget, Platform,
+    RootRowId, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
+    ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 use locate64_core::{Config, TransformPreset};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -147,6 +147,10 @@ struct Model {
     /// Names the user typed into a Database name field (a Database may be
     /// shown under one of them while it waits to be renamed).
     typed_names: BTreeSet<String>,
+    /// The Database rows the user confirmed removing together with the Index.
+    deleted_rows: BTreeSet<DatabaseRowId>,
+    /// The row the open removal question is about.
+    removal_asked: Option<DatabaseRowId>,
     /// The Servers the window signed in (the token id) or out (`None`), and
     /// the ones it removed.
     servers: BTreeMap<String, Option<i64>>,
@@ -240,6 +244,8 @@ impl Model {
             deletions: BTreeSet::new(),
             broken: None,
             typed_names: BTreeSet::new(),
+            deleted_rows: BTreeSet::new(),
+            removal_asked: None,
             servers: BTreeMap::new(),
             servers_removed: BTreeSet::new(),
             outside_servers: BTreeSet::new(),
@@ -273,6 +279,10 @@ impl Model {
         }
         self.reloading = matches!(ev, Ev::ConfigReloaded { .. });
         match &ev {
+            Ev::RemoveDatabaseRequested { database } => self.removal_asked = Some(*database),
+            Ev::RemoveDatabaseConfirmed { delete_index: true } => {
+                self.deleted_rows.extend(self.removal_asked);
+            }
             Ev::FieldEdited { field, value } => {
                 if matches!(field, FieldId::DatabaseName(_)) {
                     self.typed_names.insert(value.clone());
@@ -435,7 +445,10 @@ impl Model {
                         "the Index of {database} is deleted while the file still has it"
                     );
                     let shown = self.w.view().databases.iter().any(|d| {
+                        // by row: a new Database may have got the default
+                        // name of the removed one
                         d.name == database
+                            && self.deleted_rows.contains(&d.id)
                             && d.error.is_none()
                             && d.name_conflict.is_none()
                             // an unwritten Database that got the same default
