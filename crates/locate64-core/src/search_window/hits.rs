@@ -108,7 +108,7 @@ impl std::ops::Index<usize> for Hits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Entry, EntryKind, Index, IndexBuilder, Query};
+    use crate::{Entry, EntryKind, Index, IndexBuilder, Query, SearchContext};
 
     fn some_hits(n: usize) -> Vec<Hit> {
         let mut builder = IndexBuilder::new();
@@ -131,7 +131,8 @@ mod tests {
             });
         }
         let index = Index::load(builder.build().expect("builds")).expect("loads");
-        index.search(&Query::parse("f").expect("parses"))
+        let query = Query::parse("f").expect("parses");
+        index.search_with(&query, &SearchContext::utc(0))
     }
 
     #[test]
