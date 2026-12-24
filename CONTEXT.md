@@ -59,6 +59,10 @@ _Avoid_: refresh, reindex, sync
 A running Update's live snapshot: phase (scanning, building, writing), files and folders scanned, their total size, a recently scanned directory, errors so far and start time. Percent and time left are only estimates from the previous Update.
 _Avoid_: status, indexing state
 
+**Error list**:
+The paths the last succeeded Update of a Database could not read, each with its message, stored beside the Index and replaced by the next succeeded Update. A failed or cancelled Update leaves it alone, like the Index.
+_Avoid_: error log, scan log
+
 **Transform**:
 An ICU text transform (e.g. accent folding, transliteration) configured per Database and applied to names at Update time.
 _Avoid_: normalization (which is always-on NFC + case folding), filter

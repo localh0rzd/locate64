@@ -75,6 +75,7 @@ Not stored: atime, owner, mode, inode numbers.
 - Symlinks are recorded, never followed (no option changes this). By default each Root stays on one filesystem; a per-Database option can turn that off.
 - Exclusions: gitignore-style patterns per Root, plus one Global exclusion list per config that every Root uses unless it opts out (ADR-0011). In `config.toml`: a top-level `exclude = [...]` is the global list; a Root's own `exclude` adds to it, and `global_exclude = false` on a Root ignores the global list.
 - The Update writes the new Index version into a separate file and swaps it in atomically; running searches keep the previous version mapped.
+- The paths a succeeded Update could not read are stored beside the Index as its **Error list** (ADR-0020).
 
 ### Layout
 
@@ -145,6 +146,7 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
   - a configurable per-User limit on concurrent searches (default 4) is refused with `429 too_many_searches`.
 - An optional request field `"time_zone"` names the searcher's IANA time zone (`Asia/Tokyo`), in which calendar dates of `modified:` / `created:` count days (ADR 0013). It is UTC when absent, never the Server's own zone. An unknown name is `400 invalid_request`.
 - **Web links** (ADR-0016): Hits may include `web_link` and `web_folder_link` (the containing folder, or the folder itself, with a trailing slash). They are independent of metadata/content Permission. Admins manage the shared list via `PUT /api/v1/admin/web-links`, Users manage their own via `PUT /api/v1/web-links/own`; `GET /api/v1/web-links` returns visible rules. Each link has `prefix` and `url`. Invalid lists return `400 invalid_web_links`. See [configuration](deployment.md#web-links).
+- **Error list** (ADR-0020): `GET /api/v1/admin/databases/{name}/errors` (Admin only) returns the stored file as `application/zstd`, with its Index version in `X-Locate64-Index-Version`; without a readable list it is `404 no_error_list`. The Update history marks the matching record with `"error_list": true`.
 - Hit cap: configurable, default 1M. Beyond it the response reports "1M+, refine your Query".
   - In Streaming mode a capped result holds the *first* `max_hits` Hits found, unsorted, not the best `max_hits` as in paged mode (the stream is unsorted, so nothing better is known); the trailer's `capped: true` and `complete: false` flag this.
 - **Narrowing locally:** if the previous result was complete (not capped) and the new Query only narrows it, the client filters the Hits it already has without asking the server.
@@ -198,11 +200,12 @@ Native and web clients share the search/Settings model, with the following views
 
 ### CLI
 
-- `locate64 update [db…]`, `locate64 search <query>` (plus convenience flags), `locate64 serve`, and `locate64 remote …` (login, sync, search against a Server).
+- `locate64 update [db…]`, `locate64 search <query>` (plus convenience flags), `locate64 errors <database>` (the last Update's Error list, `path: message` lines), `locate64 serve`, and `locate64 remote …` (login, sync, search against a Server).
 - Output formats: plain paths (`-0` for NUL-separated), columns, and JSON/NDJSON.
 
 ### GUI (Slint)
 
+- **Error list:** **Show all…** under the last Update's errors in Settings (local and Server Databases, and the Update history) opens one window per Database.
 - **Actions:** open, open containing folder, copy path(s), drag out to other apps.
 - **Context menu:** the app's own menu on every OS, including **Open with ▸** (the OS's registered handlers: `SHAssocEnumHandlers`, gio/`mimeapps.list`, `LSCopyApplicationURLsForURL`). On Windows, the full Explorer `IContextMenu` is also available: an "Explorer menu" item of the app's menu opens the native menu beside it (an item, not a nested cascade), and Shift+right-click shows it directly; it is disabled when the selection spans several folders. Linux service menus and macOS Services come after v1.
 - **Remote Hits** are remapped. File actions are enabled only if the remapped path exists locally.
@@ -221,6 +224,7 @@ Native and web clients share the search/Settings model, with the following views
 - Server search by default. A per-Database **"search locally"** toggle shows the Export size before downloading. It never downloads automatically on metered connections (`navigator.connection.saveData` / effective type).
 - Local search runs `locate64-wasm` in a Web Worker against the OPFS Chunk store.
 - **Open:** copy the remapped path, or use a `locate64://` link, a protocol the native GUI registers.
+- For an Admin, **Show all…** in the Update history opens the Error list in a dialog; `locate64-wasm` decodes and groups it.
 - Previews use the browser's own media players and pdf.js. The bundled icon set is always used.
 
 ## 7. Deployment

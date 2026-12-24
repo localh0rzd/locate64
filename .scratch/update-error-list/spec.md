@@ -1,6 +1,6 @@
 # Spec: Update error list
 
-Status: ready-for-agent
+Status: done
 
 Vocabulary follows CONTEXT.md (Update, Index, Database, Server, Admin, Published path) plus the new term **Error list** (below). Settled with the user on 2026-12-15. ADR-0020 records the storage decision.
 

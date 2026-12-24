@@ -159,8 +159,14 @@ exclude = ["**/node_modules", "**/.git", "**/.cache"]
 locate64 update
 locate64 search 'holiday *.jpg'
 locate64 search '*.mkv size:>1G modified:2024 -sample'
+locate64 errors home          # paths the last Update could not read
 locate64 schedule install --daily 03:00
 ```
+
+When an Update could not read some paths, **Show all…** under its errors opens
+the whole list, grouped by message and folder, with a filter and **Copy all**.
+The desktop app has it in Settings; in the web app, an Admin finds it in the
+Update history.
 
 The CLI also supports a remote Server:
 

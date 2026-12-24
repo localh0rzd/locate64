@@ -4,9 +4,11 @@
 
 **Blocked by:** 04, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] CONTEXT.md, API docs, CLI docs, user docs, CHANGELOG updated
-- [ ] ADR-0020 matches the implementation
+- [x] CONTEXT.md, API docs, CLI docs, user docs, CHANGELOG updated
+- [x] ADR-0020 matches the implementation
 
 ## Comments
+
+- 2026-12-24, orchestrator: landed. There is no API reference of its own; the endpoint is in `docs/design.md`, next to the others.

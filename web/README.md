@@ -134,6 +134,10 @@ when Stop needs confirmation. `POST`/`DELETE api/v1/admin/databases/{name}/updat
 trigger or stop Updates with the CSRF header. SSE Update events feed search and
 Settings; the shared `UpdateEnds` deduplicates completion notices.
 
+**Show all…** in the Update history fetches
+`GET api/v1/admin/databases/{name}/errors` and hands the bytes to the WASM
+`ErrorListModel`. The dialog renders only the visible rows.
+
 ## Preview pane
 
 `GET api/v1/databases/{db}/preview` provides descriptors for text (literal),

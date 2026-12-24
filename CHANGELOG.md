@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Error list: every succeeded Update stores all the paths it could not read, compressed, beside the Index (`<database>.errors.zst`), replacing the previous list. Until now only a few were kept. In the desktop app (Settings, local and Server Databases) and the web app (Update history, Admin only) "Show all…" opens the list, grouped by message and folder, with a filter and "Copy all"; `locate64 errors <database>` prints a local one. The Server serves the stored file to Admins (`GET /api/v1/admin/databases/{name}/errors`) and marks the matching Update record with `error_list`. A list exists from the next Update on. The Server's state store moves to schema 15, so an older Server cannot open it any more.
 - Desktop: a Server that does not answer when the app starts (or right after signing in) stays in the Sources sidebar and on the Start panel, marked "unreachable", and the status bar names it. With no Database marked for syncing it was missing altogether, as if it had never been configured. Its Databases appear by themselves once it answers.
 - TLS uses post-quantum key exchange. The Server, the CLI and the desktop app prefer the hybrid X25519MLKEM768 in every TLS 1.3 connection (also the Server's own requests to an OIDC provider) and fall back to a classical key exchange with a peer that lacks it. For this rustls now uses the `aws-lc-rs` provider instead of `ring`. Certificates, and so pinned fingerprints, do not change.
 - Desktop: the Sources sidebar and the result list no longer get a thick border while they have the keyboard focus.
