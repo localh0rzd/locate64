@@ -145,6 +145,12 @@ impl DesktopPlatform for LinuxPlatform {
     // triggering input serial, which winit does not expose; X11 needs a
     // hand-written XDND source with a pointer grab).
 
+    // An X11 selection is served by one request of at most 16 MiB (arboard does
+    // not send in pieces); Wayland's data control goes through a pipe.
+    fn max_copy_text(&self) -> Option<usize> {
+        (!linux_clipboard::can_copy_files()).then_some((16 << 20) - 1024)
+    }
+
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         let mut slot = self.clipboard.lock().map_err(|_| PlatformError::Failed)?;
         if slot.is_none() {

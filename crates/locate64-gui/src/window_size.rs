@@ -168,6 +168,9 @@ pub const SETTINGS_WINDOW: RememberedWindow = RememberedWindow { name: "settings
 /// The add-folder wizard of a Server.
 pub const WIZARD_WINDOW: RememberedWindow = RememberedWindow { name: "wizard" };
 
+/// An Error list window (every Database's opens at the same size).
+pub const ERROR_LIST_WINDOW: RememberedWindow = RememberedWindow { name: "error-list" };
+
 /// How often, and how many times, a new window is asked for its monitor.
 const CAP_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 const CAP_TRIES: u32 = 50;

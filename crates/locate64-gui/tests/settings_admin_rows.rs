@@ -1404,3 +1404,72 @@ fn each_root_lists_its_scan_path_with_an_edit_into_the_wizard() {
         })
     );
 }
+
+#[test]
+fn show_all_is_offered_on_the_record_the_server_marked_with_its_error_list() {
+    use locate64_core::settings_window::{
+        ServerPathProblem, ServerUpdateOutcome, ServerUpdateRecord,
+    };
+    let succeeded = |finished, error_list| ServerUpdateRecord {
+        error_list,
+        ..history_record(
+            finished,
+            ServerUpdateOutcome::Succeeded {
+                entries: 1,
+                error_count: 1,
+                excluded_dirs: 0,
+                errors: vec![ServerPathProblem {
+                    path: "/p".into(),
+                    message: "denied".into(),
+                }],
+            },
+        )
+    };
+    // the block shows the last succeeded Update, the history each record
+    let shown = |records: Vec<ServerUpdateRecord>| {
+        let mut w = window();
+        let mut ui = AdminUi::default();
+        ui.act(
+            &target(AdminRow::History("notes".into())),
+            Act::ToggleHistory,
+            &w.view(),
+        );
+        respond(
+            &mut w,
+            Action::History {
+                name: "notes".into(),
+            },
+            Ok(AdminOutcome::ServerUpdateHistory {
+                name: "notes".into(),
+                records,
+            }),
+        );
+        let lines = ui.lines(&w.view());
+        let block = lines[find(&lines, AdminRow::Update("notes".into()))]
+            .1
+            .update
+            .clone()
+            .unwrap();
+        let history = &lines[find(&lines, AdminRow::History("notes".into()))]
+            .1
+            .history;
+        (
+            block.show_errors,
+            history.iter().map(|h| h.show_errors).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        shown(vec![succeeded(200, true), succeeded(100, false)]),
+        (true, vec![true, false])
+    );
+    assert_eq!(
+        shown(vec![succeeded(200, false), succeeded(100, false)]),
+        (false, vec![false, false])
+    );
+    // a failed Update after it leaves the list and the block's lines alone
+    let failed = history_record(300, ServerUpdateOutcome::Failed { why: "x".into() });
+    assert_eq!(
+        shown(vec![failed, succeeded(200, true)]),
+        (true, vec![false, true])
+    );
+}

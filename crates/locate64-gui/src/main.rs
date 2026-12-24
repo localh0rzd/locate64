@@ -60,6 +60,7 @@ const MACOS: bool = cfg!(target_os = "macos");
 slint::include_modules!();
 
 mod appearance_app;
+mod error_list_app;
 mod first_run_app;
 mod link_app;
 mod present;
@@ -2264,6 +2265,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     if let Some(dir) = remembered_in {
         locate64_gui::window_size::MAIN_WINDOW.remember(ui.window(), &dir);
         settings_app::remember_sizes();
+        error_list_app::remember_sizes();
     }
     // a Settings write or Index deletion still queued must not be lost
     settings_app::finish_queued_work(Duration::from_secs(5));

@@ -170,6 +170,8 @@ pub struct HistoryEntry {
     pub detail: String,
     /// The Update failed.
     pub failed: bool,
+    /// "Show all…" follows the detail: the stored Error list is this Update's.
+    pub show_errors: bool,
 }
 
 /// What a control does. A control sends only what its line stands for.
@@ -451,12 +453,14 @@ fn history_entry(r: &ServerUpdateRecordView) -> HistoryEntry {
             ),
             detail,
             failed: false,
+            show_errors: r.error_list,
         }
     } else {
         HistoryEntry {
             head: format!("{when}, {trigger}, {}", message_text(&failure_message(r))),
             detail: String::new(),
             failed: true,
+            show_errors: false,
         }
     }
 }
@@ -491,12 +495,18 @@ fn update_block(db: &ServerDatabaseView) -> UpdateBlock {
         .first()
         .filter(|r| !r.succeeded)
         .map(failure_message);
-    build_update_block(
+    let mut block = build_update_block(
         &db.update,
         &db.update_details,
         last.as_ref(),
         failure.as_ref(),
-    )
+    );
+    block.show_errors = db
+        .history
+        .iter()
+        .find(|r| r.succeeded)
+        .is_some_and(|r| r.error_list);
+    block
 }
 
 /// The Servers with an Update queued or running somewhere: the timer asks

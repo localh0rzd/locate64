@@ -158,16 +158,34 @@ fn parse_header(line: &str) -> Result<(u64, u64), ErrorListError> {
 /// Longer than any header line: two numbers of at most 20 digits each.
 const MAX_HEADER: u64 = 128;
 
-/// The Index version of an Error list file, decoding only its start, so that
-/// it costs the same however long the list is. The rest is not checked.
-pub fn read_error_list_index_version(source: impl std::io::Read) -> Result<u64, ErrorListError> {
+/// What the first line of an Error list file states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorListHeader {
+    /// The Index version of the Update that met the errors.
+    pub index_version: u64,
+    pub error_count: u64,
+}
+
+/// The header of an Error list file, decoding only its start, so that it
+/// costs the same however long the list is. The rest is not checked.
+pub fn read_error_list_header(
+    source: impl std::io::Read,
+) -> Result<ErrorListHeader, ErrorListError> {
     let mut line = String::new();
     std::io::BufReader::with_capacity(MAX_HEADER as usize, decoder(source)?)
         .take(MAX_HEADER)
         .read_line(&mut line)
         .map_err(|_| ErrorListError::Damaged)?;
     let line = line.strip_suffix('\n').ok_or(ErrorListError::Damaged)?;
-    parse_header(line).map(|(index_version, _)| index_version)
+    parse_header(line).map(|(index_version, error_count)| ErrorListHeader {
+        index_version,
+        error_count,
+    })
+}
+
+/// The Index version in [`read_error_list_header`].
+pub fn read_error_list_index_version(source: impl std::io::Read) -> Result<u64, ErrorListError> {
+    read_error_list_header(source).map(|header| header.index_version)
 }
 
 /// Decodes the bytes of an Error list file.
@@ -237,6 +255,19 @@ mod tests {
         let start = &bytes[..bytes.len() / 2];
         assert!(read_error_list(start).is_err());
         assert_eq!(read_error_list_index_version(start), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn the_header_states_the_index_version_and_the_count() {
+        let errors = vec![
+            PathError {
+                path: "/a".into(),
+                message: "denied".into(),
+            };
+            3
+        ];
+        let header = read_error_list_header(&encode_error_list(7, &errors)[..]).unwrap();
+        assert_eq!((header.index_version, header.error_count), (7, 3));
     }
 
     #[test]

@@ -1,0 +1,306 @@
+// The Error list window of one Database, and the "Show all…" link that opens it. The rows come
+// from the core model through error_list_app.rs, which makes only those the list draws.
+
+// TODO(fluent): the texts of this file
+
+import { Pal, Spacing, Type } from "pal.slint";
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { ListView, ScrollBarSize } from "scroll.slint";
+import { Panel } from "widgets.slint";
+
+/// A link to the whole Error list. Tab reaches it; Space and Enter follow it.
+export component ShowAllLink inherits Rectangle {
+    callback clicked();
+    // The text starts at the left edge, in line with what is above; the focus ring lies around it.
+    width: label.preferred-width;
+    height: label.preferred-height + Spacing.xs;
+    accessible-role: button;
+    accessible-label: label.text;
+    accessible-action-default => { root.clicked(); }
+    if scope.has-focus : Rectangle {
+        x: -Spacing.xs;
+        width: root.width + 2 * Spacing.xs;
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Pal.accent;
+    }
+    label := Text {
+        x: 0px;
+        text: "Show all\u{2026}";
+        font-size: Type.caption;
+        color: Pal.accent;
+    }
+    // the underline of a link under the pointer
+    if area.has-hover : Rectangle {
+        x: label.x;
+        y: label.y + label.height;
+        width: label.width;
+        height: 1px;
+        background: Pal.accent;
+    }
+    area := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+    scope := FocusScope {
+        x: 0px;
+        width: 0px; // Do not react on clicks
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export struct ErrorRowData {
+    depth: int,
+    is-group: bool,
+    // a group or folder: it has an arrow
+    expandable: bool,
+    open: bool,
+    // the message of a group, or the folder or path: `head` is elided, `tail` is shown whole
+    head: string,
+    tail: string,
+    // what the tooltip shows
+    full: string,
+    // empty on a group, whose label it is
+    message: string,
+    // empty on a path
+    count: string,
+}
+
+export enum ErrorListKey { up, down, page-up, page-down, home, end, left, right, toggle }
+
+component ErrorRowView inherits Rectangle {
+    in property <ErrorRowData> data;
+    in property <bool> current;
+    callback clicked();
+    // how far each level is set in: the width of the arrow
+    property <length> indent: 16px;
+    height: 26px;
+    background: root.current ? Pal.sel : area.has-hover ? Pal.accent-weak : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.full + (root.data.message != "" ? ", " + root.data.message : "") + (root.data.count != "" ? ", " + root.data.count : "");
+    accessible-expandable: root.data.expandable;
+    accessible-expanded: root.data.open;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    Tooltip { text: @markdown("\{root.data.full}"); }
+    HorizontalLayout {
+        // however deep a path is nested, its text keeps room
+        padding-left: Spacing.s + min(root.data.depth, 10) * root.indent;
+        padding-right: ScrollBarSize.thickness + Spacing.xs;
+        spacing: Spacing.s;
+        Rectangle {
+            width: 16px;
+            if root.data.expandable : Image {
+                source: root.data.open ? @image-url("icons/chevron.svg") : @image-url("icons/chevron-right.svg");
+                colorize: Pal.muted;
+                width: 16px;
+                height: 16px;
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        // the folder or path, elided in the middle: the tail keeps its end, the head gives way
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            head := Text {
+                x: 0px;
+                width: max(0px, min(self.preferred-width, parent.width - tail.width));
+                height: parent.height;
+                visible: self.width >= 12px;
+                text: root.data.head;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+                font-weight: root.data.is-group ? Type.strong-weight : 400;
+            }
+            tail := Text {
+                x: head.visible ? head.width : 0px;
+                width: min(self.preferred-width, parent.width);
+                height: parent.height;
+                text: root.data.tail;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+        }
+        // a narrow window keeps the room for the path: the group's row says the message
+        if root.data.message != "" && root.width >= 520px : Text {
+            text: root.data.message;
+            width: min(self.preferred-width, root.width * 40%);
+            vertical-alignment: center;
+            font-size: Type.caption;
+            color: Pal.muted;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        Text {
+            text: root.data.count;
+            min-width: 56px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            font-size: Type.caption;
+            color: Pal.muted;
+        }
+    }
+}
+
+export component ErrorListWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
+    default-font-size: Type.body;
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; filter.focus(); }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    preferred-width: 760px;
+    preferred-height: 560px;
+    min-width: 440px;
+    min-height: 320px;
+    out property <length> default-width: 760px;
+    out property <length> default-height: 560px;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+
+    // The Database, for the title.
+    in property <string> database;
+    title: "Errors of the last Update: " + root.database;
+    // The Server it is on; empty for a local Database.
+    in property <string> server;
+    in property <bool> loading;
+    // Why there is no list; empty when there is one, or while loading.
+    in property <string> problem;
+    // How many errors the filter keeps; empty until a list is there.
+    in property <string> total;
+    // How copying or reading the list again went.
+    in property <string> note;
+    in property <bool> note-failed;
+    in property <[ErrorRowData]> rows;
+    in property <int> row-count;
+    // The row the keyboard is on; -1 until a key or a click chose one.
+    in-out property <int> current: -1;
+    // How many rows are in view, for Page Up and Page Down.
+    out property <int> page: max(1, floor(list.visible-height / root.row-height));
+    property <length> row-height: 26px;
+    property <bool> has-list: !root.loading && root.problem == "";
+
+    callback filter-edited(string);
+    callback row-clicked(int);
+    callback key(ErrorListKey);
+    callback copy-all();
+    callback dismiss();
+
+    public function scroll-to-top() { list.content-y = 0px; }
+    // Scrolls so that row `at` is in view.
+    public function reveal(at: int) {
+        if at * root.row-height < -list.content-y {
+            list.content-y = -at * root.row-height;
+        } else if (at + 1) * root.row-height > -list.content-y + list.visible-height {
+            list.content-y = list.visible-height - (at + 1) * root.row-height;
+        }
+    }
+
+    FocusScope {
+        // These move in the list wherever the keyboard is, the filter field included.
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape { root.dismiss(); return accept; }
+            if event.text == Key.UpArrow { root.key(ErrorListKey.up); return accept; }
+            if event.text == Key.DownArrow { root.key(ErrorListKey.down); return accept; }
+            if event.text == Key.PageUp { root.key(ErrorListKey.page-up); return accept; }
+            if event.text == Key.PageDown { root.key(ErrorListKey.page-down); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: Spacing.l;
+            spacing: Spacing.s;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.s;
+                filter := LineEdit {
+                    placeholder-text: "Filter";
+                    accessible-label: "Filter";
+                    horizontal-stretch: 1;
+                    edited(text) => { root.filter-edited(text); }
+                }
+                Button { text: "Copy all"; enabled: root.has-list && root.row-count > 0; clicked => { root.copy-all(); } }
+            }
+            // always laid out, so the list does not move when these fill
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.m;
+                height: Type.caption * 1.4;
+                // first: nothing before it appears or grows
+                if root.server != "" : Text { text: root.server; font-size: Type.caption; color: Pal.muted; overflow: elide; min-width: 0px; }
+                Text { text: root.total; font-size: Type.caption; }
+                Text {
+                    text: root.note;
+                    font-size: Type.caption;
+                    color: root.note-failed ? Pal.error : Pal.muted;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    min-width: 0px;
+                    // all of it, where the window is too narrow
+                    if root.note != "" : Rectangle {
+                        Tooltip { text: @markdown("\{root.note}"); }
+                    }
+                }
+            }
+            Panel {
+                vertical-stretch: 1;
+                list-scope := FocusScope {
+                    x: 1px;
+                    y: Spacing.xs;
+                    width: parent.width - 2px;
+                    height: parent.height - 2 * Spacing.xs;
+                    visible: root.has-list;
+                    key-pressed(event) => {
+                        if event.text == Key.LeftArrow { root.key(ErrorListKey.left); return accept; }
+                        if event.text == Key.RightArrow { root.key(ErrorListKey.right); return accept; }
+                        if event.text == Key.Home { root.key(ErrorListKey.home); return accept; }
+                        if event.text == Key.End { root.key(ErrorListKey.end); return accept; }
+                        if event.text == Key.Space || event.text == Key.Return { root.key(ErrorListKey.toggle); return accept; }
+                        reject
+                    }
+                    list := ListView {
+                        for row[i] in root.rows : ErrorRowView {
+                            data: row;
+                            current: i == root.current;
+                            clicked => {
+                                list-scope.focus();
+                                root.row-clicked(i);
+                            }
+                        }
+                    }
+                }
+                // the list has the keyboard and no row shows where it is
+                if list-scope.has-focus && root.current < 0 : Rectangle {
+                    x: list-scope.x;
+                    y: list-scope.y;
+                    width: list-scope.width;
+                    height: list-scope.height;
+                    border-radius: 4px;
+                    border-width: 2px;
+                    border-color: Pal.accent;
+                }
+                if root.loading || root.problem != "" || root.row-count == 0 : Text {
+                    x: Spacing.l;
+                    width: parent.width - 2 * Spacing.l;
+                    height: parent.height;
+                    text: root.loading ? "Loading\u{2026}" : root.problem != "" ? root.problem : "No errors match";
+                    color: root.problem != "" ? Pal.error : Pal.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

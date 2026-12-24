@@ -72,6 +72,9 @@ pub enum Over {
     /// A window of its own (Settings over the search window): centred over `parent`
     /// the first time it is shown, then left where the user puts it; not owned.
     FirstTime,
+    /// A window of its own that is made anew each time it is opened (an Error
+    /// list): centred over `parent` now; not owned. For a new window only.
+    New,
 }
 
 /// Places the just-shown `child` over `parent` (see [`Over`]) and brings it to the
@@ -116,6 +119,7 @@ where
                 }
                 centre_over(window.window(), parent_window)
             }
+            Over::New => centre_over(window.window(), parent_window),
             Over::FirstTime => {
                 let first = PLACED.with(|placed| {
                     !placed
@@ -237,6 +241,19 @@ pub(crate) fn work_area(window: &slint::Window) -> Option<Rect> {
 #[cfg(not(windows))]
 fn work_area(_window: &slint::Window) -> Option<Rect> {
     None
+}
+
+/// Brings an already open `window` to the front with keyboard focus, from a
+/// minimised state too. On Wayland only the compositor can do that.
+pub fn raise(window: &slint::Window) {
+    window.set_minimized(false);
+    #[cfg(windows)]
+    bring_to_front(window);
+    #[cfg(not(windows))]
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        window.with_winit_window(|w| w.focus_window());
+    }
 }
 
 /// Brings `window` to the front with keyboard focus (Windows).

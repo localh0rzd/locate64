@@ -488,6 +488,47 @@ mod update_block {
         assert_eq!(u.last_errors.lines().count(), 6);
         assert!(u.last_errors.ends_with("\u{2026} and 4995 more"));
     }
+
+    #[test]
+    fn show_all_is_offered_wherever_a_list_is_stored() {
+        use locate64_gui::error_list_view::{StoredLists, offer_error_lists};
+        // the lines and the link of the Update block, `stored` naming the lists
+        let offered = |w: &SettingsWindow, stored: &[(&str, u64)]| {
+            let view = w.view();
+            let mut shown = lines(&view);
+            let stored: StoredLists = stored.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+            offer_error_lists(&mut shown, &view, &stored);
+            let update = shown.into_iter().find_map(|(_, l)| l.update).unwrap();
+            (update.last_errors, update.show_errors)
+        };
+        let nothing = (String::new(), false);
+        let mut w = window();
+        assert_eq!(offered(&w, &[]), nothing);
+        assert_eq!(offered(&w, &[("another", 3)]), nothing);
+        // this run saw no Update: the stored list says how many there were
+        assert_eq!(
+            offered(&w, &[("docs", 171_701)]),
+            ("171,701 errors".to_string(), true)
+        );
+        w.send(Ev::LastUpdateReported {
+            database: "docs".into(),
+            result: UpdateResult {
+                finished_at: 1_700_000_000,
+                entries: 10,
+                duration_ms: 1000,
+                errors: vec![PathError {
+                    path: "/p".into(),
+                    message: "denied".into(),
+                }],
+                omitted_errors: 0,
+                transform_id: None,
+            },
+        });
+        // the listed errors stay as they are
+        let listed = "/p: denied".to_string();
+        assert_eq!(offered(&w, &[("docs", 1)]), (listed.clone(), true));
+        assert_eq!(offered(&w, &[]), (listed, false));
+    }
 }
 
 #[test]

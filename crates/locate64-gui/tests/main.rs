@@ -10,6 +10,7 @@ mod common;
 mod config_watch;
 mod design_tokens;
 mod desktop;
+mod error_list;
 mod exists;
 mod first_run;
 mod format;

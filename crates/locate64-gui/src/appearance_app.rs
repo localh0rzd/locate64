@@ -69,6 +69,7 @@ fn show(changed: Option<ColorScheme>) {
             }
         });
         crate::present::icons_scheme_changed(scheme == ColorScheme::Dark);
+        crate::error_list_app::set_dark(scheme == ColorScheme::Dark);
     }
 }
 

@@ -14,6 +14,7 @@ pub mod console;
 pub mod desktop;
 #[cfg(unix)]
 mod desktop_entry;
+pub mod error_list_view;
 pub mod exists;
 #[cfg(unix)]
 mod file_uri;

@@ -1,6 +1,7 @@
 //! The Settings window: renders the settings model's view state, forwards
 //! input as model events and runs the commands on a worker thread.
 
+use crate::error_list_app;
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AddServerDialog,
     AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
@@ -18,6 +19,10 @@ use locate64_core::settings_window::{
 };
 use locate64_gui::config_watch::{ConfigPoller, watch_seen};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
+use locate64_gui::error_list_view::{
+    ListScanner, StoredLists, error_list_of_admin_row, error_list_of_row, offer_error_lists,
+    watch_lists,
+};
 use locate64_gui::format::{connection_text, message_text, server_title};
 use locate64_gui::history::{HistoryFile, clear_history};
 use locate64_gui::rows::{strings, sync_keyed_rows, sync_model, sync_rows};
@@ -113,6 +118,10 @@ struct Open {
     ui: SettingsWindow,
     /// Where the window's size is remembered.
     config_dir: PathBuf,
+    /// Where "Show all…" reads Error lists from.
+    errors: error_list_app::Context,
+    /// The local Databases with a stored Error list, as [`watch_error_lists`] last found them.
+    stored_lists: StoredLists,
     lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
     admin_lines: Rc<VecModel<AdminLineData>>,
@@ -492,6 +501,13 @@ pub fn open(env: &Environment) {
             host,
             ui,
             config_dir: env.config_dir.clone(),
+            errors: error_list_app::Context {
+                data_dir: env.data_dir.clone(),
+                config_path: env.config_path.clone(),
+                config_dir: env.config_dir.clone(),
+                secrets: env.secrets.clone(),
+            },
+            stored_lists: StoredLists::new(),
             lines,
             servers,
             admin_lines,
@@ -549,6 +565,31 @@ pub fn open(env: &Environment) {
     dispatch(Some(Ev::Opened));
     dispatch(Some(Ev::ScheduleStatusRequested));
     watch_config(generation, env.config_path.clone(), text);
+    watch_error_lists(generation, env.data_dir.clone());
+}
+
+/// Keeps the window's "Show all…" links as the data directory is: an Update
+/// may be run by the schedule or the command line, or before the window opened.
+fn watch_error_lists(generation: u64, data_dir: PathBuf) {
+    std::thread::spawn(move || {
+        watch_lists(
+            ListScanner::new(data_dir),
+            Duration::from_secs(2),
+            move || CURRENT.load(Ordering::SeqCst) == generation,
+            move |lists| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if CURRENT.load(Ordering::SeqCst) == generation {
+                        OPEN.with(|o| {
+                            if let Some(open) = o.borrow_mut().as_mut() {
+                                open.stored_lists = lists;
+                            }
+                        });
+                        dispatch(None);
+                    }
+                });
+            },
+        )
+    });
 }
 
 /// While a Server's Database updates, asks the Server for the status.
@@ -651,7 +692,33 @@ fn close_window() {
     });
 }
 
+/// "Show all…" on line `index` of the local list, or of the Servers'.
+fn show_errors(index: i32, server: bool) {
+    let found = OPEN.with(|o| {
+        let o = o.borrow();
+        let open = o.as_ref()?;
+        let index = usize::try_from(index).ok()?;
+        let (server, database) = if server {
+            error_list_of_admin_row(&open.admin_shown.get(index)?.0)?
+        } else {
+            error_list_of_row(&open.model.view(), &open.shown, index)?
+        };
+        Some((
+            open.errors.clone(),
+            server,
+            database,
+            open.ui.clone_strong(),
+        ))
+    });
+    // opened with the window let go of
+    if let Some((context, server, database, ui)) = found {
+        error_list_app::open(&context, server, database, &ui);
+    }
+}
+
 fn wire(ui: &SettingsWindow) {
+    ui.on_open_errors(|i| show_errors(i, false));
+    ui.on_open_server_errors(|i| show_errors(i, true));
     ui.on_line_edited(|i, value| line_event(i, |r| r.edited(value.into())));
     ui.on_line_committed(|i| line_event(i, RowRef::committed));
     ui.on_line_use_file_value(|i| line_event(i, RowRef::file_value_used));
@@ -1292,11 +1359,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
     let text = |m: &Option<model::Message>| -> slint::SharedString {
         m.as_ref().map(message_text).unwrap_or_default().into()
     };
-    let shown = if page::shows(view, Sec::Databases) {
+    let mut shown = if page::shows(view, Sec::Databases) {
         lines(view)
     } else {
         Vec::new()
     };
+    offer_error_lists(&mut shown, view, &open.stored_lists);
     let old_keys: Vec<RowRef> = open.shown.iter().map(|(r, _)| *r).collect();
     sync_keyed_rows(
         &open.lines,
@@ -1340,6 +1408,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                         fields: update.fields,
                         last: update.last,
                         last_errors: update.last_errors,
+                        show_errors: update.show_errors,
                         failure: update.failure,
                     },
                 )
@@ -1545,6 +1614,7 @@ struct UpdateProps {
     fields: slint::ModelRc<UpdateFieldData>,
     last: slint::SharedString,
     last_errors: slint::SharedString,
+    show_errors: bool,
     failure: slint::SharedString,
 }
 
@@ -1568,6 +1638,7 @@ fn update_props(block: Option<&UpdateBlock>) -> UpdateProps {
         )),
         last: text(|u| &u.last),
         last_errors: text(|u| &u.last_errors),
+        show_errors: block.is_some_and(|u| u.show_errors),
         failure: text(|u| &u.failure),
     }
 }
@@ -1720,11 +1791,13 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
         fields: update.fields,
         last: update.last,
         last_errors: update.last_errors,
+        show_errors: update.show_errors,
         failure: update.failure,
         history: slint::ModelRc::new(VecModel::from(
             l.history
                 .iter()
                 .map(|e| HistoryEntryData {
+                    show_errors: e.show_errors,
                     head: e.head.clone().into(),
                     detail: e.detail.clone().into(),
                     failed: e.failed,

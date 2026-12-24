@@ -109,6 +109,8 @@ pub struct UpdateBlock {
     pub last: String,
     /// The paths it could not scan, one per line (the first few).
     pub last_errors: String,
+    /// "Show all…" follows them: the Update's whole Error list can be opened.
+    pub show_errors: bool,
     /// Why the last Update did not finish; empty if it did.
     pub failure: String,
 }
@@ -193,6 +195,7 @@ pub fn build_update_block(
             })
             .unwrap_or_default(),
         last_errors: errors.join("\n"),
+        show_errors: false,
         failure: failure.map(message_text).unwrap_or_default(),
     }
 }

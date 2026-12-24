@@ -84,8 +84,9 @@ pub use display::{
     thumbnail_bucket_for,
 };
 pub use error_list::{
-    ErrorList, ErrorListError, ErrorListEvent, ErrorListModel, ErrorRow, ErrorRowKind, PathError,
-    read_error_list, read_error_list_index_version,
+    ErrorList, ErrorListError, ErrorListEvent, ErrorListHeader, ErrorListModel, ErrorRow,
+    ErrorRowKind, PathError, read_error_list, read_error_list_header,
+    read_error_list_index_version,
 };
 pub use export::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,
@@ -103,7 +104,7 @@ pub use hit_link::{FollowedHitLink, HitLink, HitLinkAccess, HitLinkRoute};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, FolderTotals, Index,
     IndexBuilder, LoadError, PublishedSegments, canonical_published_path, published_segments,
-    published_subtree_holds, same_published_path,
+    published_subtree_holds, read_index_version, same_published_path,
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};

@@ -212,6 +212,11 @@ pub trait DesktopPlatform {
     fn reveal(&self, paths: &[PathBuf]) -> Result<(), PlatformError>;
     /// Puts `text` on the clipboard.
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError>;
+    /// The most bytes of text [`DesktopPlatform::copy_paths`] can offer;
+    /// `None` when there is no limit to speak of.
+    fn max_copy_text(&self) -> Option<usize> {
+        None
+    }
     /// Whether [`DesktopPlatform::copy_files`] works here (mirrored into the
     /// model's `Platform::can_copy_files`).
     fn can_copy_files(&self) -> bool {

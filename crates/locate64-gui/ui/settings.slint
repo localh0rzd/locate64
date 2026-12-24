@@ -2,6 +2,7 @@ import { Pal, Spacing, Type } from "pal.slint";
 import { ToggleButton, Panel, DialogButton } from "widgets.slint";
 import { LineEdit, CheckBox, ComboBox, Button, Palette, Spinner } from "std-widgets.slint";
 import { ScrollView } from "scroll.slint";
+import { ShowAllLink } from "error_list.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
 export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global, update-tools, transform }
@@ -163,6 +164,7 @@ export struct HistoryEntryData {
     head: string,
     detail: string,
     failed: bool,
+    show-errors: bool,
 }
 
 export struct UpdateFieldData {
@@ -190,6 +192,7 @@ export struct AdminLineData {
     fields: [UpdateFieldData],
     last: string,
     last-errors: string,
+    show-errors: bool,
     failure: string,
     // The Update history panel of a Database (kind history; `checked` is open).
     history: [HistoryEntryData],
@@ -219,6 +222,7 @@ export struct SettingsLine {
     fields: [UpdateFieldData],
     last: string,
     last-errors: string,
+    show-errors: bool,
     failure: string,
 }
 
@@ -552,6 +556,7 @@ component UpdateControls inherits VerticalLayout {
     in property <[UpdateFieldData]> fields;
     in property <string> last;
     in property <string> last-errors;
+    in property <bool> show-errors;
     in property <string> failure;
     /// A button beside Update now ("New Database" after a Server's last Database), when set.
     in property <string> extra-text;
@@ -559,6 +564,7 @@ component UpdateControls inherits VerticalLayout {
     callback start();
     callback stop();
     callback extra();
+    callback open-errors();
     spacing: Spacing.xs;
     // The state on the left, the buttons at the right edge, like every row's actions.
     HorizontalLayout {
@@ -613,6 +619,11 @@ component UpdateControls inherits VerticalLayout {
         text: root.last-errors; font-size: Type.caption; color: Pal.warn;
         wrap: no-wrap; overflow: elide; min-width: 0px;
         Tooltip { text: @markdown("\{root.last-errors}"); }
+    }
+    if root.show-errors : HorizontalLayout {
+        // spelled out: `start` alone is the callback
+        alignment: LayoutAlignment.start;
+        ShowAllLink { clicked => { root.open-errors(); } }
     }
     if root.failure != "" : Text {
         text: root.failure; font-size: Type.caption; color: Pal.error;
@@ -1738,6 +1749,9 @@ export component SettingsWindow inherits Window {
     callback add-global-preset(int);
     callback update-all(int);
     callback update-now(int);
+    // "Show all…" on a line of the local list, and of a Server's.
+    callback open-errors(int);
+    callback open-server-errors(int);
     callback update-stop(int);
     callback root-global(int, bool);
     callback add-root(int, bool);
@@ -2069,7 +2083,9 @@ export component SettingsWindow inherits Window {
                                 fields: line.fields;
                                 last: line.last;
                                 last-errors: line.last-errors;
+                                show-errors: line.show-errors;
                                 failure: line.failure;
+                                open-errors => { root.open-errors(i); }
                                 start => { root.update-now(i); }
                                 stop => { root.update-stop(i); }
                             }
@@ -2778,7 +2794,9 @@ export component SettingsWindow inherits Window {
                             fields: line.fields;
                             last: line.last;
                             last-errors: line.last-errors;
+                            show-errors: line.show-errors;
                             failure: line.failure;
+                            open-errors => { root.open-server-errors(i); }
                             start => { root.admin-press(i, AdminAct.update-now, ""); }
                             stop => { root.admin-press(i, AdminAct.stop, ""); }
                             // The last Database's Update now and New Database share one row.
@@ -2805,6 +2823,10 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.xs;
                             Text { text: entry.head; font-size: Type.caption; color: entry.failed ? Pal.error : Pal.text; wrap: word-wrap; }
                             if entry.detail != "" : Text { text: entry.detail; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                            if entry.show-errors : HorizontalLayout {
+                                alignment: start;
+                                ShowAllLink { clicked => { root.open-server-errors(i); } }
+                            }
                         }
                     }
                     // Drawn beside the Update now just before it, when there is one.

@@ -161,6 +161,22 @@ impl std::error::Error for BuildError {}
 
 const MAGIC: &[u8; 4] = b"L64I";
 const FORMAT_VERSION: u32 = 4;
+/// The bytes of an Index file up to and including its Index version.
+const VERSIONED_HEADER: usize = 4 + 4 + 8;
+
+/// The Index version of an Index file, reading only its header, for telling
+/// whether something stored beside it belongs to it. `None` for what is not
+/// an Index of a format this build loads.
+pub fn read_index_version(mut source: impl std::io::Read) -> Option<u64> {
+    let mut header = [0; VERSIONED_HEADER];
+    source.read_exact(&mut header).ok()?;
+    let mut r = Reader(&header);
+    if r.take(4).ok()? != MAGIC || r.u32().ok()? != FORMAT_VERSION {
+        return None;
+    }
+    r.u64().ok()
+}
+
 /// Stored in the btime column for Entries without a birth time.
 const NO_BTIME: i64 = i64::MIN;
 const NO_PARENT: u32 = u32::MAX;
@@ -1689,6 +1705,16 @@ mod tests {
             });
         }
         Index::load(b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_index_version_is_read_from_the_header_alone() {
+        let bytes = IndexBuilder::new().version(42).build().unwrap();
+        assert_eq!(read_index_version(&bytes[..16]), Some(42));
+        assert_eq!(read_index_version(&bytes[..15]), None);
+        let mut other = bytes.clone();
+        other[0] = b'X';
+        assert_eq!(read_index_version(&other[..]), None);
     }
 
     #[test]
