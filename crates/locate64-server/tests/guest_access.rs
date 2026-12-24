@@ -449,6 +449,7 @@ async fn tokens_saved_searches_and_admin_endpoints_answer_401_to_the_guest() {
         (Method::GET, "/api/v1/guest/effective-rules"),
         (Method::POST, "/api/v1/guest/rules"),
         (Method::GET, "/api/v1/admin/metrics"),
+        (Method::GET, "/api/v1/admin/databases/main/errors"),
         (Method::DELETE, "/api/v1/session"),
     ] {
         assert_eq!(h.status(method.clone(), path).await, 401, "{method} {path}");

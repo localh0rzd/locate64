@@ -737,6 +737,7 @@ fn the_last_update_lists_its_path_errors_with_the_shared_wording() {
                         })
                         .collect(),
                 },
+                error_list: false,
             }],
         }),
     );
@@ -1050,6 +1051,7 @@ fn the_last_good_update_stays_beside_a_newer_failure() {
         duration_ms: 5000,
         trigger: ServerUpdateTrigger::Manual,
         outcome,
+        error_list: false,
     };
     let mut w = window();
     respond(
@@ -1174,6 +1176,7 @@ fn history_record(
         duration_ms: 5000,
         trigger: locate64_core::settings_window::ServerUpdateTrigger::Schedule,
         outcome,
+        error_list: false,
     }
 }
 

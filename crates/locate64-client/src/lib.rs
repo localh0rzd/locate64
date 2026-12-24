@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request as HttpRequest};
 use hyper_util::rt::TokioIo;
-use locate64_core::Fingerprint;
+use locate64_core::{ErrorList, Fingerprint};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -416,6 +416,35 @@ impl Client {
         tokio::time::timeout(CONNECT_TIMEOUT, self.exchange(request))
             .await
             .map_err(|_| failed("the Server did not answer in time"))?
+    }
+
+    /// The stored Error list of a Database, which only the Admin may read;
+    /// `None` when the Server has none. `bearer` is an API token.
+    pub async fn error_list(
+        &self,
+        database: &str,
+        bearer: Option<&str>,
+    ) -> Result<Option<ErrorList>, ClientError> {
+        let path = format!(
+            "/api/v1/admin/databases/{}/errors",
+            locate64_core::percent_encode_component(database)
+        );
+        let mut request = Request::new(Method::GET, path);
+        request.bearer = bearer;
+        let reply = self.send(request).await?;
+        let status = reply.status;
+        if status == 200 {
+            let bytes = reply.bytes().await?;
+            return locate64_core::read_error_list(&bytes)
+                .map(Some)
+                .map_err(failed);
+        }
+        let body = reply.error_body().await?;
+        match body["code"].as_str() {
+            Some("no_error_list") if status == 404 => Ok(None),
+            Some(code) => Err(failed(format!("the Server answered {status} ({code})"))),
+            None => Err(failed(format!("the Server answered {status}"))),
+        }
     }
 
     async fn exchange(&self, request: Request<'_>) -> Result<Reply, ClientError> {

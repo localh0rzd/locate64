@@ -4,12 +4,20 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Admin gets the bytes and the header; the bytes decode to the Update's errors
-- [ ] A User gets 403; a Database without a list gets 404 `no_error_list`
-- [ ] History marks only the record whose Index version matches; older records and failed ones are unmarked
-- [ ] Store migration keeps existing records readable
-- [ ] Client method: list, none, and HTTP error cases
+- [x] Admin gets the bytes and the header; the bytes decode to the Update's errors
+- [x] A User gets 403; a Database without a list gets 404 `no_error_list`
+- [x] History marks only the record whose Index version matches; older records and failed ones are unmarked
+- [x] Store migration keeps existing records readable
+- [x] Client method: list, none, and HTTP error cases
 
 ## Comments
+
+- 2026-12-24, orchestrator: landed after one review round.
+  - The response header and the history mark follow the Index version the list states itself, not the current Index's.
+  - A list with a damaged header or an unknown format version is `no_error_list` (404) with a warning in the log, and marks no record. `locate64 errors` reports the same file as an error (exit 2).
+  - Readers refuse a list of more than 512 MiB of text (`ErrorListError::TooLarge`). That bounds the text, not the memory of the parsed list, and the writer does not check it.
+  - `Client::error_list` takes the API token as a second argument, because the client holds no credentials.
+  - `error_list` is already in core's `ServerUpdateRecord` and `ServerUpdateRecordView`, the GUI's history parser and the web's `admin-api.ts`: 04 and 05 only draw it.
+  - The Index version is 64 bits: do not compare it in JavaScript.

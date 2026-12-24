@@ -550,6 +550,7 @@ async fn run_update(
         trigger,
         schedule,
         outcome,
+        index_version: version,
     };
     match &record.outcome {
         UpdateOutcome::Succeeded {

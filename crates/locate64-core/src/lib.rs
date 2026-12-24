@@ -83,7 +83,9 @@ pub use display::{
     THUMBNAIL_BUCKETS, duration_ms_text, duration_text, hit_flags_text, hit_type_text, size_text,
     thumbnail_bucket_for,
 };
-pub use error_list::{ErrorList, ErrorListError, PathError, read_error_list};
+pub use error_list::{
+    ErrorList, ErrorListError, PathError, read_error_list, read_error_list_index_version,
+};
 pub use export::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,
     ContentDefinedChunker, EXPORT_FORMAT_VERSION, Export, ExportHeader, FoldedNames,

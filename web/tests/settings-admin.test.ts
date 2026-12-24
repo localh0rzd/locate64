@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
+import { runAdminAction } from "../src/lib/admin-api";
 import { setLanguage } from "../src/lib/i18n.svelte";
 import { toast } from "../src/lib/toast.svelte";
 import { BASE, SERVER, built, json, openSettings, settle, useAppCss, type Request, type Route } from "./settings-support";
@@ -40,6 +41,17 @@ const pickWho = (access: HTMLElement, name: string) => {
 };
 
 const section = (name: string) => screen.getByRole("region", { name });
+
+describe("the Update history answer", () => {
+  it("says which record has the stored Error list, and none where an older Server says nothing", async () => {
+    const record = { state: "succeeded", started: 1, finished: 2, duration_ms: 1000, trigger: "manual" };
+    const history = [{ ...record, error_list: true }, record];
+    const api = { base: BASE, fetch: async () => new Response(JSON.stringify(history)) };
+    const result = await runAdminAction(api, { Databases: { History: { name: "docs" } } });
+    const records = "Ok" in result && typeof result.Ok === "object" && "ServerUpdateHistory" in result.Ok ? result.Ok.ServerUpdateHistory.records : [];
+    expect(records.map((r) => r.error_list)).toEqual([true, false]);
+  });
+});
 
 describe.skipIf(!built)("the Admin section: Users", () => {
   it("is absent for a non-Admin and present for an Admin", async () => {

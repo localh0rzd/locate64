@@ -560,6 +560,184 @@ async fn an_error_list_that_cannot_be_replaced_is_a_warning_and_the_update_succe
     );
 }
 
+/// Runs an Update of `main` that cannot read the folder `name` in its Root.
+/// Needs a user who is not a superuser, who reads it anyway.
+#[cfg(unix)]
+async fn update_with_unreadable(h: &Harness, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let locked = scan_dir(h.fixtures.path(), "main").join(name);
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::read_dir(&locked).is_err(),
+        "run this test as a user who is not root"
+    );
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir(&locked).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_admin_downloads_the_stored_error_list_as_it_is() {
+    let h = harness(Setup::one()).await;
+    update_with_unreadable(&h, "locked").await;
+
+    let r = h
+        .http
+        .get(format!("{}/api/v1/admin/databases/main/errors", h.base))
+        .bearer_auth(&h.admin)
+        .header("accept-encoding", "gzip, br, zstd")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let header = |name: &str| {
+        r.headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    assert_eq!(header("content-type").unwrap(), "application/zstd");
+    assert_eq!(header("content-encoding"), None);
+    assert_eq!(header("cache-control").unwrap(), "private, no-store");
+    let version = header("x-locate64-index-version").unwrap();
+    let listed = h.listed(&h.admin, "main").await;
+    assert_eq!(version, listed["index_version"].to_string());
+
+    let bytes = r.bytes().await.unwrap();
+    let stored = std::fs::read(h.state.path().join("main.errors.zst")).unwrap();
+    assert_eq!(bytes.as_ref(), stored.as_slice());
+    let list = locate64_core::read_error_list(&bytes).unwrap();
+    assert_eq!(list.index_version.to_string(), version);
+    assert_eq!(list.errors.len(), 1);
+    assert!(list.errors[0].path.ends_with("locked"));
+    assert!(!list.errors[0].message.is_empty());
+}
+
+#[tokio::test]
+async fn an_error_list_is_refused_to_users_and_missing_without_one() {
+    let h = harness(Setup::one()).await;
+    let get = async |database: &str, token: &str| {
+        let path = format!("/api/v1/admin/databases/{database}/errors");
+        let (s, v) = h.send(Method::GET, &path, token, None).await;
+        (s, v["code"].as_str().unwrap_or_default().to_owned())
+    };
+    let answer = |s: u16, code: &str| (s, code.to_owned());
+
+    assert_eq!(get("main", &h.admin).await, answer(404, "no_error_list"));
+    // a User learns neither whether the list nor whether the Database exists
+    assert_eq!(get("main", &h.kid).await, answer(403, "forbidden"));
+    assert_eq!(get("ghost", &h.kid).await, answer(403, "forbidden"));
+    assert_eq!(get("main", "not-a-token").await.0, 401);
+    assert_eq!(get("ghost", &h.admin).await, answer(404, "not_found"));
+
+    // a file outside the Server data directory is not reachable by name
+    std::fs::write(h.fixtures.path().join("outside.errors.zst"), b"secret").unwrap();
+    let up = h.fixtures.path().join("outside");
+    let up = locate64_core::percent_encode_component(&format!("../../{}", up.display()));
+    assert_eq!(get(&up, &h.admin).await, answer(404, "not_found"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_client_gets_the_error_list_none_or_the_refusal() {
+    let h = harness(Setup::one()).await;
+    let client = locate64_client::Client::new(&h.base, locate64_client::Trust::System).unwrap();
+    let get = async |database: &str, token: &str| {
+        client
+            .error_list(database, Some(token))
+            .await
+            .map_err(|e| e.to_string())
+    };
+
+    assert_eq!(get("main", &h.admin).await, Ok(None));
+    update_with_unreadable(&h, "locked").await;
+    let list = get("main", &h.admin).await.unwrap().unwrap();
+    assert_eq!(
+        list.index_version,
+        h.listed(&h.admin, "main").await["index_version"]
+    );
+    assert!(list.errors[0].path.ends_with("locked"));
+
+    let refused = |status: &str| Err(format!("the Server answered {status}"));
+    assert_eq!(get("main", &h.kid).await, refused("403 (forbidden)"));
+    assert_eq!(get("ghost", &h.admin).await, refused("404 (not_found)"));
+    assert_eq!(
+        get("main", "not-a-token").await,
+        refused("401 (unauthenticated)")
+    );
+
+    std::fs::write(h.state.path().join("main.errors.zst"), b"damaged").unwrap();
+    assert_eq!(get("main", &h.admin).await, Ok(None));
+}
+
+/// The history's `error_list` marks, newest record first.
+async fn error_list_marks(h: &Harness) -> Vec<Value> {
+    let history = h.history("main").await;
+    history.iter().map(|u| u["error_list"].clone()).collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_history_marks_only_the_record_of_the_stored_error_list() {
+    let h = harness(Setup::one()).await;
+    let list = h.state.path().join("main.errors.zst");
+    let (no, yes) = (Value::Null, json!(true));
+
+    update_with_unreadable(&h, "first").await;
+    let first = std::fs::read(&list).unwrap();
+    update_with_unreadable(&h, "second").await;
+    assert_eq!(error_list_marks(&h).await, [yes.clone(), no.clone()]);
+
+    // a failed Update keeps the list, and the record it belongs to the mark
+    let scan = scan_dir(h.fixtures.path(), "main");
+    let away = scan.with_extension("away");
+    std::fs::rename(&scan, &away).unwrap();
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    std::fs::rename(&away, &scan).unwrap();
+    assert_eq!(h.history("main").await[0]["state"], "failed");
+    assert_eq!(
+        error_list_marks(&h).await,
+        [no.clone(), yes.clone(), no.clone()]
+    );
+
+    // a crash between the Index and the list leaves an older list: the mark
+    // follows the list, not the Index
+    std::fs::write(&list, &first).unwrap();
+    assert_eq!(
+        error_list_marks(&h).await,
+        [no.clone(), no.clone(), yes.clone()]
+    );
+
+    // an Update without errors leaves no list, so no mark
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    assert_eq!(error_list_marks(&h).await, vec![no; 4]);
+}
+
+#[tokio::test]
+async fn a_damaged_error_list_marks_no_record_and_is_a_warning() {
+    let h = harness(Setup::one()).await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    let warned = |h: &Harness| {
+        h.log
+            .lines()
+            .iter()
+            .any(|l| l.contains("error list of `main`"))
+    };
+
+    // no list at all is nothing to warn about
+    assert_eq!(error_list_marks(&h).await, [Value::Null]);
+    assert!(!warned(&h), "{:?}", h.log.lines());
+
+    std::fs::write(h.state.path().join("main.errors.zst"), b"damaged").unwrap();
+    assert_eq!(error_list_marks(&h).await, [Value::Null]);
+    assert!(warned(&h), "{:?}", h.log.lines());
+}
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn definition(h: &Harness, name: &str, schedule: Value) -> Value {

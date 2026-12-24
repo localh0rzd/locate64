@@ -47,6 +47,8 @@ aws-lc-rs = { version = "1.20.0", default-features = false, features = ["bindgen
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# the client is tested against a real Server
+locate64-client = { path = "../locate64-client" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 tempfile = "3.27.0"
 # tests capture the Server's events through a subscriber

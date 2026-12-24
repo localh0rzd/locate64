@@ -459,7 +459,37 @@ fn record(
         duration_ms: 3000,
         trigger,
         outcome,
+        error_list: false,
     }
+}
+
+#[test]
+fn the_history_says_which_update_has_the_stored_error_list() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateHistoryRequested {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    w.drain_commands();
+    let failed = || ServerUpdateOutcome::Failed { why: "gone".into() };
+    respond(
+        &mut w,
+        Action::History {
+            name: "notes".into(),
+        },
+        Ok(AdminOutcome::ServerUpdateHistory {
+            name: "notes".into(),
+            records: vec![
+                record(300, ServerUpdateTrigger::Manual, failed()),
+                ServerUpdateRecord {
+                    error_list: true,
+                    ..record(200, ServerUpdateTrigger::Manual, failed())
+                },
+            ],
+        }),
+    );
+    let h = db_view(&w, "notes").history;
+    assert_eq!([h[0].error_list, h[1].error_list], [false, true]);
 }
 
 #[test]

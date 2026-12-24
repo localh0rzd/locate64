@@ -292,7 +292,7 @@ function databaseOutcome(a: ServerDatabaseAction, json: Json): AdminOutcome {
           } else {
             return [];
           }
-          return [{ started: u.started, finished: u.finished, duration_ms: isNum(u.duration_ms) ? u.duration_ms : 0, trigger: u.trigger === "schedule" ? ("Schedule" as const) : ("Manual" as const), outcome }];
+          return [{ started: u.started, finished: u.finished, duration_ms: isNum(u.duration_ms) ? u.duration_ms : 0, trigger: u.trigger === "schedule" ? ("Schedule" as const) : ("Manual" as const), outcome, error_list: u.error_list === true }];
         }),
       },
     };

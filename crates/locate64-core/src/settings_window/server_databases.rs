@@ -287,6 +287,9 @@ pub struct ServerUpdateRecord {
     pub trigger: ServerUpdateTrigger,
     /// How it ended.
     pub outcome: ServerUpdateOutcome,
+    /// The stored Error list is this Update's (absent from an older Server).
+    #[cfg_attr(feature = "json", serde(default))]
+    pub error_list: bool,
 }
 
 /// A problem with one submitted field.
@@ -377,6 +380,8 @@ pub struct ServerUpdateRecordView {
     pub errors: Vec<ServerPathProblem>,
     /// Why a failed Update failed.
     pub failure: Option<String>,
+    /// The stored Error list is this Update's.
+    pub error_list: bool,
 }
 
 /// A Database row of the section.
@@ -1207,6 +1212,7 @@ fn record_view(r: &ServerUpdateRecord) -> ServerUpdateRecordView {
         excluded_dirs: 0,
         errors: Vec::new(),
         failure: None,
+        error_list: r.error_list,
     };
     match &r.outcome {
         ServerUpdateOutcome::Succeeded {

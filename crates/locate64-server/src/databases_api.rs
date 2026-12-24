@@ -11,11 +11,14 @@ use crate::events::{Audience, ConfigPart};
 use crate::store::{StoredDatabase, Trigger, UpdateOutcome};
 use crate::updates::{Phase, StopError, TriggerError};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{Read as _, Seek as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -55,6 +58,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/v1/admin/databases/{name}/updates",
             get(update_history),
         )
+        .route("/api/v1/admin/databases/{name}/errors", get(error_list))
 }
 
 /// The Databases `user` can see, with what the User's own view of each
@@ -694,9 +698,19 @@ async fn update_history(
         .limit
         .unwrap_or(20)
         .min(crate::store::HISTORY_LIMIT as usize);
-    let updates: Vec<Value> = app
-        .store
-        .update_history(&name, limit)?
+    let records = app.store.update_history(&name, limit)?;
+    // The Index version the stored Error list states itself: a crash after
+    // the Index was written leaves an older list beside the newer Index.
+    let path = locate64_core::error_list_path(&app.data_dir, &name);
+    let database = name.clone();
+    let listed_version = crate::task::spawn_blocking(move || {
+        // without the list there is no mark, and the history still answers
+        let list = open_error_list(&path, &database).ok().flatten();
+        list.map(|(version, _)| version)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
+    let updates: Vec<Value> = records
         .iter()
         .map(|u| {
             let state = match &u.outcome {
@@ -705,7 +719,7 @@ async fn update_history(
                 UpdateOutcome::Cancelled => "cancelled",
             };
             let f = u.outcome.facts();
-            json!({
+            let mut record = json!({
                 "started": u.started,
                 "finished": u.finished,
                 "duration_ms": u.duration_ms,
@@ -716,8 +730,85 @@ async fn update_history(
                 "excluded_dirs": f.excluded_dirs,
                 "errors": f.errors.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
                 "failure": f.failure,
-            })
+            });
+            if u.index_version.is_some() && u.index_version == listed_version {
+                record["error_list"] = Value::Bool(true);
+            }
+            record
         })
         .collect();
     Ok(Json(Value::Array(updates)))
+}
+
+/// Opens the stored Error list at `path` and reads the Index version its
+/// header states. `None` if there is no list, or its header cannot be read.
+/// All but a missing file is logged.
+fn open_error_list(path: &std::path::Path, database: &str) -> std::io::Result<Option<(u64, File)>> {
+    let warn = |e: &dyn std::fmt::Display| {
+        tracing::warn!("cannot read the error list of `{database}`: {e}");
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            warn(&e);
+            return Err(e);
+        }
+    };
+    Ok(
+        match locate64_core::read_error_list_index_version(&mut file) {
+            Ok(version) => Some((version, file)),
+            Err(e) => {
+                warn(&e);
+                None
+            }
+        },
+    )
+}
+
+/// The header naming the Index version of the Error list sent.
+const INDEX_VERSION_HEADER: &str = "x-locate64-index-version";
+
+/// The Database's stored Error list (ADR-0020), byte for byte. Admin only:
+/// it names Scan paths, also ones outside every Access rule.
+async fn error_list(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    // only a stored name, which is a plain file name, reaches the file system
+    if !app.store.database_exists(&name)? {
+        return Err(ApiError::not_found());
+    }
+    let path = locate64_core::error_list_path(&app.data_dir, &name);
+    let read = crate::task::spawn_blocking(move || {
+        // one handle, so that the header and the bytes are of one list even
+        // if an Update replaces the file meanwhile
+        let Some((version, mut file)) = open_error_list(&path, &name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .inspect_err(|e| tracing::warn!("cannot read the error list of `{name}`: {e}"))?;
+        Ok::<_, std::io::Error>(Some((version, bytes)))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(|_| ApiError::internal())?;
+    let Some((version, bytes)) = read else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no_error_list"));
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zstd".to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+            (
+                HeaderName::from_static(INDEX_VERSION_HEADER),
+                version.to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }

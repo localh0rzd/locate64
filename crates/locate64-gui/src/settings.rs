@@ -1904,6 +1904,7 @@ fn database_outcome(
                             u["trigger"].as_str().unwrap_or_default(),
                         ),
                         outcome,
+                        error_list: u["error_list"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect(),

@@ -3449,6 +3449,7 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
+ "locate64-client",
  "locate64-core",
  "rand",
  "rcgen",

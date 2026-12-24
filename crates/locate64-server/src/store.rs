@@ -136,7 +136,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -359,6 +359,15 @@ fn migrate(conn: &mut Connection) -> Result<bool, StoreError> {
              PRAGMA user_version = 14;",
         )?;
     }
+    if version < 15 {
+        // The Index version a succeeded Update produced, to tell which
+        // record the stored Error list belongs to. SQLite's integers are
+        // signed: the u64 is stored with the same bits.
+        tx.execute_batch(
+            "ALTER TABLE updates ADD COLUMN index_version INTEGER;
+             PRAGMA user_version = 15;",
+        )?;
+    }
     tx.commit()?;
     Ok(replaced_guest_id_holder)
 }
@@ -474,6 +483,9 @@ pub struct UpdateRecord {
     /// The Database's schedule when the Update started.
     pub schedule: Option<String>,
     pub outcome: UpdateOutcome,
+    /// The Index version the Update produced: `None` unless it succeeded,
+    /// and for records from before it was kept.
+    pub index_version: Option<u64>,
 }
 
 impl UpdateRecord {
@@ -1184,8 +1196,9 @@ impl Store {
         let errors = serde_json::to_string(facts.errors).map_err(|e| StoreError(e.to_string()))?;
         let n = tx.execute(
             "INSERT INTO updates (database, started, finished, duration_ms, trigger, schedule,
-                                  succeeded, entries, error_count, errors, failure, excluded_dirs)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+                                  succeeded, entries, error_count, errors, failure, excluded_dirs,
+                                  index_version)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
              WHERE EXISTS (SELECT 1 FROM databases WHERE name = ?1)",
             params![
                 u.database,
@@ -1199,7 +1212,8 @@ impl Store {
                 to_sql(facts.error_count),
                 errors,
                 facts.failure,
-                to_sql(facts.excluded_dirs.unwrap_or(0))
+                to_sql(facts.excluded_dirs.unwrap_or(0)),
+                u.index_version.map(u64::cast_signed)
             ],
         )?;
         if n == 1 {
@@ -1254,7 +1268,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT database, started, finished, duration_ms, trigger, schedule, succeeded,
-                    entries, error_count, errors, failure, excluded_dirs
+                    entries, error_count, errors, failure, excluded_dirs,
+                    index_version
              FROM updates WHERE database = ?1 {condition} ORDER BY id DESC LIMIT ?2"
         ))?;
         let rows = stmt
@@ -1283,6 +1298,7 @@ impl Store {
                     trigger: Trigger::parse(&r.get::<_, String>(4)?),
                     schedule: r.get(5)?,
                     outcome,
+                    index_version: r.get::<_, Option<i64>>(12)?.map(i64::cast_unsigned),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1903,6 +1919,7 @@ mod tests {
             exec(&store, "DROP TABLE web_links");
             exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
             exec(&store, "ALTER TABLE sessions DROP COLUMN id_token");
+            exec(&store, "ALTER TABLE updates DROP COLUMN index_version");
             exec(&store, "PRAGMA user_version = 10");
         }
         let store = Store::open(&path).unwrap();
@@ -2094,6 +2111,7 @@ mod tests {
                 .unwrap();
             exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
             exec(&store, "ALTER TABLE sessions DROP COLUMN id_token");
+            exec(&store, "ALTER TABLE updates DROP COLUMN index_version");
             exec(&store, "PRAGMA user_version = 12");
         }
         let store = Store::open(&path).unwrap();
@@ -2115,6 +2133,7 @@ mod tests {
                 .create_session("kid", &hash_secret("s"), 10_000)
                 .unwrap();
             exec(&store, "ALTER TABLE sessions DROP COLUMN oidc_account");
+            exec(&store, "ALTER TABLE updates DROP COLUMN index_version");
             exec(&store, "PRAGMA user_version = 13");
         }
         let store = Store::open(&path).unwrap();
@@ -2123,6 +2142,44 @@ mod tests {
             Some("kid")
         );
         assert_eq!(store.session_oidc_account(&hash_secret("s")).unwrap(), None);
+    }
+
+    #[test]
+    fn migrating_from_version_14_keeps_old_updates_without_an_index_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            exec(&store, "INSERT INTO databases (name) VALUES ('main')");
+            exec(&store, "ALTER TABLE updates DROP COLUMN index_version");
+            exec(
+                &store,
+                "INSERT INTO updates (database, started, finished, duration_ms, trigger,
+                                      succeeded, entries, error_count, errors)
+                 VALUES ('main', 1, 2, 3, 'manual', 1, 7, 0, '[]')",
+            );
+            exec(&store, "PRAGMA user_version = 14");
+        }
+        let store = Store::open(&path).unwrap();
+        // an Index version uses all 64 bits
+        store
+            .record_update(&UpdateRecord {
+                database: "main".into(),
+                started: 4,
+                finished: 5,
+                duration_ms: 6,
+                trigger: Trigger::Manual,
+                schedule: None,
+                outcome: UpdateOutcome::Cancelled,
+                index_version: Some(u64::MAX - 1),
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let history = store.update_history("main", 10).unwrap();
+        let versions: Vec<_> = history.iter().map(|u| u.index_version).collect();
+        assert_eq!(versions, [Some(u64::MAX - 1), None]);
+        assert!(history[1].succeeded());
     }
 
     #[test]

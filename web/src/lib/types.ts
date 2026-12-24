@@ -672,6 +672,8 @@ export type AdminOutcome =
           finished: number;
           duration_ms: number;
           trigger: "Manual" | "Schedule";
+          /** The stored Error list is this Update's. */
+          error_list: boolean;
           outcome:
             | { Succeeded: { entries: number; error_count: number; excluded_dirs: number; errors: { path: string; message: string }[] } }
             | { Failed: { why: string } };
@@ -765,6 +767,8 @@ export interface ServerDatabaseView {
     excluded_dirs: number;
     errors: { path: string; message: string }[];
     failure: string | null;
+    /** The stored Error list is this Update's. */
+    error_list: boolean;
   }[];
   remap_suggestions: ServerRemapSuggestion[];
 }

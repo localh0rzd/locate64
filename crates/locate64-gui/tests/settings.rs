@@ -2130,7 +2130,8 @@ fn the_update_history_reads_results_and_errors() {
             {"started": 300, "finished": 303, "duration_ms": 3000, "trigger": "manual",
              "state": "succeeded", "entries": 10, "error_count": 2, "excluded_dirs": 312,
              "errors": [{"path": "/scan/main/x", "message": "permission denied"}],
-             "failure": null},
+             "failure": null, "error_list": true},
+            // an older Server says nothing about the Error list
             {"started": 200, "finished": 201, "duration_ms": 900, "trigger": "schedule",
              "state": "failed", "entries": null, "error_count": 0, "errors": [],
              "failure": "root is missing"},
@@ -2151,6 +2152,7 @@ fn the_update_history_reads_results_and_errors() {
                     finished: 303,
                     duration_ms: 3000,
                     trigger: ServerUpdateTrigger::Manual,
+                    error_list: true,
                     outcome: ServerUpdateOutcome::Succeeded {
                         entries: 10,
                         error_count: 2,
@@ -2166,6 +2168,7 @@ fn the_update_history_reads_results_and_errors() {
                     finished: 201,
                     duration_ms: 900,
                     trigger: ServerUpdateTrigger::Schedule,
+                    error_list: false,
                     outcome: ServerUpdateOutcome::Failed {
                         why: "root is missing".into()
                     },
