@@ -481,7 +481,12 @@ fn an_index_that_cannot_be_parsed_is_not_opened_again_while_it_stays_the_same_fi
         searcher.reopen_changed().is_empty(),
         "the same stamp is not tried again"
     );
-    // a new write is a new stamp
+    // a new write is a new stamp. The two writes can fall in one tick of the kernel's clock, so
+    // the time is set clearly later
     std::fs::write(&path, &good).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(broken_time + std::time::Duration::from_secs(10))
+        .unwrap();
+    drop(file);
     assert_eq!(searcher.reopen_changed(), [SourceId::new("home")]);
 }
