@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, setContext } from "svelte";
   import { baseUrl, routeOf, serverKey } from "./lib/base";
   import { accessExpired } from "./lib/access";
   import { loadSession, PublicUrlCache, setAdminPassword, signIn, type Session, type SignInKind } from "./lib/bootstrap";
@@ -23,6 +23,7 @@
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
+  import { SERVER_API, type ServerApi } from "./lib/server-api";
   import type { FollowedHitLink, Message, SettingsCategory, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
   import { createModel, createSettingsModel, hitLinkRoute, loadTransformPresets } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
@@ -39,6 +40,7 @@
   // The Hit link a Guest followed: back in the address when the Guest is sent to sign in, so that signing in lands on the Hit.
   let heldLink: string | null = null;
   const doFetch: typeof fetch = (...args) => fetch(...args);
+  setContext<ServerApi>(SERVER_API, { fetch: doFetch, base, onSignedOut: () => signedOut() });
   // The Window state of the open window lives in the address's hash: the two models' parts, written once the window is quiet.
   const timers = { setTimeout: (fn: () => void, ms: number) => window.setTimeout(fn, ms), clearTimeout: (h: unknown) => window.clearTimeout(h as number) };
   const hashWriter = new HashWriter({ location, history, ...timers });

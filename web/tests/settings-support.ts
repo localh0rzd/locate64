@@ -5,6 +5,7 @@ import { tick } from "svelte";
 import { afterEach, vi } from "vitest";
 import Settings from "../src/components/Settings.svelte";
 import { AdminResponses } from "../src/lib/admin-responses";
+import { SERVER_API } from "../src/lib/server-api";
 import type { TransformPresetChoice } from "../src/lib/types";
 import { setLanguage } from "../src/lib/i18n.svelte";
 import type { TunnelWatch } from "../src/lib/tunnel.svelte";
@@ -91,19 +92,20 @@ export async function openSettings(options: OpenOptions) {
   const signIn = vi.fn();
   let alive = true;
   let rerender: ((props: any) => Promise<void>) | undefined;
+  const fakeFetch = (async (url: string, init?: RequestInit) => {
+    const request: Request = {
+      url,
+      path: url.slice(BASE.length),
+      method: init?.method ?? "GET",
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: init?.body === undefined ? undefined : JSON.parse(init.body as string),
+    };
+    requests.push(request);
+    const answer = (await options.route?.(request)) ?? { status: 404 };
+    return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), { status: answer.status ?? 200 });
+  }) as unknown as typeof fetch;
   const host: SettingsHost = new SettingsHost(model, {
-    fetch: (async (url: string, init?: RequestInit) => {
-      const request: Request = {
-        url,
-        path: url.slice(BASE.length),
-        method: init?.method ?? "GET",
-        headers: (init?.headers ?? {}) as Record<string, string>,
-        body: init?.body === undefined ? undefined : JSON.parse(init.body as string),
-      };
-      requests.push(request);
-      const answer = (await options.route?.(request)) ?? { status: 404 };
-      return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), { status: answer.status ?? 200 });
-    }) as unknown as typeof fetch,
+    fetch: fakeFetch,
     base: BASE,
     state: new LocalState(storage, "/locate64/"),
     onView: (v: SettingsViewState) => queueMicrotask(() => alive && void rerender?.({ view: v })),
@@ -119,7 +121,9 @@ export async function openSettings(options: OpenOptions) {
   if (options.category) host.send({ SettingsOpened: { category: options.category } });
   const back = vi.fn();
   const transformPresets: TransformPresetChoice[] = JSON.parse(wasm.transformPresets());
-  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets, tunnel: options.tunnel });
+  // what App gives the parts of the page that read the Server themselves
+  const context = new Map([[SERVER_API, { fetch: fakeFetch, base: BASE, onSignedOut: signedOut }]]);
+  const result = render(Settings, { props: { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets, tunnel: options.tunnel }, context });
   rerender = result.rerender as any;
   stops.push(() => {
     alive = false;

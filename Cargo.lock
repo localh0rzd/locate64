@@ -3479,6 +3479,7 @@ name = "locate64-wasm"
 version = "0.1.0"
 dependencies = [
  "locate64-core",
+ "ruzstd",
  "serde",
  "serde_json",
  "wasm-bindgen",

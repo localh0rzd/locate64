@@ -1,8 +1,8 @@
 //! The JSON boundary of the search-window model, tested natively: the same
 //! functions the `#[wasm_bindgen]` wrappers call.
 use locate64_core::MemoryChunkStore;
-use locate64_wasm::Model;
 use locate64_wasm::sync::Engine;
+use locate64_wasm::{ErrorList, Model};
 use serde_json::{Value, json};
 
 mod common;
@@ -749,4 +749,38 @@ fn the_navigation_event_and_depth_field_cross_the_boundary() {
     assert_ne!(v["window_state"], "q=beach&src=media&view=list");
     dispatch(&mut m, json!({"WindowStateNavigated": {"state": ""}}));
     assert_eq!(view(&m)["navigation_depth"], 0);
+}
+
+/// An Error list file as the Server serves it.
+fn error_list_bytes(lines: &str) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(
+        lines.as_bytes(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    )
+}
+
+#[test]
+fn the_error_list_model_reads_the_stored_bytes_and_serves_rows_as_json() {
+    let bytes = error_list_bytes(
+        "locate64-errors 1 18446744073709551615 2\n  /a/x: denied\n  /a/y: denied\n",
+    );
+    let mut m = ErrorList::new(&bytes).unwrap();
+    assert_eq!((m.row_count(), m.error_count()), (2, 2));
+    let rows: Value = serde_json::from_str(&m.rows(0, 10).unwrap()).unwrap();
+    assert_eq!(rows[0]["kind"], "Group");
+    assert_eq!(rows[0]["label"], "denied");
+    assert_eq!(rows[0]["open"], true);
+    assert_eq!(m.copy_all(), "/a/x: denied\n/a/y: denied\n");
+
+    m.dispatch(&json!({"Toggle": {"id": rows[0]["id"]}}).to_string())
+        .unwrap();
+    assert_eq!(m.row_count(), 2 - 1);
+    m.dispatch(r#"{"SetFilter":{"text":"/a/Y"}}"#).unwrap();
+    assert_eq!(m.error_count(), 1);
+    assert!(m.dispatch(r#"{"Nonsense":1}"#).is_err());
+}
+
+#[test]
+fn what_is_not_an_error_list_makes_no_model() {
+    assert!(ErrorList::new(b"text").is_err());
 }

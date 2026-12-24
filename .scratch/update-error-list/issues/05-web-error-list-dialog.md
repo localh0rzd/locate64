@@ -4,11 +4,17 @@
 
 **Blocked by:** 02, 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] jsdom: the link appears only on the marked record
-- [ ] The dialog renders only a window of rows for a large list, and scrolling asks for the next window
-- [ ] Filter and open/close go through the model; Copy all writes the clipboard
-- [ ] 404 and network errors show a message, not an empty dialog
+- [x] jsdom: the link appears only on the marked record
+- [x] The dialog renders only a window of rows for a large list, and scrolling asks for the next window
+- [x] Filter and open/close go through the model; Copy all writes the clipboard
+- [x] 404 and network errors show a message, not an empty dialog
 
 ## Comments
+
+- 2026-12-24, orchestrator: landed after one review round; screenshots (light, dark, phone) looked at.
+  - The message is on the group rows; below them it is in the tooltip and in a path row's accessible name. A path row shows no count.
+  - Headless Chromium, 200,000 errors: first rows after 0.6 to 1.1 s, "Loading…" painted before it, a filter keystroke 10 to 135 ms after a 150 ms debounce. The model is built on the main thread.
+  - A list that is gone (404) shows a message; the history behind the dialog is not reloaded.
+  - Left for later: `aria-setsize` / `aria-posinset` (the core's `ErrorRow` does not carry the position), reading a shortened path on touch (only "Copy all" shows it), and one shared Tab trap for the three dialogs that have their own.

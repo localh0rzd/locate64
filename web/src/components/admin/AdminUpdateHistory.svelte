@@ -1,11 +1,17 @@
 <script lang="ts">
+  import { getContext } from "svelte";
   import { formatDate } from "../../lib/format";
   import { m, page, t } from "../../lib/i18n.svelte";
+  import { SERVER_API, type ServerApi } from "../../lib/server-api";
   import type { AdminServerView, ModelEvent } from "../../lib/types";
+  import ErrorListDialog from "./ErrorListDialog.svelte";
 
   /** One Server's Update history: a disclosure per Database, read from the Server when it is opened. */
   let { view, send }: { view: AdminServerView; send: (e: ModelEvent) => void } = $props();
   const server = $derived(view.server);
+  const api = getContext<ServerApi>(SERVER_API);
+  /** The Database whose Error list is open. */
+  let errorsOf = $state<string | null>(null);
 </script>
 
 <section class="update-history" aria-labelledby={`update-history-title-${server}`}>
@@ -36,6 +42,7 @@
                         {#each record.errors as problem, j (j)}<li><code>{problem.path}</code>: {problem.message}</li>{/each}
                         {#if record.error_count > record.errors.length}<li class="muted">{t("ui-admin-db-more-errors", { count: record.error_count - record.errors.length })}</li>{/if}
                       </ul>
+                      {#if record.error_list}<button type="button" class="link" onclick={() => (errorsOf = name)}>{t("ui-error-list-show-all")}</button>{/if}
                     {/if}
                   {:else}
                     <span class="query-error">{record.failure ? m({ id: "settings-databases-update-failed", args: { problem: record.failure } }) : t("settings-databases-update-failed-unknown")}</span>
@@ -48,4 +55,5 @@
       </li>
     {/each}
   </ul>
+  {#if errorsOf !== null}<ErrorListDialog database={errorsOf} {api} onclose={() => (errorsOf = null)} />{/if}
 </section>

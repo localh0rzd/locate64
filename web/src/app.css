@@ -402,6 +402,37 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .modal input:not([type="checkbox"]):not([type="radio"]) { width: 100%; }
 .modal p { margin: 0; }
 .modal-buttons { display: flex; gap: 8px; justify-content: flex-end; }
+/* The Error list: a modal dialog over the Settings dialog; only the rows on screen are in it. */
+.error-list { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; width: min(880px, 100%); height: min(640px, 100%); display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35); }
+.error-list .settings-bar { gap: 12px; }
+.error-list .settings-bar h1 { min-width: 0; overflow-wrap: anywhere; }
+.error-list .settings-bar button { flex: none; }
+.error-list-tools { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+.error-list-tools input { flex: 1; min-width: 0; }
+.error-list-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.error-list-tools button { flex: none; }
+.error-list-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.error-list .error-list-body > p { margin: 16px 24px; }
+.error-list-rows { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; }
+/* the active row says where the keys are */
+.error-list-rows:focus-visible { outline: none; }
+.error-list-spacer { position: relative; overflow: hidden; }
+.error-list-window { position: absolute; top: 0; left: 0; right: 0; }
+.error-list-row { display: flex; align-items: center; gap: 8px; padding: 0 16px 0 calc(16px + var(--depth) * 20px); white-space: nowrap; cursor: default; }
+.error-list-row.openable { cursor: pointer; }
+.error-list-row:hover { background: color-mix(in srgb, var(--select) 45%, transparent); }
+.error-list-row.active { background: var(--select); }
+.error-list-row .arrow { flex: none; width: 1em; color: var(--muted); }
+.error-list-row .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* a path is cut in the middle: what stands before the last name gives way first */
+.error-list-row .path { display: flex; white-space: pre; }
+.error-list-row .path > span { overflow: hidden; text-overflow: ellipsis; }
+.error-list-row .path .head { flex: 0 1000 auto; min-width: 0; }
+.error-list-row .path .head.long { min-width: 2.5em; }
+/* (not shrinkable: a fraction of a pixel less would already cut it) */
+.error-list-row .path .tail { flex: none; max-width: 100%; }
+.error-list-row .path .head.long + .tail { max-width: calc(100% - 2.5em); }
+.error-list-row .count { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* a phone: the dialog is the whole screen */
 @media (max-width: 640px) {
   .settings-backdrop { padding: 0; }
@@ -409,7 +440,15 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
   .settings-bar { padding: 8px 8px 8px 16px; }
   .settings { padding: 16px 16px 32px; }
   .settings-categories button { min-height: 40px; justify-content: center; }
-  .settings-dialog, .modal { --control-h: 44px; }
+  .settings-dialog, .modal, .error-list { --control-h: 44px; }
+  .modal-backdrop:has(> .error-list) { padding: 0; }
+  .error-list { width: 100%; height: 100%; border: 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); }
+  .error-list .settings-bar { padding: 8px 8px 8px 16px; }
+  .error-list-tools { flex-wrap: wrap; gap: 8px 12px; }
+  .error-list-tools input { flex-basis: 100%; }
+  .error-list-count { flex: 1; }
+  .error-list-row { padding-right: 12px; padding-left: calc(8px + var(--depth) * 12px); }
+  .update-history button.link { min-height: 44px; }
 }
 /* The add-folder wizard, over the Settings dialog. */
 .modal.wizard { max-width: 600px; max-height: 100%; overflow: auto; }

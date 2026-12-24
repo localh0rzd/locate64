@@ -1,4 +1,4 @@
-//! The search-window and settings models for the browser.
+//! The search-window, settings and Error list models for the browser.
 //!
 //! All behaviour lives in `locate64_core::search_window`. This crate only
 //! turns JSON into the model's inputs and its outputs back into JSON, so the
@@ -20,7 +20,8 @@ use locate64_core::settings_window::{
     TRANSFORM_CHOICES,
 };
 use locate64_core::{
-    Hit, duration_ms_text, hit_flags_text, hit_type_text, size_text, thumbnail_bucket_for,
+    ErrorListEvent, Hit, duration_ms_text, hit_flags_text, hit_type_text, read_error_list,
+    size_text, thumbnail_bucket_for,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -180,6 +181,50 @@ impl SettingsModel {
     }
 }
 
+/// The Error list model behind a JSON boundary: the same grouping, filter and
+/// rows as the native Error list window.
+pub struct ErrorList {
+    model: locate64_core::ErrorListModel,
+}
+
+impl ErrorList {
+    /// Reads the bytes of an Error list file, as the Server serves them.
+    pub fn new(bytes: &[u8]) -> Result<ErrorList, String> {
+        let list = read_error_list(bytes).map_err(|e| e.to_string())?;
+        Ok(ErrorList {
+            model: locate64_core::ErrorListModel::new(list),
+        })
+    }
+
+    /// Sends one `ErrorListEvent` (JSON).
+    pub fn dispatch(&mut self, event_json: &str) -> Result<(), String> {
+        let event: ErrorListEvent =
+            serde_json::from_str(event_json).map_err(|e| format!("event: {e}"))?;
+        self.model.dispatch(event);
+        Ok(())
+    }
+
+    /// How many rows the open groups and folders show.
+    pub fn row_count(&self) -> usize {
+        self.model.row_count()
+    }
+
+    /// How many errors the filter keeps.
+    pub fn error_count(&self) -> usize {
+        self.model.error_count()
+    }
+
+    /// The rows `[start, end)`, as a JSON array of `ErrorRow`s.
+    pub fn rows(&self, start: usize, end: usize) -> Result<String, String> {
+        serde_json::to_string(&self.model.rows(start, end)).map_err(|e| format!("rows: {e}"))
+    }
+
+    /// The errors the filter keeps as `path: message` lines.
+    pub fn copy_all(&self) -> String {
+        self.model.copy_all()
+    }
+}
+
 fn row_display(hit: &Hit) -> Value {
     serde_json::json!({
         "size": size_text(hit.display_size()),
@@ -314,5 +359,45 @@ impl SettingsWindowModel {
     /// The view state (JSON object).
     pub fn view(&self) -> Result<String, JsError> {
         self.0.view().map_err(|e| JsError::new(&e))
+    }
+}
+
+/// The Error list model as JavaScript sees it; `free()` releases the list.
+#[wasm_bindgen]
+pub struct ErrorListModel(ErrorList);
+
+#[wasm_bindgen]
+impl ErrorListModel {
+    /// `new ErrorListModel(bytes)`: the bytes of an Error list file.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<ErrorListModel, JsError> {
+        ErrorList::new(bytes)
+            .map(ErrorListModel)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Sends an `ErrorListEvent` (JSON).
+    pub fn dispatch(&mut self, event_json: &str) -> Result<(), JsError> {
+        self.0.dispatch(event_json).map_err(|e| JsError::new(&e))
+    }
+
+    /// The visible rows.
+    pub fn row_count(&self) -> usize {
+        self.0.row_count()
+    }
+
+    /// The errors the filter keeps.
+    pub fn error_count(&self) -> usize {
+        self.0.error_count()
+    }
+
+    /// The rows `[start, end)` (JSON array).
+    pub fn rows(&self, start: usize, end: usize) -> Result<String, JsError> {
+        self.0.rows(start, end).map_err(|e| JsError::new(&e))
+    }
+
+    /// The text of "Copy all".
+    pub fn copy_all(&self) -> String {
+        self.0.copy_all()
     }
 }
