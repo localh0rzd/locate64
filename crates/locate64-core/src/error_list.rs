@@ -7,6 +7,9 @@
 //! line and splits where it was joined, `\`, newline and carriage return are
 //! escaped as `\\`, `\n` and `\r`, and a `: ` in a message as `:\s`.
 
+mod model;
+pub use model::{ErrorListEvent, ErrorListModel, ErrorRow, ErrorRowKind};
+
 use crate::update_progress::parse_path_error_line;
 use std::io::{BufRead as _, Read as _};
 
@@ -18,6 +21,24 @@ pub struct PathError {
     pub path: String,
     /// The error message.
     pub message: String,
+}
+
+/// `path: message` on one line, as `locate64 errors` and "Copy all" write it:
+/// a newline or carriage return in either is written `\n` or `\r`.
+impl std::fmt::Display for PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        let mut one_line = |text: &str| {
+            text.chars().try_for_each(|c| match c {
+                '\n' => f.write_str("\\n"),
+                '\r' => f.write_str("\\r"),
+                c => f.write_char(c),
+            })
+        };
+        one_line(&self.path)?;
+        one_line(": ")?;
+        one_line(&self.message)
+    }
 }
 
 /// The stored Error list of a Database.

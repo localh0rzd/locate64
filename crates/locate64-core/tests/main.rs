@@ -10,6 +10,7 @@ mod civil_time;
 mod config;
 mod display_texts;
 mod error_list;
+mod error_list_model;
 mod export_sync;
 mod fingerprint;
 mod first_run;

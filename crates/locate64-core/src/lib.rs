@@ -84,7 +84,8 @@ pub use display::{
     thumbnail_bucket_for,
 };
 pub use error_list::{
-    ErrorList, ErrorListError, PathError, read_error_list, read_error_list_index_version,
+    ErrorList, ErrorListError, ErrorListEvent, ErrorListModel, ErrorRow, ErrorRowKind, PathError,
+    read_error_list, read_error_list_index_version,
 };
 pub use export::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,

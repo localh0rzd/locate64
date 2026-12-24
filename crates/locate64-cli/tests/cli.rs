@@ -1680,6 +1680,29 @@ fn errors_prints_the_last_updates_error_list() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn errors_writes_a_newline_in_a_path_as_two_characters() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let bad = env.root().join(std::ffi::OsStr::from_bytes(b"a\nb\r\xff"));
+    if fs::create_dir(&bad).is_err() {
+        return;
+    }
+    env.write_config_and_update();
+
+    let out = env.run(&["errors", "main"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}/a\\nb\\r{}: name is not valid UTF-8; skipped\n",
+            env.root().display(),
+            '\u{fffd}'
+        )
+    );
+}
+
 #[test]
 fn errors_prints_nothing_without_an_error_list() {
     let env = Env::new();

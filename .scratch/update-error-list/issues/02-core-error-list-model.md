@@ -4,12 +4,18 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Table tests: message split; chain collapse; order by count then name; the ≤3 cutoff; single message group starts open
-- [ ] Filter rebuilds the grouping; an empty result reports zero rows
-- [ ] Row windows at the start, middle and end; open/close changes the row count and later rows shift
-- [ ] Copy all returns the filtered errors in a stable order
-- [ ] A synthetic 200k-error list builds and serves a 50-row window within a generous bound (debug-build smoke test)
+- [x] Table tests: message split; chain collapse; order by count then name; the ≤3 cutoff; single message group starts open
+- [x] Filter rebuilds the grouping; an empty result reports zero rows
+- [x] Row windows at the start, middle and end; open/close changes the row count and later rows shift
+- [x] Copy all returns the filtered errors in a stable order
+- [x] A synthetic 200k-error list builds and serves a 50-row window within a generous bound (debug-build smoke test)
 
 ## Comments
+
+- 2026-12-24, orchestrator: landed after two review rounds.
+  - An error on a folder that also has errors below it is the first path inside that folder, before the count order. There is no `/` row; a drive root is labelled `C:`.
+  - A filter change regroups and resets which rows are open; ids from before it toggle nothing.
+  - At 200,000 errors (optimised, native) a filter keystroke takes at most 13 ms and `ErrorListModel::new` 100 to 380 ms, so hosts build the model off the UI thread and may filter on it. Not timed in wasm.
+  - "Copy all" and `locate64 errors` share `Display for PathError`: a newline in a path is written as `\n`.

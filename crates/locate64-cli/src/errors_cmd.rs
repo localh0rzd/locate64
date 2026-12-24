@@ -17,10 +17,6 @@ pub fn run(env: &Env, args: &ErrorsArgs) -> Result<u8, Failure> {
     };
     let list = read_error_list(&bytes)
         .map_err(|e| Failure(format!("cannot read {}: {e}", path.display())))?;
-    emit(|o| {
-        list.errors
-            .iter()
-            .try_for_each(|e| writeln!(o, "{}: {}", e.path, e.message))
-    })?;
+    emit(|o| list.errors.iter().try_for_each(|e| writeln!(o, "{e}")))?;
     Ok(0)
 }
