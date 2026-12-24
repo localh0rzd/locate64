@@ -1,15 +1,15 @@
 //! What the view switcher's views, the Preview pane, Saved searches, the
 //! Start panel and the User menu show, as plain data for the window.
 
-use crate::format::{SidebarLine, message_text, modified_text, source_line};
+use crate::format::{SidebarLine, message_text, modified_text, sidebar_lines, source_line};
 use crate::preview::{Body, MediaKind, Notice};
 use crate::render::{HighlightRun, highlight_segments};
 use locate64_core::EntryKind;
 use locate64_core::content::{Pixels, decode_rgba, mime_for};
 use locate64_core::search_window::{
     HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE, MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row,
-    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, SourceHealth, SourceId,
-    StartPanel, ViewState,
+    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, Sidebar, SourceHealth,
+    SourceId, StartPanel, ViewState,
 };
 use locate64_core::size_text;
 
@@ -348,7 +348,7 @@ pub struct StartCells {
 }
 
 /// The Start panel's content as lines.
-pub fn start_cells(panel: &StartPanel) -> StartCells {
+pub fn start_cells(panel: &StartPanel, sidebar: &Sidebar) -> StartCells {
     StartCells {
         history: panel.history.clone(),
         saved: saved_lines(&panel.saved_searches, None),
@@ -360,7 +360,17 @@ pub fn start_cells(panel: &StartPanel) -> StartCells {
                 text: message_text(&e.message),
             })
             .collect(),
-        sources: panel.sources.iter().map(source_line).collect(),
+        sources: panel
+            .sources
+            .iter()
+            .map(source_line)
+            // a Server that does not answer and has no Sources has no row
+            .chain(
+                sidebar_lines(sidebar)
+                    .into_iter()
+                    .filter(|l| l.is_header && !l.detail.is_empty()),
+            )
+            .collect(),
     }
 }
 

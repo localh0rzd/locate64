@@ -189,7 +189,8 @@ pub struct SidebarLine {
     pub checked: bool,
     /// Shows the unreachable icon; on a Server's header, all its Sources are.
     pub unreachable: bool,
-    /// "synced 2 hours ago, updating 40%"; empty when neither applies.
+    /// "synced 2 hours ago, updating 40%"; empty when neither applies. On a
+    /// Server's header, "unreachable" when no Databases of it are known.
     pub detail: String,
     /// On a Server's header, the Server's name (as in `Source::server`).
     pub server: Option<String>,
@@ -278,7 +279,13 @@ pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
             source: None,
             checked: false,
             unreachable: group.unreachable,
-            detail: String::new(),
+            // no rows below it to say so
+            // TODO(fluent)
+            detail: if group.unreachable && group.rows.is_empty() {
+                "unreachable".to_string()
+            } else {
+                String::new()
+            },
             server: group.server.clone(),
             user_menu: group
                 .user_menu
@@ -758,6 +765,11 @@ pub fn message_text(message: &Message) -> String {
     };
     match message.id {
         "warning-sources-unreachable" => format!("{count} {sources} unreachable"),
+        "warning-servers-unreachable" => format!(
+            "{} unreachable: {}",
+            if count == "1" { "Server" } else { "Servers" },
+            arg_text(&message.args, "servers")
+        ),
         "warning-sources-unreachable-synced" => {
             format!(
                 "{count} {sources} unreachable \u{2014} showing Synced index from {age} {unit} ago"

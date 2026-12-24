@@ -256,7 +256,7 @@ mod saved {
         });
         w.send(Ev::QueryChanged(String::new()));
         let v = w.view();
-        let cells = start_cells(v.start_panel.as_ref().unwrap());
+        let cells = start_cells(v.start_panel.as_ref().unwrap(), &v.sidebar);
         assert_eq!(cells.history, ["ext:rs", "size:>1M"]);
         assert_eq!(cells.saved.len(), 1);
         assert_eq!(cells.saved[0].text, "pics");

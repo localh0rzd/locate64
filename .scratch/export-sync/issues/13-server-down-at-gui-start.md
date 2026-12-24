@@ -14,7 +14,7 @@
   - 200 with a JSON array: as today.
   - No answer (transport error), a 5xx, or a 200 whose body is not a JSON array (a captive portal, a broken body): unreachable. The Server is kept as a connection, and each Database in its `ServerDef::synced` becomes a Source with the same id as when it is listed. The Server's other Databases are unknown and stay out.
   - Any other answer, such as 401 or 403: the Server did answer and refused. As today, no Sources and no connection, so a refused User's Synced index is not searched (in the spirit of export-sync story 42; no spec covers a refusal at start-up).
-- An unreachable Server without Databases marked for syncing adds nothing, as today.
+- An unreachable Server without Databases marked for syncing adds no Sources. (Changed 2026-12-24: it is shown in the sidebar as unreachable, `ServerUnreachable`; it used to be missing as if never configured.)
 - The searcher tells the host which Sources are unreachable, as `SourceHealthChanged { health: Unreachable }` events. Core needs no change: `SearchWindow` already has the event and the fallback.
 - `SyncService` is made for such a Server too: stored indexes are loaded and `restored_events` sent. `start_up()` is not called for it (story 11).
 - The loop in `start_sync_services` (`main.rs`) that decides this moves to the library crate, so that headless tests cover it. `main.rs` keeps the Slint parts (event loop hop, timer).

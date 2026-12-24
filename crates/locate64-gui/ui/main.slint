@@ -1396,6 +1396,22 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                            // A Server that does not answer and has no rows to say so.
+                            if line.is-header && line.detail != "" : HorizontalLayout {
+                                padding-bottom: Spacing.xs;
+                                // Lines up under the Server's name.
+                                Rectangle { width: 26px; }
+                                HorizontalLayout {
+                                    spacing: Spacing.s;
+                                    WarnIcon {}
+                                    Text {
+                                        text: line.detail;
+                                        font-size: Type.caption;
+                                        color: Pal.warn;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                             if !line.is-header : Rectangle {
                                 background: src-ta.has-hover ? Pal.accent-weak : transparent;
                                 VerticalLayout {
@@ -1742,12 +1758,12 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        if !l.is-header && l.unreachable : WarnIcon {}
+                                        if l.unreachable : WarnIcon {}
                                         Text {
-                                            text: l.is-header ? l.text : l.text + (l.detail != "" ? " \u{00b7} " + l.detail : "");
+                                            text: l.text + (l.detail != "" ? " \u{00b7} " + l.detail : "");
                                             font-size: Type.body;
                                             font-weight: l.is-header ? Type.strong-weight : 400;
-                                            color: l.is-header ? Pal.muted : l.unreachable ? Pal.warn : Pal.text;
+                                            color: l.is-header && l.detail == "" ? Pal.muted : l.unreachable ? Pal.warn : Pal.text;
                                             overflow: elide;
                                             vertical-alignment: center;
                                         }

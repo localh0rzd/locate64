@@ -886,7 +886,11 @@ pub fn render(
         &ui.get_save_targets(),
         save_target_labels(&view.save_targets),
     ));
-    match view.start_panel.as_ref().map(start_cells) {
+    match view
+        .start_panel
+        .as_ref()
+        .map(|panel| start_cells(panel, &view.sidebar))
+    {
         Some(cells) => {
             ui.set_show_start(true);
             ui.set_start_history(strings(cells.history));

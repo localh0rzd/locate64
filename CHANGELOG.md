@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Desktop: a Server that does not answer when the app starts (or right after signing in) stays in the Sources sidebar and on the Start panel, marked "unreachable", and the status bar names it. With no Database marked for syncing it was missing altogether, as if it had never been configured. Its Databases appear by themselves once it answers.
 - TLS uses post-quantum key exchange. The Server, the CLI and the desktop app prefer the hybrid X25519MLKEM768 in every TLS 1.3 connection (also the Server's own requests to an OIDC provider) and fall back to a classical key exchange with a peer that lacks it. For this rustls now uses the `aws-lc-rs` provider instead of `ring`. Certificates, and so pinned fingerprints, do not change.
 - Desktop: the Sources sidebar and the result list no longer get a thick border while they have the keyboard focus.
 - Desktop: a double-click opens the Hit in every view. The list and the grid got a new model at every change of the window, the first click's included, so Slint made every row anew and the second click was a first click again: the models did not tell Slint what they are (`as_any`), so the one on show was never recognised. It is now kept and told what changed, as was meant since the rows became a window of the result list.

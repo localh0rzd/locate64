@@ -1763,7 +1763,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             // slices of work (ordering a million rows, say) last a few milliseconds each
             let started = std::time::Instant::now();
             window.set_clock(move || started.elapsed().as_secs_f64() * 1000.0);
-            // A Server that did not answer: its Synced Databases show as unreachable
+            // A Server that did not answer shows as unreachable, with its Synced Databases
             for event in servers.unreachable_events() {
                 window.send(event);
             }

@@ -617,3 +617,40 @@ fn several_gone_databases_are_named_in_the_plural() {
         "Databases 'a', 'b' are no longer available"
     );
 }
+
+#[test]
+fn a_server_that_does_not_answer_and_has_no_databases_keeps_its_header() {
+    let mut w = mixed();
+    w.send(Ev::ServerUnreachable {
+        server: "http://down".into(),
+        guest: true,
+    });
+    let view = w.view();
+    let lines = sidebar_lines(&view.sidebar);
+    let line = lines.last().unwrap();
+    assert!(line.is_header && line.unreachable);
+    assert_eq!(line.text, "http://down");
+    assert_eq!(line.detail, "unreachable");
+    let menu: Vec<_> = line.user_menu.iter().map(|e| e.item).collect();
+    assert_eq!(menu, locate64_core::search_window::UserMenuItem::GUEST);
+    assert_eq!(
+        message_text(&view.warning.unwrap()),
+        "Server unreachable: http://down"
+    );
+
+    // the Start panel has no headers: its list of Sources names the Server
+    let start =
+        locate64_gui::views::start_cells(view.start_panel.as_ref().unwrap(), &view.sidebar).sources;
+    let listed: Vec<_> = start.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(listed, ["home", "media", "docs", "x", "http://down"]);
+
+    // removed from the config, or answering with no Databases
+    w.send(Ev::ServerDatabasesChanged {
+        server: "http://down".into(),
+        guest: true,
+        databases: Vec::new(),
+    });
+    let view = w.view();
+    assert_eq!(texts(&sidebar_lines(&view.sidebar)).len(), 7);
+    assert_eq!(view.warning, None);
+}

@@ -1208,6 +1208,16 @@ pub enum SearchWindowEvent {
         /// Its health.
         health: SourceHealth,
     },
+    /// A configured Server does not answer and none of its Databases are known
+    /// (none is marked for syncing), so it has no Sources: the sidebar still
+    /// shows it, as unreachable, and `ViewState::warning` names it, until
+    /// `ServerDatabasesChanged` for it arrives. Native only.
+    ServerUnreachable {
+        /// The Server's name, as in [`Source::server`].
+        server: String,
+        /// Whether the connection is the Guest's (no account on the Server).
+        guest: bool,
+    },
     /// The browser's storage for a Source's Synced index has a problem, or
     /// has none any more (`None`). Web only; shown as a Source-health
     /// warning. It never changes what is searched.
@@ -1977,7 +1987,8 @@ pub struct Sidebar {
     /// "Update all" on the local header is offered.
     pub can_update_all: bool,
     /// The same rows grouped for display: local Databases first, then one
-    /// group per Server in the order its first Source was given.
+    /// group per Server in the order its first Source was given, then the
+    /// Servers that do not answer and have no Sources.
     pub groups: Vec<SidebarGroup>,
     /// The Saved searches, listed below the Sources: local ones first, then
     /// each Server's account in the order loaded.
@@ -1994,8 +2005,8 @@ pub struct SidebarGroup {
     /// The Server's ⋯ User menu on native; empty on web (the header has it)
     /// and for the local Databases.
     pub user_menu: Vec<UserMenuItem>,
-    /// A Server whose Sources are all unreachable; never set for the local
-    /// Databases.
+    /// A Server whose Sources are all unreachable, or that has no rows because
+    /// it does not answer; never set for the local Databases.
     pub unreachable: bool,
 }
 
@@ -2422,9 +2433,18 @@ enum KeyAction {
     AcceptSuggestion(String),
 }
 
+/// A Server that does not answer and has no Sources.
+#[derive(Clone, Debug)]
+struct DownServer {
+    server: String,
+    guest: bool,
+}
+
 /// The search-window model.
 pub struct SearchWindow {
     sources: Vec<SourceState>,
+    /// The Servers that do not answer and have no Sources (`ServerUnreachable`).
+    down_servers: Vec<DownServer>,
     /// The last Query that parsed: what searches run.
     query: String,
     /// `query`, parsed.
@@ -2843,6 +2863,7 @@ impl SearchWindow {
             preview_start_closed: false,
             source_gone: None,
             source_gone_names: Vec::new(),
+            down_servers: Vec::new(),
             awaited: None,
             link_query: None,
             link_unchecked: Vec::new(),
@@ -3600,6 +3621,10 @@ impl SearchWindow {
                         self.refresh_source(pos);
                     }
                 }
+            }
+            SearchWindowEvent::ServerUnreachable { server, guest } => {
+                self.down_servers.retain(|d| d.server != server);
+                self.down_servers.push(DownServer { server, guest });
             }
             SearchWindowEvent::SourceStorageChanged { source, problem } => {
                 if let Some(pos) = self.toggle_pos(&source) {
@@ -5778,6 +5803,14 @@ impl SearchWindow {
         for g in groups.iter_mut().filter(|g| g.server.is_some()) {
             g.unreachable = g.rows.iter().all(|r| r.health == SourceHealth::Unreachable);
         }
+        for down in &self.down_servers {
+            groups.push(SidebarGroup {
+                server: Some(down.server.clone()),
+                rows: Vec::new(),
+                user_menu: self.server_user_menu(Some(&down.server)),
+                unreachable: true,
+            });
+        }
         if groups[0].rows.is_empty() {
             groups.remove(0);
         }
@@ -5839,11 +5872,24 @@ impl SearchWindow {
         })
     }
 
-    /// The warning for the checked Sources that are unreachable, if any;
-    /// else the storage warning.
+    /// The warning for the checked Sources that are unreachable, if any; else
+    /// for the Servers that do not answer and have no Sources; else the
+    /// storage warning.
     fn warning(&self) -> Option<Message> {
         self.unreachable_warning()
+            .or_else(|| self.down_servers_warning())
             .or_else(|| self.storage_warning())
+    }
+
+    fn down_servers_warning(&self) -> Option<Message> {
+        let names: Vec<String> = self.down_servers.iter().map(|d| d.server.clone()).collect();
+        (!names.is_empty()).then(|| Message {
+            id: "warning-servers-unreachable",
+            args: vec![
+                ("count", MessageArg::Number(names.len() as u64)),
+                ("servers", MessageArg::List(names)),
+            ],
+        })
     }
 
     fn unreachable_warning(&self) -> Option<Message> {
@@ -5902,6 +5948,10 @@ impl SearchWindow {
                 .sources
                 .iter()
                 .any(|s| s.source.guest && s.source.server.as_deref() == server)
+            || self
+                .down_servers
+                .iter()
+                .any(|d| d.guest && Some(d.server.as_str()) == server)
     }
 
     /// A Server search was refused although the Server answered (429 or 401):
@@ -5967,6 +6017,8 @@ impl SearchWindow {
         guest: bool,
         databases: Vec<ListedDatabase>,
     ) {
+        // it answered, or is gone
+        self.down_servers.retain(|d| d.server != server);
         let admin = self.admin_servers.contains(server);
         let wanted: Vec<SourceId> = databases.iter().map(|d| d.id.clone()).collect();
         self.replace_sources(

@@ -868,7 +868,7 @@ pub struct ServersChange {
     /// The kept Servers whose Databases' marks for syncing changed in the
     /// config, with their Databases; the window offers or withdraws "Sync now".
     pub marked: Vec<ListedServer>,
-    /// Which Sources of those are unreachable.
+    /// Which Sources of those, or Servers without Sources, are unreachable.
     pub unreachable: Vec<SearchWindowEvent>,
 }
 
@@ -948,6 +948,27 @@ fn connect(
         })
         .collect();
     Some((conn, sources))
+}
+
+/// Tells the model that a Server that did not answer is unreachable: its
+/// `sources`, or the Server itself when it has none.
+fn unreachable_events_of(conn: &Conn, sources: &[ServerSource]) -> Vec<SearchWindowEvent> {
+    if !conn.is_unreachable() {
+        return Vec::new();
+    }
+    if sources.is_empty() {
+        return vec![SearchWindowEvent::ServerUnreachable {
+            server: normal_url(&conn.url),
+            guest: conn.is_guest(),
+        }];
+    }
+    sources
+        .iter()
+        .map(|s| SearchWindowEvent::SourceHealthChanged {
+            source: s.id.clone(),
+            health: SourceHealth::Unreachable,
+        })
+        .collect()
 }
 
 /// The Databases `config` marks for syncing, per Server (none for a guest one).
@@ -1054,14 +1075,7 @@ impl ServerSearcher {
             let Some((conn, sources)) = connect(def, tokens, self.transport.as_ref()) else {
                 continue;
             };
-            if conn.is_unreachable() {
-                unreachable.extend(sources.iter().map(|s| {
-                    SearchWindowEvent::SourceHealthChanged {
-                        source: s.id.clone(),
-                        health: SourceHealth::Unreachable,
-                    }
-                }));
-            }
+            unreachable.extend(unreachable_events_of(&conn, &sources));
             listed.push(ListedServer {
                 server: wanted,
                 guest: conn.is_guest(),
@@ -1225,16 +1239,21 @@ impl ServerSearcher {
             .any(|c| c.is_unreachable() && normal_url(&c.url) == wanted)
     }
 
-    /// Tells the model which Sources are unreachable, before any search.
+    /// Tells the model which Sources, and which Servers without Sources, are
+    /// unreachable, before any search.
     pub fn unreachable_events(&self) -> Vec<SearchWindowEvent> {
-        self.sources
-            .read()
-            .unwrap()
+        // `conns` before `sources`, as `apply_config` takes them
+        let conns = self.conns.read().unwrap();
+        let sources = self.sources.read().unwrap();
+        conns
             .iter()
-            .filter(|s| s.conn.is_unreachable())
-            .map(|s| SearchWindowEvent::SourceHealthChanged {
-                source: s.id.clone(),
-                health: SourceHealth::Unreachable,
+            .flat_map(|conn| {
+                let own: Vec<ServerSource> = sources
+                    .iter()
+                    .filter(|s| Arc::ptr_eq(&s.conn, conn))
+                    .cloned()
+                    .collect();
+                unreachable_events_of(conn, &own)
             })
             .collect()
     }

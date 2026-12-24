@@ -1606,6 +1606,47 @@ fn a_server_down_at_start_with_nothing_marked_lists_its_databases_once_it_answer
     assert_eq!(s.sources().len(), 1);
 }
 
+/// The window as `main.rs` starts it: the Sources, then what is unreachable.
+fn window_at_start(s: &ServerSearcher) -> SearchWindow {
+    let mut w = SearchWindow::new(s.sources(), Platform::default());
+    for event in s.unreachable_events() {
+        w.send(event);
+    }
+    w
+}
+
+/// The Servers the sidebar shows as unreachable, each with its Databases.
+fn down_groups(w: &SearchWindow) -> Vec<(String, usize)> {
+    let groups = w.view().sidebar.groups;
+    groups
+        .into_iter()
+        .filter(|g| g.unreachable)
+        .map(|g| (g.server.unwrap(), g.rows.len()))
+        .collect()
+}
+
+#[test]
+fn a_server_down_at_start_with_nothing_marked_is_shown_as_unreachable_until_it_answers() {
+    for config in [config(), guest_config()] {
+        let fake = FakeServer::default();
+        let s = ServerSearcher::discover(&config, &Tokens, Box::new(fake.clone()));
+        let mut w = window_at_start(&s);
+        assert_eq!(down_groups(&w), [(URL.to_string(), 0)]);
+        assert!(w.view().warning.is_some());
+
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        let (guest, databases) = s.refresh_databases(URL).unwrap();
+        w.send(Ev::ServerDatabasesChanged {
+            server: URL.to_string(),
+            guest,
+            databases,
+        });
+        assert!(down_groups(&w).is_empty());
+        assert_eq!(w.view().sidebar.groups[0].rows.len(), 1);
+        assert_eq!(w.view().warning, None);
+    }
+}
+
 #[test]
 fn refreshing_while_the_config_is_applied_never_deadlocks() {
     let fake = live_fake();
