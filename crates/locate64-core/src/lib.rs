@@ -16,6 +16,7 @@ pub mod content;
 mod content_kind;
 mod databases;
 mod display;
+mod error_list;
 mod exclude;
 mod export;
 pub use exclude::{ExclusionMatcher, ExclusionProblem, compile_exclusions};
@@ -82,6 +83,7 @@ pub use display::{
     THUMBNAIL_BUCKETS, duration_ms_text, duration_text, hit_flags_text, hit_type_text, size_text,
     thumbnail_bucket_for,
 };
+pub use error_list::{ErrorList, ErrorListError, PathError, read_error_list};
 pub use export::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,
     ContentDefinedChunker, EXPORT_FORMAT_VERSION, Export, ExportHeader, FoldedNames,
@@ -114,9 +116,7 @@ pub use query::{
 pub use remap::{RemapRule, RemappedPrefix, remap_path};
 pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 #[cfg(feature = "native")]
-pub use scanner::{
-    ErrorReport, PathError, ScanError, ScanResult, root_precedence, roots_covering, scan,
-};
+pub use scanner::{ErrorReport, ScanError, ScanResult, root_precedence, roots_covering, scan};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_extension};
 pub use search_window::server_source_id;
 pub use server_token::{normal_url, normalise_server_url, token_file_path};
@@ -128,8 +128,8 @@ pub use synced_storage::{
 };
 #[cfg(feature = "native")]
 pub use update::{
-    LockRetry, UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path,
-    lock_path, update, update_with,
+    LockRetry, UpdateError, UpdateOptions, UpdateReport, default_data_dir, error_list_path,
+    index_file_suffixes, index_files, index_path, load_error_list, lock_path, update, update_with,
 };
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
 pub use update_progress::{

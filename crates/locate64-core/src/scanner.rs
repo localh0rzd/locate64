@@ -16,12 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// One path that could not be scanned, with the reason.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PathError {
-    pub path: String,
-    pub message: String,
-}
+use crate::error_list::PathError;
 
 /// Per-path problems met during a scan; never fatal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

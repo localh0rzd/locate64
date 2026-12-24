@@ -730,6 +730,9 @@ fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcom
     if let Some(hook) = &app.updates.after_write {
         hook(name);
     }
+    if let Some(e) = written.as_ref().ok().and_then(|r| r.error_list_failure()) {
+        tracing::warn!("update of `{name}`: cannot replace the error list: {e}");
+    }
     match written {
         Ok(report) => Ok((
             UpdateOutcome::Succeeded {

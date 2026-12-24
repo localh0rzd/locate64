@@ -44,6 +44,10 @@ pub enum Command {
         after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 search -- -tmp`."
     )]
     Search(SearchArgs),
+    /// Print the paths the last Update of a Database could not read
+    ///
+    /// One `path: message` line each; nothing if that Update had no errors.
+    Errors(ErrorsArgs),
     /// Run a Server hosting Databases over HTTP
     ///
     /// `--config` names an optional seed file (TOML); every setting can also
@@ -77,6 +81,12 @@ pub enum Command {
     /// Exit codes of `remote search` are those of `search` (0 Hits, 1 none,
     /// 2 error), plus 3 when you must sign in again.
     Remote(RemoteArgs),
+}
+
+#[derive(Args)]
+pub struct ErrorsArgs {
+    #[arg(value_name = "DATABASE")]
+    pub database: String,
 }
 
 #[derive(Args)]

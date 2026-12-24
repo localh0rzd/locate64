@@ -101,8 +101,8 @@ pub(crate) use tracker::Tracker;
 #[cfg(feature = "native")]
 mod tracker {
     use super::{ProgressSink, RootProgress, RootSink, UpdateClock, UpdatePhase, UpdateProgress};
+    use crate::error_list::PathError;
     use crate::index::{Entry, EntryKind};
-    use crate::scanner::PathError;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Instant, SystemTime};

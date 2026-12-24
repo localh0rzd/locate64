@@ -264,6 +264,12 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
                 for e in errors.paths() {
                     write_path_error(&mut std::io::stderr(), &e.path, &e.message);
                 }
+                if let Some(e) = report.error_list_failure() {
+                    tracing::warn!(
+                        "warning: database `{}`: cannot replace the error list: {e}",
+                        db.name()
+                    );
+                }
             }
             Err(e) => {
                 failed += 1;

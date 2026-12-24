@@ -498,15 +498,7 @@ pub const TRANSFORM_CHOICES: [TransformPreset; 3] = [
     TransformPreset::Custom,
 ];
 
-/// A path an Update could not scan, with the reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-pub struct PathError {
-    /// The path (Scan path).
-    pub path: String,
-    /// The error message.
-    pub message: String,
-}
+pub use crate::error_list::PathError;
 
 /// What an Update did, as the host reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]

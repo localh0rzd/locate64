@@ -9,6 +9,7 @@ mod build_pinning;
 mod civil_time;
 mod config;
 mod display_texts;
+mod error_list;
 mod export_sync;
 mod fingerprint;
 mod first_run;

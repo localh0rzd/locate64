@@ -276,10 +276,12 @@ pub(crate) fn sweep_tombstones(data_dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
         return;
     };
+    let suffixes = locate64_core::index_file_suffixes();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(&format!(".l64{TOMBSTONE_SUFFIX}"))
-            || name.ends_with(&format!(".l64.totals{TOMBSTONE_SUFFIX}"))
+        if name
+            .strip_suffix(TOMBSTONE_SUFFIX)
+            .is_some_and(|file| suffixes.iter().any(|s| file.ends_with(s.as_str())))
         {
             match std::fs::remove_file(entry.path()) {
                 Ok(()) => tracing::info!("removed leftover {name} of a deleted Database"),

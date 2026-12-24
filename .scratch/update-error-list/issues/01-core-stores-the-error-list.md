@@ -4,12 +4,18 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Round trip of write and read, including a path with a newline and a lossy non-UTF-8 name
-- [ ] An unknown format version is rejected
-- [ ] 0 errors removes the file; a failed and a cancelled Update keep the previous one
-- [ ] Deleting a Database removes its Error list; an Export does not include it
-- [ ] `locate64 errors`: prints `path: message` lines; prints nothing and exits 0 without a list; fails on an unknown Database
+- [x] Round trip of write and read, including a path with a newline and a lossy non-UTF-8 name
+- [x] An unknown format version is rejected
+- [x] 0 errors removes the file; a failed and a cancelled Update keep the previous one
+- [x] Deleting a Database removes its Error list; an Export does not include it
+- [x] `locate64 errors`: prints `path: message` lines; prints nothing and exits 0 without a list; fails on an unknown Database
 
 ## Comments
+
+- 2026-12-24, orchestrator: landed after one review round.
+  - stderr escapes nothing, so the file has its own escaping (`\\`, `\n`, `\r`, and `: ` in a message as `:\s`). Ticket 06 records it in ADR-0020.
+  - A list that cannot be written does not fail the Update: the old list is removed, `UpdateReport::error_list_failure` says why, and the CLI and the Server log a warning.
+  - `locate64 errors` exits 2 on a damaged list or an unknown format version.
+  - A crash between writing the Index and writing the list leaves the previous list beside the new Index, so 03 and 04 compare `index_version`.

@@ -513,11 +513,15 @@ async fn deleting_a_database_removes_it_its_index_and_the_rules_naming_it() {
     let h = harness().await;
     let index = h.state.path().join("main.l64");
     assert!(index.exists());
+    let error_list = h.state.path().join("main.errors.zst");
+    std::fs::write(&error_list, b"x").unwrap();
     let (s, _) = h
         .admin(Method::DELETE, "/api/v1/admin/databases/main", None)
         .await;
     assert_eq!(s, 204);
     assert!(!index.exists());
+    assert!(!error_list.exists());
+    assert!(!h.state.path().join("main.errors.zst.deleted").exists());
     assert_eq!(names(&h.list(&h.admin).await), ["other", "fresh"]);
     assert!(h.list(&h.kid).await.is_empty());
     let (s, _) = h
@@ -864,12 +868,12 @@ async fn suggested_remap_rules_must_concern_the_databases_published_paths() {
     assert_eq!(fields, ["rules[2].from", "rules[3].from"]);
 }
 
-fn write_tombstones(dir: &Path, name: &str) -> [std::path::PathBuf; 2] {
-    let a = dir.join(format!("{name}.l64.deleted"));
-    let b = dir.join(format!("{name}.l64.totals.deleted"));
-    std::fs::write(&a, b"x").unwrap();
-    std::fs::write(&b, b"x").unwrap();
-    [a, b]
+fn write_tombstones(dir: &Path, name: &str) -> [std::path::PathBuf; 3] {
+    ["l64", "l64.totals", "errors.zst"].map(|suffix| {
+        let file = dir.join(format!("{name}.{suffix}.deleted"));
+        std::fs::write(&file, b"x").unwrap();
+        file
+    })
 }
 
 #[tokio::test]

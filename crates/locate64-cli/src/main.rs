@@ -1,6 +1,7 @@
 //! The `locate64` command line: a thin layer over `locate64-core`.
 //! It has no matching logic; flags are translated into Query text.
 mod cli;
+mod errors_cmd;
 mod healthcheck_cmd;
 mod logging;
 mod output;
@@ -155,6 +156,7 @@ fn main() -> ExitCode {
             log_locations(&cli, tracing::Level::DEBUG);
             load_env(&cli).and_then(|env| search_cmd::run(&env, args))
         }
+        Command::Errors(args) => load_env(&cli).and_then(|env| errors_cmd::run(&env, args)),
     };
     match result {
         Ok(code) => ExitCode::from(code),

@@ -1657,3 +1657,74 @@ fn update_log_records_the_directories_even_when_the_level_hides_them_on_stderr()
     assert!(text.contains("Z Config file: "), "{text}");
     assert!(text.contains("Z Local data directory: "), "{text}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn errors_prints_the_last_updates_error_list() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let bad = env.root().join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+    if fs::create_dir(&bad).is_err() {
+        return;
+    }
+    env.write_config_and_update();
+
+    let out = env.run(&["errors", "main"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}/bad-\u{fffd}: name is not valid UTF-8; skipped\n",
+            env.root().display()
+        )
+    );
+}
+
+#[test]
+fn errors_prints_nothing_without_an_error_list() {
+    let env = Env::new();
+    env.write_config_and_update();
+    let out = env.run(&["errors", "main"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn errors_fails_on_an_unknown_database() {
+    let env = Env::new();
+    env.write_config_and_update();
+    let out = env.run(&["errors", "nope"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("unknown database `nope`"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn errors_fails_on_a_list_it_cannot_read() {
+    let env = Env::new();
+    env.write_config_and_update();
+    fs::write(env.data.path().join("main.errors.zst"), b"damaged").unwrap();
+    let out = env.run(&["errors", "main"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn update_warns_when_the_error_list_cannot_be_replaced() {
+    let env = Env::new();
+    env.write_config(&[("main", &env.root())]);
+    // a non-empty directory where the list goes
+    fs::create_dir_all(env.data.path().join("main.errors.zst/x")).unwrap();
+    let out = env.run(&["update"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    let warning = err
+        .lines()
+        .find(|l| l.contains("error list"))
+        .unwrap_or_else(|| panic!("no warning in {err:?}"));
+    // the GUI must not read it as a path the Update could not scan
+    assert_eq!(locate64_core::parse_path_error_line(warning), None);
+}

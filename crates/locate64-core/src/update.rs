@@ -6,6 +6,7 @@
 //! never takes the lock.
 
 use crate::config::DatabaseDef;
+use crate::error_list::{ErrorList, PathError, encode_error_list, read_error_list};
 use crate::index::{BuildError, IndexBuilder};
 use crate::scanner::{ErrorReport, ScanError, ScanStop, scan_tracked};
 use crate::update_progress::Tracker;
@@ -21,6 +22,7 @@ pub struct UpdateReport {
     errors: ErrorReport,
     index_path: PathBuf,
     index_version: u64,
+    error_list_failure: Option<std::io::Error>,
 }
 
 impl UpdateReport {
@@ -43,6 +45,12 @@ impl UpdateReport {
     /// Per-path scan errors (the Update still succeeded).
     pub fn errors(&self) -> &ErrorReport {
         &self.errors
+    }
+
+    /// Why the Error list could not be replaced (the Update still
+    /// succeeded, and there may be no list for it). Hosts warn about it.
+    pub fn error_list_failure(&self) -> Option<&std::io::Error> {
+        self.error_list_failure.as_ref()
     }
 
     /// Where the Index was stored; open it with [`crate::Index::open`].
@@ -90,12 +98,30 @@ pub fn index_path(data_dir: &Path, database: &str) -> PathBuf {
     data_dir.join(format!("{database}.l64"))
 }
 
-/// The files that make up a Database's stored Index: the Index file and the
-/// sidecar of derived totals beside it.
-pub fn index_files(data_dir: &Path, database: &str) -> [PathBuf; 2] {
+/// Where a Database's Error list lives inside `data_dir`.
+pub fn error_list_path(data_dir: &Path, database: &str) -> PathBuf {
+    data_dir.join(format!("{database}.errors.zst"))
+}
+
+/// The stored Error list of a Database: `None` if there is none, or it cannot
+/// be read.
+pub fn load_error_list(data_dir: &Path, database: &str) -> Option<ErrorList> {
+    let bytes = std::fs::read(error_list_path(data_dir, database)).ok()?;
+    read_error_list(&bytes).ok()
+}
+
+/// The files that make up a Database's stored Index: the Index file, the
+/// sidecar of derived totals and the Error list beside it.
+pub fn index_files(data_dir: &Path, database: &str) -> [PathBuf; 3] {
     let index = index_path(data_dir, database);
     let totals = crate::index::totals_cache_path(&index);
-    [index, totals]
+    [index, totals, error_list_path(data_dir, database)]
+}
+
+/// What the name of each of [`index_files`] adds to the Database's name, for
+/// telling such files apart in a directory listing.
+pub fn index_file_suffixes() -> [String; 3] {
+    index_files(Path::new(""), "_").map(|file| file.to_string_lossy()[1..].to_string())
 }
 
 /// Where a Database's Update lock lives inside `data_dir`.
@@ -360,6 +386,8 @@ fn update_locked(
     let final_path = index_path(data_dir, db.name());
     crate::fsutil::remove_tmp_debris(&final_path);
     crate::fsutil::remove_tmp_debris(&crate::index::totals_cache_path(&final_path));
+    let errors_path = error_list_path(data_dir, db.name());
+    crate::fsutil::remove_tmp_debris(&errors_path);
 
     let track = Tracker::new(
         options.sink,
@@ -395,6 +423,8 @@ fn update_locked(
     }
     track.emit(UpdatePhase::Writing);
     crate::fsutil::atomic_write(&final_path, &built.bytes).map_err(UpdateError::Io)?;
+    let error_list_failure =
+        store_error_list(&errors_path, index_version, scanned.errors.paths()).err();
 
     Ok(UpdateReport {
         entries: scanned_entries - built.dropped_collisions,
@@ -402,5 +432,22 @@ fn update_locked(
         errors: scanned.errors,
         index_path: final_path,
         index_version,
+        error_list_failure,
+    })
+}
+
+/// Replaces the Error list with this Update's, or removes it if there were no
+/// errors. The new Index is already in place, so the caller reports a failure
+/// instead of failing the Update; a list that cannot be written is removed
+/// rather than left to describe an older one.
+fn store_error_list(path: &Path, index_version: u64, errors: &[PathError]) -> std::io::Result<()> {
+    if errors.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    crate::fsutil::atomic_write(path, &encode_error_list(index_version, errors)).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
     })
 }

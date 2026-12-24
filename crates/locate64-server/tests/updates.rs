@@ -541,6 +541,25 @@ async fn unreadable_paths_are_counted_in_the_history_and_do_not_fail_the_update(
     }
 }
 
+#[tokio::test]
+async fn an_error_list_that_cannot_be_replaced_is_a_warning_and_the_update_succeeds() {
+    let h = harness(Setup::one()).await;
+    // a non-empty directory where the list goes: it can be neither written nor removed
+    std::fs::create_dir_all(h.state.path().join("main.errors.zst/x")).unwrap();
+
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+
+    assert_eq!(h.history("main").await[0]["state"], "succeeded");
+    let lines = h.log.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("cannot replace the error list")),
+        "{lines:?}"
+    );
+}
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn definition(h: &Harness, name: &str, schedule: Value) -> Value {
