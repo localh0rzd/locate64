@@ -55,6 +55,7 @@ mod settings_window_certificates;
 mod settings_window_credentials;
 mod settings_window_databases;
 mod settings_window_folder_wizard;
+mod settings_window_footer;
 mod settings_window_guest;
 mod settings_window_model;
 mod settings_window_preferences;

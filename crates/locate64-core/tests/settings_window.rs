@@ -1276,12 +1276,12 @@ fn closing_a_clean_window_closes_it_at_once() {
 }
 
 #[test]
-fn closing_writes_what_is_valid_and_drops_what_is_not() {
+fn save_on_closing_writes_what_is_valid_and_stays_open_for_what_is_not() {
     let mut w = window(DOC);
     let (media, docs) = (row(&w, "media"), row(&w, "docs"));
     type_name(&mut w, media, "movies");
     type_name(&mut w, docs, "bad name");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let cmds = w.drain_commands();
     assert_eq!(cmds.len(), 1, "{cmds:?}");
     let text = config_text(&cmds);
@@ -1290,7 +1290,8 @@ fn closing_writes_what_is_valid_and_drops_what_is_not() {
         panic!()
     };
     w.send(Ev::ConfigWritten { id: *id });
-    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().databases.iter().any(|d| d.error.is_some()));
 }
 
 #[test]

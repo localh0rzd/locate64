@@ -121,6 +121,15 @@ fn controls_turn_into_model_events() {
             value: "**/x".into()
         })
     );
+    // the "add exclusion" field: the model knows what it holds
+    assert_eq!(
+        at(7).edited("**/t".into()),
+        Some(Ev::ExcludeTextEdited {
+            root,
+            text: "**/t".into()
+        })
+    );
+    assert_eq!(at(7).committed(), None);
     assert_eq!(at(3).browse(), Some(Ev::PickFolderRequested { root }));
     assert_eq!(at(3).remove_root(), Some(Ev::RemoveRoot { root }));
     assert_eq!(
@@ -584,4 +593,15 @@ fn a_file_value_that_went_away_is_still_a_conflict() {
     let (_, line) = lines(&w.view())[4].clone();
     assert_eq!(line.text, "/mine");
     assert_eq!(line.conflict.as_deref(), Some(""));
+}
+
+#[test]
+fn the_add_exclusion_line_shows_what_the_model_holds() {
+    let mut w = window();
+    let root = w.view().databases[0].roots[0].id;
+    w.send(Ev::ExcludeTextEdited {
+        root,
+        text: "**/t".into(),
+    });
+    assert_eq!(lines(&w.view())[7].1.text, "**/t");
 }

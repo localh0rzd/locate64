@@ -455,8 +455,8 @@ pub fn open(env: &Environment) {
         Err(e) => return refuse(e.to_string()),
     };
     wire_prompt_dialogs(&prompt_dialog, &choice_dialog);
-    // The model saves what is valid and answers with `CloseWindow`, which
-    // hides the window.
+    // The model answers with `CloseWindow`, which hides the window, or keeps
+    // it open (with the close question, or until its writes are answered).
     ui.window().on_close_requested(|| {
         if OPEN.with(|o| o.borrow().is_some()) {
             dispatch(Some(Ev::CloseRequested));
@@ -837,6 +837,15 @@ fn wire(ui: &SettingsWindow) {
         remap_act(
             i,
             RemapAct::Commit {
+                from: from.into(),
+                to: to.into(),
+            },
+        )
+    });
+    ui.on_remap_typed(|i, from, to| {
+        remap_act(
+            i,
+            RemapAct::Typed {
                 from: from.into(),
                 to: to.into(),
             },

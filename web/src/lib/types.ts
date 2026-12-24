@@ -380,7 +380,7 @@ export interface RemapServerView {
   /** The add-a-rule row, kept by the model. */
   new_from: string;
   new_to: string;
-  rules: { from: string; to: string; target_warning: Message | null }[];
+  rules: { from: string; to: string; typed: RemapRuleText | null; target_warning: Message | null }[];
   error: Message | null;
   /** The rule a refused edit was of; `null` for an add. */
   error_row: number | null;
@@ -405,6 +405,7 @@ export interface SettingsViewState {
   category: SettingsCategory;
   category_server: string | null;
   window_state: string;
+  footer: { button: "Close" | "Save"; saving: Message | null };
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; limit_conflict: string | null; clear_pending: boolean };

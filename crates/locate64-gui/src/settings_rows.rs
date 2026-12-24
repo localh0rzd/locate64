@@ -318,7 +318,13 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                     },
                 ));
             }
-            out.push((RowRef::RootTools(root.id), line(LineKind::RootTools)));
+            out.push((
+                RowRef::RootTools(root.id),
+                Line {
+                    text: root.add_text.clone(),
+                    ..line(LineKind::RootTools)
+                },
+            ));
         }
         out.push((
             RowRef::Transform(db.id),
@@ -371,6 +377,9 @@ impl RowRef {
     pub fn edited(self, value: String) -> Option<Ev> {
         if self == RowRef::GlobalTools {
             return Some(Ev::GlobalExcludeTextEdited { text: value });
+        }
+        if let RowRef::RootTools(root) = self {
+            return Some(Ev::ExcludeTextEdited { root, text: value });
         }
         Some(Ev::FieldEdited {
             field: self.field()?,

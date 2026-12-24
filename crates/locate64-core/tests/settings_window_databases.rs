@@ -3,8 +3,8 @@
 use crate::common::{self, portable_roots};
 use locate64_core::Config;
 use locate64_core::settings_window::{
-    DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId,
+    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 
 const DOC: &str = r#"# my locate64 config
@@ -1267,13 +1267,13 @@ fn an_outside_change_elsewhere_in_the_database_keeps_what_is_typed() {
 }
 
 #[test]
-fn closing_writes_what_is_valid_and_drops_the_rest() {
+fn save_on_closing_writes_what_is_valid_and_stays_open_for_the_rest() {
     let mut w = window();
     let r = root_id(&w, "docs", 0);
     let media = db(&w, "media");
     type_into(&mut w, FieldId::ScanPath(r), "relative");
     type_into(&mut w, FieldId::DatabaseName(media), "movies");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     // the window stays until the host has written
     let cmds = w.drain_commands();
     assert_eq!(cmds.len(), 1, "{cmds:?}");
@@ -1283,7 +1283,8 @@ fn closing_writes_what_is_valid_and_drops_the_rest() {
     assert!(text.contains("[databases.movies]"));
     assert!(text.contains(&common::root("/home/me/docs")));
     w.send(Ev::ConfigWritten { id: *id });
-    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().databases[1].roots[0].scan_path_error.is_some());
 }
 
 #[test]
@@ -1310,11 +1311,11 @@ fn closing_waits_for_the_write_and_the_index_deletion_is_queued_first() {
 }
 
 #[test]
-fn a_failed_write_keeps_the_window_open_and_a_second_close_closes_anyway() {
+fn a_failed_write_keeps_the_window_open_and_discard_closes_it() {
     let mut w = window();
     let media = db(&w, "media");
     type_into(&mut w, FieldId::DatabaseName(media), "movies");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
@@ -1322,35 +1323,34 @@ fn a_failed_write_keeps_the_window_open_and_a_second_close_closes_anyway() {
     assert!(w.drain_commands().is_empty());
     assert!(w.view().config_write_error.is_some());
     w.send(Ev::CloseRequested);
-    // the edit is tried once more; the window closes when that is answered
-    let commands = w.drain_commands();
-    let [Cmd::WriteConfig { id, .. }] = commands.as_slice() else {
-        panic!("{commands:?}");
-    };
-    w.send(Ev::ConfigWriteFailed { id: *id });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().close_question.is_some());
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
     assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
 }
 
 #[test]
-fn the_second_close_waits_for_the_write_so_a_confirmed_index_deletion_still_happens() {
+fn a_second_save_waits_for_the_write_so_a_confirmed_index_deletion_still_happens() {
     let mut w = window();
     let media = db(&w, "media");
     let other = db(&w, "docs");
     type_into(&mut w, FieldId::DatabaseName(other), "others");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
     w.send(Ev::ConfigWriteFailed { id });
     assert!(w.drain_commands().is_empty());
-    // the removal is written at once; asking to close again must not leave
+    // the removal is written at once; pressing Save again must not leave
     // before that write is answered
     w.send(Ev::RemoveDatabaseRequested { database: media });
     w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     assert!(w.drain_commands().is_empty());
     w.send(Ev::ConfigWritten { id });
     assert_eq!(
@@ -1365,18 +1365,18 @@ fn the_second_close_waits_for_the_write_so_a_confirmed_index_deletion_still_happ
 }
 
 #[test]
-fn text_typed_after_a_refused_close_is_still_written_when_closing_anyway() {
+fn text_typed_after_a_failed_save_is_written_by_the_next_one() {
     let mut w = window();
     let media = db(&w, "media");
     type_into(&mut w, FieldId::DatabaseName(media), "movies");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
     w.send(Ev::ConfigWriteFailed { id });
     w.drain_commands();
     type_into(&mut w, FieldId::DatabaseName(media), "films");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let commands = w.drain_commands();
     assert!(
         matches!(commands.as_slice(), [Cmd::WriteConfig { text, .. }] if text.contains("films")),
@@ -2295,7 +2295,7 @@ fn typed_text_the_file_dropped_is_not_written_by_an_unrelated_save_a_blur_or_clo
         assert!(!excludes_or_roots_gone(&w, &typed), "{name}");
         // closing
         let (mut w, _, typed) = make();
-        w.send(Ev::CloseRequested);
+        w.send(Ev::FooterPressed);
         for text in written_texts(&mut w) {
             assert!(!text.contains(&typed), "{name}: close wrote {text}");
         }
@@ -2337,7 +2337,7 @@ fn use_the_files_value_on_what_it_dropped_removes_it_and_writes_nothing() {
         assert!(written_texts(&mut w).is_empty(), "{name}");
         assert!(excludes_or_roots_gone(&w, &typed), "{name}: still shown");
         // and nothing brings it back
-        w.send(Ev::CloseRequested);
+        w.send(Ev::FooterPressed);
         for text in written_texts(&mut w) {
             assert!(!text.contains(&typed), "{name}: {text}");
         }
@@ -2345,24 +2345,19 @@ fn use_the_files_value_on_what_it_dropped_removes_it_and_writes_nothing() {
 }
 
 #[test]
-fn one_more_close_request_while_the_second_close_waits_closes_unconditionally() {
+fn a_close_request_while_saving_does_not_wait_for_the_write_any_further() {
     let mut w = window();
     let media = db(&w, "media");
     type_into(&mut w, FieldId::DatabaseName(media), "movies");
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
-    w.send(Ev::ConfigWriteFailed { id });
-    w.drain_commands();
-    // the second request waits for the retry's answer, which never comes
-    w.send(Ev::CloseRequested);
-    assert!(matches!(
-        w.drain_commands().as_slice(),
-        [Cmd::WriteConfig { .. }]
-    ));
     w.send(Ev::CloseRequested);
     assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    // the late answer closes nothing again
+    w.send(Ev::ConfigWritten { id });
+    assert!(w.drain_commands().is_empty());
 }
 
 fn globs_in_write(w: &mut SettingsWindow) -> Vec<String> {
@@ -2946,19 +2941,25 @@ fn giving_up_brings_a_removed_database_back_like_a_failed_write() {
 }
 
 #[test]
-fn closing_with_a_refusal_that_became_a_conflict_stays_open_once() {
+fn saving_with_a_refusal_that_became_a_conflict_stays_open() {
     let mut w = window();
     let r = root_id(&w, "docs", 0);
     edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
     let (id, _, _) = one_write(&mut w);
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let theirs =
         portable_roots(DOC).replace(&common::root("/home/me/docs"), &common::root("/theirs"));
     refuse(&mut w, id, &theirs);
     let cmds = w.drain_commands();
     assert!(!cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
     assert!(w.view().databases[1].roots[0].scan_path_conflict.is_some());
+    // the conflict is the user's to decide: Save leaves it, Discard closes
+    w.send(Ev::FooterPressed);
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
     w.send(Ev::CloseRequested);
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
     let cmds = w.drain_commands();
     assert!(cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
 }
@@ -3221,10 +3222,10 @@ fn a_confirmed_index_deletion_is_done_when_the_last_write_fails_and_the_window_c
     w.send(Ev::ThemeChosen(Theme::Dark));
     let (b, _, _) = one_write(&mut w);
     w.send(Ev::ConfigWritten { id: a });
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     w.send(Ev::ConfigWriteFailed { id: b });
     let mut cmds = w.drain_commands();
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     cmds.extend(w.drain_commands());
     let writes_now: Vec<u64> = cmds
         .iter()

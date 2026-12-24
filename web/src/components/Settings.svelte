@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, setContext, tick } from "svelte";
+  import { onMount, setContext } from "svelte";
   import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
   import type { TunnelWatch } from "../lib/tunnel.svelte";
   import { formatDate } from "../lib/format";
@@ -108,14 +108,17 @@
     }
   }
 
-  /** Sends the edit of a rule's field, then shows what the model holds: a refused edit leaves the typed text in the box otherwise. The error is in its reserved line (the focus rule). */
-  async function editRule(input: HTMLInputElement, index: number, field: "from" | "to", value: string) {
+  /** What a rule's fields hold: an edit not saved (typed, or refused), else the rule. */
+  function ruleTexts(rule: { from: string; to: string; typed: { from: string; to: string } | null }) {
+    return rule.typed ?? { from: rule.from, to: rule.to };
+  }
+
+  /** Tells the model what a rule's field holds: typed (nothing is stored), or done and to be stored. The error of a refused one is in its reserved line (the focus rule). */
+  function ruleField(event: "RemapRuleTyped" | "RemapRuleEdited", index: number, field: "from" | "to", value: string) {
     const rule = remap?.rules[index];
     if (!rule) return;
-    send({ RemapRuleEdited: { server, index, from: field === "from" ? value : rule.from, to: field === "to" ? value : rule.to } });
-    await tick();
-    const current = remap?.rules[index];
-    if (current) input.value = current[field];
+    const texts = { ...ruleTexts(rule), [field]: value };
+    send({ [event]: { server, index, from: texts.from, to: texts.to } });
   }
 
   function addRule(e: SubmitEvent) {
@@ -171,12 +174,12 @@
               <li>
                 <label>
                   <span class="sr-only">{t("ui-settings-remap-from")}</span>
-                  <input value={rule.from} onchange={(e) => editRule(e.currentTarget, index, "from", e.currentTarget.value)} />
+                  <input value={ruleTexts(rule).from} oninput={(e) => ruleField("RemapRuleTyped", index, "from", e.currentTarget.value)} onchange={(e) => ruleField("RemapRuleEdited", index, "from", e.currentTarget.value)} />
                 </label>
                 <span aria-hidden="true">→</span>
                 <label>
                   <span class="sr-only">{t("ui-settings-remap-to")}</span>
-                  <input value={rule.to} onchange={(e) => editRule(e.currentTarget, index, "to", e.currentTarget.value)} />
+                  <input value={ruleTexts(rule).to} oninput={(e) => ruleField("RemapRuleTyped", index, "to", e.currentTarget.value)} onchange={(e) => ruleField("RemapRuleEdited", index, "to", e.currentTarget.value)} />
                 </label>
                 <button type="button" aria-label={t("ui-settings-move-up")} disabled={index === 0} onclick={() => send({ RemapRuleMoved: { server, index, to_index: index - 1 } })}>↑</button>
                 <button type="button" aria-label={t("ui-settings-move-down")} disabled={index === remap.rules.length - 1} onclick={() => send({ RemapRuleMoved: { server, index, to_index: index + 1 } })}>↓</button>

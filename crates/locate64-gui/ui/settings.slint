@@ -336,6 +336,8 @@ component RemapFields inherits HorizontalLayout {
     in property <string> placeholder-to;
     in property <int> focus-serial;
     callback committed(string, string);
+    /// The user typed: the model knows, nothing is written.
+    callback typed(string, string);
     spacing: Spacing.s;
     changed focus-serial => { if self.focus-serial != 0 { row-from.focus(); } }
     // The texts as they are now, for a command that must not lose them.
@@ -345,6 +347,7 @@ component RemapFields inherits HorizontalLayout {
         min-width: 60px;
         placeholder-text: root.placeholder-from;
         value: root.from;
+        edited(_) => { root.typed(row-from.text, row-to.text); }
         committed => { root.committed(row-from.text, row-to.text); }
     }
     row-to := SyncedEdit {
@@ -352,6 +355,7 @@ component RemapFields inherits HorizontalLayout {
         min-width: 60px;
         placeholder-text: root.placeholder-to;
         value: root.to;
+        edited(_) => { root.typed(row-from.text, row-to.text); }
         committed => { root.committed(row-from.text, row-to.text); }
     }
 }
@@ -1752,6 +1756,7 @@ export component SettingsWindow inherits Window {
     callback web-link-test-edited(int, string);
     callback remap-press(int, RemapAct);
     callback remap-committed(int, string, string);
+    callback remap-typed(int, string, string);
     callback remap-new-edited(int, string, string);
     callback remap-added(int, string, string);
     callback remap-test-edited(int, string);
@@ -1948,7 +1953,11 @@ export component SettingsWindow inherits Window {
                                 spacing: Spacing.xs;
                                 HorizontalLayout {
                                     spacing: Spacing.s;
-                                    exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
+                                    exclude-field := SyncedEdit {
+                                        placeholder-text: "pattern to exclude, e.g. build/";
+                                        value: line.text;
+                                        edited(t) => { root.line-edited(i, t); }
+                                    }
                                     RowButton {
                                         text: "Add exclusion";
                                         clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
@@ -2356,6 +2365,7 @@ export component SettingsWindow inherits Window {
                                     placeholder-to: root.remap-labels.placeholder-to;
                                     focus-serial: line.focus-serial;
                                     committed(f, t) => { root.remap-committed(i, f, t); }
+                                    typed(f, t) => { root.remap-typed(i, f, t); }
                                 }
                                 RowButton { text: root.remap-labels.move-up; enabled: line.can-up; clicked => { root.remap-press(i, RemapAct.move-up); } }
                                 RowButton { text: root.remap-labels.move-down; enabled: line.can-down; clicked => { root.remap-press(i, RemapAct.move-down); } }

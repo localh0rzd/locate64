@@ -65,10 +65,13 @@ pub struct RemapLine {
     pub kind: RemapKind,
     /// A title, the "Test a path" text or the remapped path.
     pub text: String,
-    /// A rule's Published path.
+    /// A rule's Published path (the add form's and the draft's too).
     pub from: String,
     /// A rule's target.
     pub to: String,
+    /// A rule as it is, while `from` and `to` hold an edit of it that is not
+    /// saved.
+    pub saved: Option<(String, String)>,
     /// An error (a row's: why its edit was refused), a progress text, "No rule matches", "already a rule".
     pub note: String,
     /// The target's warning (not there, or not checkable).
@@ -93,9 +96,11 @@ pub struct RemapLine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemapAct {
     /// A rule's fields were committed (Return, or the focus left one), with
-    /// both texts. Typing alone sends nothing: a half-typed target must not
+    /// both texts. Typing alone writes nothing: a half-typed target must not
     /// be written to the config, checked or followed by the search window.
     Commit { from: String, to: String },
+    /// A rule's fields were typed into, with both texts.
+    Typed { from: String, to: String },
     /// A rule's delete button.
     Remove,
     /// A rule's Move up (button or Alt+Up).
@@ -130,6 +135,7 @@ fn line(kind: RemapKind) -> RemapLine {
         text: String::new(),
         from: String::new(),
         to: String::new(),
+        saved: None,
         note: String::new(),
         warning: String::new(),
         matched: false,
@@ -179,8 +185,12 @@ fn server_lines(out: &mut Vec<(RemapRef, RemapLine)>, server: &RemapServerView) 
         out.push((
             at(Some(i)),
             RemapLine {
-                from: rule.from.clone(),
-                to: rule.to.clone(),
+                from: rule.typed.as_ref().map_or(&rule.from, |t| &t.from).clone(),
+                to: rule.typed.as_ref().map_or(&rule.to, |t| &t.to).clone(),
+                saved: rule
+                    .typed
+                    .as_ref()
+                    .map(|_| (rule.from.clone(), rule.to.clone())),
                 warning: rule
                     .target_warning
                     .as_ref()
@@ -349,8 +359,20 @@ pub fn event(target: &(RemapRef, RemapLine), act: RemapAct) -> Option<Ev> {
     let (r, shown) = target;
     let server = r.server.clone();
     match act {
+        RemapAct::Typed { from, to } => {
+            (from != shown.from || to != shown.to).then_some(Ev::RemapRuleTyped {
+                server,
+                index: r.index?,
+                from,
+                to,
+            })
+        }
         RemapAct::Commit { from, to } => {
-            (from != shown.from || to != shown.to).then_some(Ev::RemapRuleEdited {
+            let (saved_from, saved_to) = shown
+                .saved
+                .as_ref()
+                .map_or((&shown.from, &shown.to), |(f, t)| (f, t));
+            (from != *saved_from || to != *saved_to).then_some(Ev::RemapRuleEdited {
                 server,
                 index: r.index?,
                 from,

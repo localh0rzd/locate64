@@ -130,6 +130,29 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     expect((screen.getByLabelText("Published path") as HTMLInputElement).value).toBe("media");
   });
 
+  it("tells the model what is typed into a rule, and keeps a refused edit in its box", async () => {
+    const page = await open(undefined, undefined, "WebLinks");
+    await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "/media" } });
+    await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Remove" })).toHaveLength(1));
+    const rule = () => page.host.view().remap.servers[0]!.rules[0]!;
+    const from = () => screen.getAllByLabelText("Published path")[0] as HTMLInputElement;
+
+    await fireEvent.input(from(), { target: { value: "med" } });
+    expect(rule().typed).toEqual({ from: "med", to: "/mnt/media" });
+    expect(rule().from).toBe("/media");
+    expect(page.host.view().footer.button).toBe("Save");
+
+    await fireEvent.change(from(), { target: { value: "med" } });
+    expect((await screen.findByRole("alert")).textContent).toBe("The Published path must start with /");
+    expect(from().value).toBe("med");
+
+    await fireEvent.input(from(), { target: { value: "/media" } });
+    expect(rule().typed).toBeNull();
+    expect(page.host.view().footer.button).toBe("Close");
+  });
+
   it("keeps the room of the rules' error line, so a line that comes on blur moves no button (the focus rule)", async () => {
     await open(undefined, undefined, "WebLinks");
     const room = () => document.querySelectorAll("#remap .remap-status");
@@ -185,18 +208,6 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     await fireEvent.click(screen.getByRole("button", { name: "Clear History" }));
     await fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Clear History" }));
     await waitFor(() => expect(storage.map.has("locate64:/locate64/:history")).toBe(false));
-  });
-
-  it("shows the model's value again in a rule's box after it refused the edit", async () => {
-    await open(undefined, undefined, "WebLinks");
-    await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "/media" } });
-    await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
-    await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
-    const box = (await screen.findByDisplayValue("/media")) as HTMLInputElement;
-    await fireEvent.input(box, { target: { value: "media" } });
-    await fireEvent.change(box);
-    expect((await screen.findByRole("alert")).textContent).toBe("The Published path must start with /");
-    await waitFor(() => expect(box.value).toBe("/media"));
   });
 
   it("tells the page when the model refuses an event, and when History is cleared", async () => {

@@ -994,11 +994,11 @@ fn a_limit_waiting_for_the_files_value_or_mine_survives_settings_opened_again() 
 }
 
 #[test]
-fn closing_the_window_commits_a_valid_limit_still_being_typed_and_not_an_invalid_one() {
+fn saving_on_closing_commits_a_valid_limit_still_being_typed_and_not_an_invalid_one() {
     let mut w = window("[history]\nlimit = 50\n");
     w.send(Ev::HistoryLimitEdited("70".into()));
     w.send(Ev::ThumbnailNetworkLimitEdited("32".into()));
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     let cmds = w.drain_commands();
     let doc = parsed(&written(&cmds));
     assert_eq!(doc["history"]["limit"].as_integer(), Some(70));
@@ -1006,6 +1006,6 @@ fn closing_the_window_commits_a_valid_limit_still_being_typed_and_not_an_invalid
 
     let mut w = window("[history]\nlimit = 50\n");
     w.send(Ev::HistoryLimitEdited("abc".into()));
-    w.send(Ev::CloseRequested);
+    w.send(Ev::FooterPressed);
     assert!(no_write(&w.drain_commands()));
 }

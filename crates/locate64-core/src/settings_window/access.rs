@@ -25,6 +25,7 @@
 //! enters `parent`) and `AccessPickerClosed`. The picked folder is the
 //! picker's `path`; the host puts it into the rule form.
 
+use super::closing::FormDraft;
 use super::managed::ManagedBy;
 use super::{AccessPrincipal, AdminOutcome, problem};
 use crate::RulePath;
@@ -254,6 +255,29 @@ pub struct PickerView {
     pub error: Option<Message>,
 }
 
+/// The inline Access rule form as its host holds it
+/// (`AccessRuleFormEdited`): what its button would send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccessRuleForm {
+    /// The rule being edited; `None` for a new one.
+    pub id: Option<i64>,
+    /// The Database.
+    pub database: String,
+    /// The Subtree as typed; blank for the whole Database.
+    pub path: String,
+    /// Allow or deny.
+    pub effect: AccessEffect,
+    /// `metadata` or `content`.
+    pub permission: AccessPermission,
+}
+
+impl AccessRuleForm {
+    fn rule_path(&self) -> Option<String> {
+        Some(self.path.trim().to_string()).filter(|p| !p.is_empty())
+    }
+}
+
 /// The Access rules part of the section, for one Server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
@@ -285,6 +309,9 @@ pub struct AccessView {
     /// the seed states them and overwrites changes on restart. Adding,
     /// replacing and removing a rule is refused with it.
     pub managed_reason: Option<Message>,
+    /// The inline form the window holds: the host closes its form when this
+    /// goes.
+    pub form: Option<AccessRuleForm>,
 }
 
 /// The Databases a preview covers.
@@ -322,6 +349,7 @@ pub(super) struct AccessState {
     error: Option<Message>,
     /// What manages the selected User's rules.
     rules_managed: Option<ManagedBy>,
+    form: Option<FormDraft<AccessRuleForm, AccessAction>>,
 }
 
 struct Picker {
@@ -513,6 +541,7 @@ impl AccessState {
             error: self.error.clone(),
             rules_managed_by: self.rules_managed,
             managed_reason: self.rules_managed.map(ManagedBy::rules_reason),
+            form: self.form.as_ref().map(|f| f.form.clone()),
         }
     }
 
@@ -536,6 +565,10 @@ impl AccessState {
         is_admin: bool,
         rules_managed: Option<ManagedBy>,
     ) -> Vec<AccessAction> {
+        // a form belongs to the one it was opened for
+        if self.user() != Some(user) {
+            self.form = None;
+        }
         self.selected = Some(AccessPrincipal::User(user.to_string()));
         self.rules_managed = rules_managed;
         self.rules.clear();
@@ -561,6 +594,9 @@ impl AccessState {
     /// The Guest was chosen: their rules are listed. The seed never manages
     /// them.
     pub(super) fn select_guest(&mut self) -> Vec<AccessAction> {
+        if self.selected != Some(AccessPrincipal::Guest) {
+            self.form = None;
+        }
         self.selected = Some(AccessPrincipal::Guest);
         self.rules_managed = None;
         self.rules.clear();
@@ -726,6 +762,70 @@ impl AccessState {
         self.picker = None;
     }
 
+    /// The inline form changed; `None` when it was closed.
+    pub(super) fn form_edited(&mut self, form: Option<AccessRuleForm>) {
+        // the same form reported again: the call it was sent with still stands
+        if form.is_some() && self.form.as_ref().map(|f| &f.form) == form.as_ref() {
+            return;
+        }
+        self.form = form.map(FormDraft::new);
+    }
+
+    /// The form's own button sent `action`.
+    pub(super) fn form_sent(&mut self, action: &AccessAction) {
+        if let Some(f) = &mut self.form {
+            f.sent = Some(action.clone());
+        }
+    }
+
+    /// Something was typed in: a Subtree in a new form, any change in an edit.
+    pub(super) fn form_has_content(&self) -> bool {
+        let Some(form) = self.form.as_ref().map(|f| &f.form) else {
+            return false;
+        };
+        let Some(id) = form.id else {
+            return form.rule_path().is_some();
+        };
+        self.rules.iter().find(|r| r.id == id).is_none_or(|r| {
+            let same_path = r.rule.path == form.rule_path()
+                || (rule_path(&r.rule.path).is_some()
+                    && rule_path(&r.rule.path).map(|p| p.as_str().to_string())
+                        == rule_path(&form.rule_path()).map(|p| p.as_str().to_string()));
+            !same_path
+                || r.rule.database != form.database
+                || r.rule.effect != form.effect
+                || r.rule.permission != form.permission
+        })
+    }
+
+    /// Submits the form, or closes it when it is empty: the call to send, and
+    /// the one whose answer a close waits for. A refused form stays.
+    pub(super) fn submit_form(&mut self) -> (Option<AccessAction>, Option<AccessAction>) {
+        if !self.form_has_content() {
+            self.form = None;
+        }
+        let Some(f) = &self.form else {
+            return (None, None);
+        };
+        if let Some(sent) = &f.sent {
+            return (None, Some(sent.clone()));
+        }
+        let form = f.form.clone();
+        let path = form.rule_path();
+        let action = match form.id {
+            Some(id) => self.replace_rule(id, &form.database, path, form.effect, form.permission),
+            None => self.add_rule(&form.database, path, form.effect, form.permission),
+        };
+        if let Some(a) = &action {
+            self.form_sent(a);
+        }
+        (action.clone(), action)
+    }
+
+    pub(super) fn drop_form(&mut self) {
+        self.form = None;
+    }
+
     /// Takes the Server's answer; the calls that should follow.
     pub(super) fn responded(
         &mut self,
@@ -733,6 +833,15 @@ impl AccessState {
         result: Result<super::AdminOutcome, super::AdminFailure>,
     ) -> Vec<AccessAction> {
         let mut next = Vec::new();
+        if let Some(f) = &mut self.form
+            && f.sent.as_ref() == Some(call)
+        {
+            if matches!(result, Ok(AdminOutcome::Done)) {
+                self.form = None;
+            } else {
+                f.sent = None;
+            }
+        }
         match (call, result) {
             (AccessAction::BrowseDirectories { database, query }, result) => {
                 // an answer for a folder the picker has left is dropped

@@ -597,3 +597,37 @@ fn an_add_edit_remove_and_reorder_write_the_remap_tables_and_the_search_window_f
         &[("/srv", "Z:\\"), ("/mnt/tank", "M:\\tank")],
     );
 }
+
+#[test]
+fn typing_into_a_rule_tells_the_model_and_the_line_keeps_the_text() {
+    let mut w = window(DOC);
+    let both = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let typed = |(from, to): (String, String)| RemapAct::Typed { from, to };
+    let commit = |(from, to): (String, String)| RemapAct::Commit { from, to };
+    let row = of_kind(&w, RemapKind::Row, 0);
+    assert_eq!(event(&row, typed(both("/mnt/tank/media", "/media"))), None);
+    let text = both("/mnt/tank/media", "/me");
+    let ev = event(&row, typed(text.clone())).unwrap();
+    assert_eq!(
+        ev,
+        Ev::RemapRuleTyped {
+            server: SRV.into(),
+            index: 0,
+            from: text.0.clone(),
+            to: text.1.clone(),
+        }
+    );
+    w.send(ev);
+    let row = of_kind(&w, RemapKind::Row, 0);
+    assert_eq!(row.1.to, "/me");
+    assert_eq!(rule_texts(&w)[0].1, "/media", "nothing is written");
+    // the field is done: the typed text differs from the rule, so it is sent
+    assert!(matches!(
+        event(&row, commit(text)),
+        Some(Ev::RemapRuleEdited { .. })
+    ));
+    // typed back to what the rule is: nothing left to commit
+    w.send(event(&row, typed(both("/mnt/tank/media", "/media"))).unwrap());
+    let row = of_kind(&w, RemapKind::Row, 0);
+    assert_eq!(event(&row, commit(both("/mnt/tank/media", "/media"))), None);
+}

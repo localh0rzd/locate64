@@ -1139,6 +1139,9 @@ pub fn message_text(message: &Message) -> String {
             arg_text(&message.args, "problem")
         ),
         "settings-global-exclusions-hint" => "Applies at the next Update.".into(),
+        "settings-global-exclusions-not-loaded" => {
+            "The Server's list is not loaded yet, so the pattern cannot be added.".into()
+        }
         "settings-databases-managed-seed" | "settings-global-exclusions-managed-seed" => {
             "Set by the seed file; changes here would be overwritten.".into()
         }
@@ -1171,6 +1174,17 @@ pub fn message_text(message: &Message) -> String {
         "settings-databases-transform-needs-update" => {
             "A change of Transform needs a full Update.".into()
         }
+        "settings-close-question" => "Save your changes before closing?".into(),
+        "settings-footer-saving" => "Saving, then closing…".into(),
+        "settings-pending-database" => format!("Database {}", arg_text(&message.args, "name")),
+        "settings-pending-history-limit" => "History limit".into(),
+        "settings-pending-network-limit" => "Thumbnail size limit".into(),
+        "settings-pending-global-exclusion" => "A new Global exclusion".into(),
+        "settings-pending-server-global-exclusion" => format!("A new Global exclusion on {}", arg_text(&message.args, "server")),
+        "settings-pending-remap-rule" => format!("A Remap rule for {}", arg_text(&message.args, "server")),
+        "settings-pending-database-form" => format!("The Database form for {}", arg_text(&message.args, "server")),
+        "settings-pending-access-rule-form" => format!("The Access rule form for {}", arg_text(&message.args, "server")),
+        "settings-pending-unwritten" => "Changes that could not be written".into(),
         "settings-history-error-limit" => "Enter a number from 0 to 1000.".into(),
         "settings-thumbnails-error-limit" => "Enter a size from 1 to 10000 MB.".into(),
         "settings-thumbnails-error-mount" => "Enter the path of the mount.".into(),

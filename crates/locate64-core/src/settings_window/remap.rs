@@ -60,6 +60,9 @@ pub struct RemapRuleView {
     pub from: String,
     /// The local target.
     pub to: String,
+    /// What the fields hold, while that is an edit that is not saved (typed,
+    /// or refused).
+    pub typed: Option<RemapRuleText>,
     /// Native only: the target is not there on this machine
     /// (`settings-remap-warning-target-missing`, or
     /// `settings-remap-warning-target-unreachable` when it could not be
@@ -187,6 +190,9 @@ struct ServerUi {
     move_serial: u64,
     new_from: String,
     new_to: String,
+    /// Edits of rules that are typed or refused, by the rule as it is, so that
+    /// they follow it when it moves.
+    typed: Vec<(RemapRuleText, RemapRuleText)>,
     test_path: String,
     import: Import,
 }
@@ -228,6 +234,54 @@ impl RemapSection {
             from: prefix,
             to: String::new(),
         });
+    }
+
+    /// The fields of `rule`, at `index`, hold `text`.
+    pub(super) fn typed(
+        &mut self,
+        server: String,
+        index: usize,
+        rule: RemapRuleText,
+        text: RemapRuleText,
+    ) {
+        let ui = self.servers.entry(server).or_default();
+        ui.typed.retain(|(r, _)| *r != rule);
+        if text != rule {
+            ui.typed.push((rule, text));
+        } else if ui.error_row == Some(index) {
+            // nothing of the refused edit is left
+            ui.error = None;
+            ui.error_row = None;
+        }
+    }
+
+    /// Forgets the typed edits of rules that are gone (the file or a change
+    /// took them), so that they do not come back with an equal rule later.
+    pub(super) fn retain_typed(&mut self, listed: &[(String, Vec<RemapRuleText>)]) {
+        for (server, ui) in &mut self.servers {
+            let rules = listed.iter().find(|(s, _)| s == server).map(|(_, r)| r);
+            ui.typed
+                .retain(|(rule, _)| rules.is_some_and(|r| r.contains(rule)));
+        }
+    }
+
+    /// The unsaved edits of `rules`, each with its rule's position: those the
+    /// rules accept first, so that the reason shown is of a refused one.
+    pub(super) fn typed_edits(
+        &self,
+        server: &str,
+        rules: &[RemapRuleText],
+    ) -> Vec<(usize, RemapRuleText)> {
+        let Some(ui) = self.servers.get(server) else {
+            return Vec::new();
+        };
+        let mut edits: Vec<(usize, RemapRuleText)> = ui
+            .typed
+            .iter()
+            .filter_map(|(rule, text)| Some((rules.iter().position(|r| r == rule)?, text.clone())))
+            .collect();
+        edits.sort_by_key(|(_, text)| check_rule(text).is_err());
+        edits
     }
 
     /// The "add a rule" row was typed into.
@@ -275,6 +329,47 @@ impl RemapSection {
 
     pub(super) fn cancel_draft(&mut self) {
         self.draft = None;
+    }
+
+    /// What the "add a rule" row of `server` holds, when it holds anything.
+    pub(super) fn new_rule(&self, server: &str) -> Option<(String, String)> {
+        self.servers
+            .get(server)
+            .filter(|ui| !ui.new_from.trim().is_empty() || !ui.new_to.trim().is_empty())
+            .map(|ui| (ui.new_from.clone(), ui.new_to.clone()))
+    }
+
+    /// A target was typed into the draft rule.
+    pub(super) fn draft_typed(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| !d.to.trim().is_empty())
+    }
+
+    /// The Servers of `listed` with a rule being added or edited.
+    pub(super) fn pending(&self, listed: &[(String, Vec<RemapRuleText>)]) -> Vec<String> {
+        listed
+            .iter()
+            .filter(|(s, rules)| {
+                self.new_rule(s).is_some()
+                    || !self.typed_edits(s, rules).is_empty()
+                    || (self.draft_typed() && self.draft.as_ref().is_some_and(|d| d.server == *s))
+            })
+            .map(|(s, _)| s.clone())
+            .collect()
+    }
+
+    /// Drops what is typed for the Server's rules, and the reason it was
+    /// refused.
+    pub(super) fn discard_typed(&mut self, server: &str) {
+        if let Some(ui) = self.servers.get_mut(server) {
+            ui.new_from.clear();
+            ui.new_to.clear();
+            ui.typed.clear();
+            ui.error = None;
+            ui.error_row = None;
+        }
+        if self.draft.as_ref().is_some_and(|d| d.server == server) {
+            self.draft = None;
+        }
     }
 
     pub(super) fn is_web(&self) -> bool {
@@ -328,6 +423,11 @@ impl RemapSection {
             RemapChange::Move(_, to) => Some(*to),
             _ => None,
         };
+        // the rule that an edit or a removal takes away
+        let gone = match &change {
+            RemapChange::Edit(i, _) | RemapChange::Remove(i) => rules.get(*i).cloned(),
+            _ => None,
+        };
         let result = match change {
             RemapChange::Add(rule) => check_rule(&rule).map(|rule| rules.push(rule)),
             RemapChange::Edit(i, rule) if i < rules.len() => {
@@ -346,6 +446,9 @@ impl RemapSection {
         };
         match result {
             Ok(()) => {
+                if let Some(gone) = gone {
+                    ui.typed.retain(|(r, _)| *r != gone);
+                }
                 ui.error = None;
                 ui.error_row = None;
                 ui.moved_row = moved;
@@ -534,10 +637,16 @@ impl RemapSection {
             ),
             _ => None,
         };
+        // two equal rules: the edit shows on the first, which it goes to
+        let mut typed = ui.typed.clone();
         RemapServerView {
             rules: rules
                 .into_iter()
                 .map(|r| RemapRuleView {
+                    typed: typed
+                        .iter()
+                        .position(|(rule, _)| *rule == r)
+                        .map(|i| typed.remove(i).1),
                     target_warning: self.warning(&r.to),
                     from: r.from,
                     to: r.to,

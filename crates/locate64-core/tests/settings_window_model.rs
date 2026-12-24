@@ -1,6 +1,7 @@
 //! A seeded random model of the Databases section: edits, commits, adds and
 //! removals of Databases, Roots and globs (valid, invalid, duplicated, sharing
-//! a Scan path), writes answered late or failing, outside reloads and closing,
+//! a Scan path), writes answered late or failing, outside reloads and closing
+//! (the footer's button, the close question and its answers),
 //! with the invariants that must hold after every step.
 //!
 //! The host is modelled as the real one is: a write is queued, executed later
@@ -13,7 +14,9 @@
 
 use crate::common;
 use locate64_core::settings_window::{
-    ExcludePreset, FieldId, PickTarget, Platform, RootRowId, Secret, SettingsWindow,
+    AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminOutcome, CloseAnswer,
+    ExcludePreset, FieldId, FooterButton, PickTarget, Platform, RootRowId, Secret,
+    ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsWindow,
     SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 use locate64_core::{Config, TransformPreset};
@@ -23,6 +26,8 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 /// How many seeds run by default (a few seconds); `MODEL_SEEDS=<n>` runs more.
 const SEEDS: u64 = 40;
 const STEPS: usize = 70;
+
+const SERVER: &str = "http://srv.test";
 
 struct Rng(u64);
 
@@ -100,6 +105,8 @@ struct Model {
     /// Writes the host has not executed yet: id, base, text, whether the
     /// execution will succeed.
     queue: VecDeque<(u64, String, String, bool)>,
+    /// Admin calls not answered yet.
+    calls: VecDeque<AdminCall>,
     /// Executed writes whose answer has not come.
     answers: VecDeque<(u64, Answer)>,
     /// The theme the user chose last, and the global patterns they added.
@@ -145,6 +152,8 @@ struct Model {
     outside_servers: BTreeSet<String>,
     /// The file has `[appearance]` as an inline table with a key of its own.
     inline_appearance: bool,
+    /// The event being handled is a close request that stops the waiting.
+    escaping: bool,
 }
 
 impl Model {
@@ -189,7 +198,12 @@ impl Model {
         if rng.chance(25) {
             text = text.replace('\n', "\r\n");
         }
-        let w = SettingsWindow::new(&text, Platform::default()).unwrap();
+        let platform = Platform {
+            // for the inline forms of a Server's admin sections
+            admin_servers: vec![SERVER.into()],
+            ..Platform::default()
+        };
+        let w = SettingsWindow::new(&text, platform).unwrap();
         let text_known = text.clone();
         Model {
             w,
@@ -198,6 +212,7 @@ impl Model {
             texts: BTreeMap::new(),
             acked: None,
             queue: VecDeque::new(),
+            calls: VecDeque::new(),
             answers: VecDeque::new(),
             theme: None,
             global_added: BTreeSet::new(),
@@ -222,6 +237,7 @@ impl Model {
             servers_removed: BTreeSet::new(),
             outside_servers: BTreeSet::new(),
             inline_appearance,
+            escaping: false,
         }
     }
 
@@ -261,11 +277,30 @@ impl Model {
             | Ev::FieldFileValueUsed { field } => {
                 self.typed_text.remove(field);
             }
-            // the window takes what is typed (a field in conflict stays as it is)
-            Ev::CloseRequested => self.typed_text.clear(),
+            // Save takes what is typed (a field in conflict stays as it is),
+            // Discard drops it
+            Ev::FooterPressed if self.w.view().footer.saving.is_none() => self.typed_text.clear(),
+            Ev::CloseQuestionAnswered {
+                answer: CloseAnswer::Save,
+            } if self.w.view().close_question.is_some() => self.typed_text.clear(),
             Ev::ConfigObserved { .. } => self.unobserved = false,
             _ => {}
         }
+        let discards = matches!(
+            ev,
+            Ev::CloseQuestionAnswered {
+                answer: CloseAnswer::Discard
+            }
+        ) && self.w.view().close_question.is_some();
+        // a change that could not be written is given up with the rest
+        let given_up = discards && self.w.view().config_write_error.is_some();
+        if discards {
+            self.typed_text.clear();
+            self.typing.clear();
+        }
+        let written_so_far = self.texts.len();
+        // a second close request stops waiting for the writes
+        self.escaping = matches!(ev, Ev::CloseRequested) && self.w.view().footer.saving.is_some();
         self.w.send(ev);
         if std::env::var("MODEL_VIEW").is_ok() {
             let v = self.w.view();
@@ -294,12 +329,71 @@ impl Model {
             self.steps.push(format!("  view: {}", shown.join(" ")));
         }
         self.after_event();
+        if discards {
+            assert_eq!(self.texts.len(), written_so_far, "Discard wrote");
+        }
+        if given_up && self.queue.is_empty() && self.answers.is_empty() {
+            self.forget_given_up();
+        }
+        self.check_footer();
+    }
+
+    /// The footer never says Close over a conflict, and "Saving, then
+    /// closing…" only while an answer is owed.
+    fn check_footer(&mut self) {
+        let v = self.w.view();
+        if v.footer.saving.is_some() {
+            assert!(
+                !self.queue.is_empty() || !self.answers.is_empty() || !self.calls.is_empty(),
+                "the window waits for nothing"
+            );
+        }
+        if v.footer.button == FooterButton::Close {
+            let conflict = v.databases.iter().any(|d| {
+                d.name_conflict.is_some()
+                    || d.transform_custom_id_conflict.is_some()
+                    || d.roots.iter().any(|r| {
+                        r.scan_path_conflict.is_some()
+                            || r.published_path_conflict.is_some()
+                            || r.exclude.iter().any(|g| g.conflict.is_some())
+                    })
+            });
+            assert!(!conflict, "Close over a conflict");
+        }
+    }
+
+    /// The user gave up what could not be written: what is expected of the
+    /// file is what the file has.
+    fn forget_given_up(&mut self) {
+        let Ok(doc) = self.file.parse::<DocumentMut>() else {
+            return;
+        };
+        self.theme = None;
+        let have: BTreeSet<String> = doc
+            .get("exclude")
+            .and_then(Item::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.global_added.retain(|g| have.contains(g));
+        self.globals_removed.retain(|g| !have.contains(g));
+        let servers = doc.get("servers").and_then(Item::as_table_like);
+        self.servers.clear();
+        self.servers_removed
+            .retain(|url| servers.and_then(|s| s.get(url)).is_none());
+        if let Some(databases) = doc_of(&self.file) {
+            self.deletions.retain(|n| !databases.contains_key(n));
+        }
     }
 
     /// Takes the window's commands the way a host does.
     fn after_event(&mut self) {
         for c in self.w.drain_commands() {
             match c {
+                Cmd::AdminRequest { action, .. } => self.calls.push_back(action.call()),
                 Cmd::WriteConfig { id, text, base } => {
                     let ok = self.rng.chance(85);
                     self.steps.push(format!(
@@ -332,6 +426,13 @@ impl Model {
                         d.name == database
                             && d.error.is_none()
                             && d.name_conflict.is_none()
+                            // an unwritten Database that got the same default
+                            // name is not the removed one shown again
+                            && d.roots.iter().all(|r| {
+                                r.scan_path_error.is_none()
+                                    && r.published_path_error.is_none()
+                                    && r.exclude.iter().all(|g| g.error.is_none())
+                            })
                             && !self.typed_names.contains(&database)
                     });
                     assert!(
@@ -339,6 +440,18 @@ impl Model {
                         "the Index of {database} is deleted while the view shows it again"
                     );
                     self.deletions.remove(&database);
+                }
+                Cmd::CloseWindow => {
+                    self.steps.push("  -> close".into());
+                    assert!(
+                        self.escaping || self.queue.is_empty() && self.answers.is_empty(),
+                        "closed with a write in flight"
+                    );
+                    assert_eq!(
+                        self.w.view().footer.button,
+                        FooterButton::Close,
+                        "closed with something pending"
+                    );
                 }
                 _ => {}
             }
@@ -545,7 +658,7 @@ impl Model {
         self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(36);
+        let pick = self.rng.below(43);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -947,6 +1060,72 @@ impl Model {
                 } else {
                     self.send(Ev::CloseRequested);
                 }
+            }
+            39 => {
+                if let Some(rv) = rv {
+                    let text = match self.rng.below(3) {
+                        0 => String::new(),
+                        _ => self.fresh("**/add"),
+                    };
+                    self.send(Ev::ExcludeTextEdited { root: rv.id, text });
+                }
+            }
+            40 => {
+                let form = (self.rng.below(3) > 0).then(|| ServerDatabaseForm {
+                    replaces: false,
+                    spec: ServerDatabaseSpec {
+                        name: ["", "films"][self.rng.below(2)].into(),
+                        transform: None,
+                        one_filesystem: true,
+                        schedule: None,
+                        roots: vec![ServerRootSpec {
+                            scan_path: String::new(),
+                            published_path: String::new(),
+                            exclude: vec![],
+                            global_exclude: true,
+                        }],
+                    },
+                });
+                self.send(Ev::ServerDatabaseFormEdited {
+                    server: SERVER.into(),
+                    form,
+                });
+            }
+            41 => {
+                let form = (self.rng.below(3) > 0).then(|| AccessRuleForm {
+                    id: None,
+                    database: "films".into(),
+                    path: ["", "/a"][self.rng.below(2)].into(),
+                    effect: AccessEffect::Allow,
+                    permission: AccessPermission::Metadata,
+                });
+                self.send(Ev::AccessRuleFormEdited {
+                    server: SERVER.into(),
+                    form,
+                });
+            }
+            42 => {
+                if let Some(call) = self.calls.pop_front() {
+                    let result = match self.rng.below(2) {
+                        0 => Ok(AdminOutcome::Done),
+                        _ => Ok(AdminOutcome::Rejected(vec![])),
+                    };
+                    self.send(Ev::AdminResponded {
+                        server: SERVER.into(),
+                        call,
+                        result,
+                    });
+                }
+            }
+            36 => self.send(Ev::FooterPressed),
+            37 => self.send(Ev::CloseRequested),
+            38 => {
+                let answer = match self.rng.below(3) {
+                    0 => CloseAnswer::Save,
+                    1 => CloseAnswer::Discard,
+                    _ => CloseAnswer::KeepEditing,
+                };
+                self.send(Ev::CloseQuestionAnswered { answer });
             }
             24 => {
                 // the user decides a field the file changed too

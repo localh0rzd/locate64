@@ -7,6 +7,7 @@
 
 mod access;
 mod admin;
+mod closing;
 mod config_patch;
 mod credentials;
 mod exclusions;
@@ -38,9 +39,9 @@ use crate::{
     TransformPreset,
 };
 pub use access::{
-    AccessAction, AccessEffect, AccessPermission, AccessRuleView, AccessView, DatabasePreview,
-    ListedRule, PickerEntry, PickerView, PreviewAccess, PreviewAllow, PreviewNode, PreviewNodeKind,
-    PreviewView, RuleSpec,
+    AccessAction, AccessEffect, AccessPermission, AccessRuleForm, AccessRuleView, AccessView,
+    DatabasePreview, ListedRule, PickerEntry, PickerView, PreviewAccess, PreviewAllow, PreviewNode,
+    PreviewNodeKind, PreviewView, RuleSpec,
 };
 pub use admin::{
     AccessPrincipal, AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView,
@@ -48,6 +49,8 @@ pub use admin::{
     PublicUrlView,
 };
 use admin::{AdminSection, problem};
+use closing::Closing;
+pub use closing::{CloseAnswer, CloseQuestionView, FooterButton, FooterView};
 use config_patch::ConfigPatch;
 pub use credentials::{
     CredentialAction, CredentialsView, ListedSession, ListedToken, SignInLinkView,
@@ -78,11 +81,11 @@ pub use schedule::{
     ScheduleState, ScheduleStatus, ScheduleView, parse_daily, parse_every,
 };
 pub use server_databases::{
-    ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
-    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerGlobalExclusions,
-    ServerGlobalExclusionsView, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
-    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateRecordView, ServerUpdateState,
-    ServerUpdateTrigger,
+    ServerDatabase, ServerDatabaseAction, ServerDatabaseForm, ServerDatabaseSpec,
+    ServerDatabaseStatus, ServerDatabaseView, ServerDatabasesView, ServerFieldProblem,
+    ServerGlobalExclusions, ServerGlobalExclusionsView, ServerPathProblem, ServerRemapSuggestion,
+    ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateRecordView,
+    ServerUpdateState, ServerUpdateTrigger,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -665,6 +668,14 @@ pub enum SettingsWindowEvent {
         /// The glob.
         glob: String,
     },
+    /// The user typed in a Root's "add exclusion" field. The text is pending
+    /// until it is added.
+    ExcludeTextEdited {
+        /// The Root row.
+        root: RootRowId,
+        /// The text of the add field now.
+        text: String,
+    },
     /// Remove the exclusion glob at an index.
     ExcludeRemoved {
         /// The Root row.
@@ -810,6 +821,19 @@ pub enum SettingsWindowEvent {
     RemapRuleDraftConfirmed,
     /// The draft rule was dropped.
     RemapRuleDraftCancelled,
+    /// A field of the Remap rule at `index` was typed into, with both its
+    /// texts. Nothing is written (a half-typed target must not be); the edit
+    /// is pending until `RemapRuleEdited` commits it.
+    RemapRuleTyped {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's position.
+        index: usize,
+        /// The Published-path prefix typed so far.
+        from: String,
+        /// The target typed so far.
+        to: String,
+    },
     /// The Remap rule at `index` was edited.
     RemapRuleEdited {
         /// The Server's base URL.
@@ -1790,9 +1814,35 @@ pub enum SettingsWindowEvent {
         /// The `id` of the `WriteConfig` command.
         id: u64,
     },
-    /// The user asked to close the window: what is typed and valid is saved,
-    /// what is not valid is dropped, and the window closes.
+    /// Esc, the title bar's × (on the web also the backdrop): closes the
+    /// window when nothing is pending, and asks the close question otherwise.
     CloseRequested,
+    /// The footer's button: with something pending it commits every pending
+    /// field, submits every open form with content (empty ones are closed),
+    /// waits for the answers and closes; if anything is invalid, refused or
+    /// fails the window stays. With nothing pending it closes.
+    FooterPressed,
+    /// The answer to the close question.
+    CloseQuestionAnswered {
+        /// What the user chose.
+        answer: CloseAnswer,
+    },
+    /// The inline Database form changed (on every change), or was closed
+    /// (`None`).
+    ServerDatabaseFormEdited {
+        /// The Server's base URL.
+        server: String,
+        /// What it holds.
+        form: Option<ServerDatabaseForm>,
+    },
+    /// The inline Access rule form changed (on every change), or was closed
+    /// (`None`).
+    AccessRuleFormEdited {
+        /// The Server's base URL.
+        server: String,
+        /// What it holds.
+        form: Option<AccessRuleForm>,
+    },
     /// The config file changed on disk (the host watches it); `text` is its
     /// new content. The host may also report the model's own writes (any of
     /// the recent ones, in any order: they change nothing). The values shown
@@ -2363,6 +2413,8 @@ pub struct RootView {
     pub published_path_conflict: Option<String>,
     /// The exclusion globs in order.
     pub exclude: Vec<ExcludeView>,
+    /// What the "add exclusion" field holds.
+    pub add_text: String,
     /// "Use global exclusions".
     pub global_exclude: bool,
     /// Help text for the Published path: when to change it (ADR-0006).
@@ -2424,6 +2476,10 @@ pub struct DatabaseView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ViewState {
+    /// The footer: Close or Save.
+    pub footer: FooterView,
+    /// The close question, while it awaits its answer.
+    pub close_question: Option<CloseQuestionView>,
     /// Databases in config-file order.
     pub databases: Vec<DatabaseView>,
     /// Problems with the document as a whole.
@@ -2756,12 +2812,10 @@ pub struct SettingsWindow {
     storing: Option<Storing>,
     /// Config writes the host has not answered yet, oldest first.
     pending_writes: Vec<PendingWrite>,
-    /// Closing was asked for: the window closes when the writes are answered.
-    closing: bool,
-    /// A write failed while closing: the next close request closes anyway.
-    close_refused: bool,
-    /// Closing now waits for the answers, then closes whatever they are.
-    close_anyway: bool,
+    /// Closing is under way (see `closing`).
+    closing: Option<Closing>,
+    /// The close question awaits its answer.
+    close_question: Option<CloseQuestionView>,
     next_write_id: u64,
     write_error: Option<Message>,
     /// What the file holds once the writes in flight have landed: the text
@@ -2784,6 +2838,8 @@ pub struct SettingsWindow {
     global_error: Option<Message>,
     /// The text of the Global exclusions add field.
     global_add_text: String,
+    /// What the Roots' "add exclusion" fields hold.
+    exclude_texts: BTreeMap<RootRowId, String>,
     local_data_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     /// What was typed in text fields and is not committed yet.
@@ -2974,6 +3030,7 @@ impl SettingsWindow {
             pending_removal_row: None,
             global_error: None,
             global_add_text: String::new(),
+            exclude_texts: BTreeMap::new(),
             config_path: platform.config_path,
             local_data_dir: platform.local_data_dir,
             typing: BTreeMap::new(),
@@ -3054,9 +3111,8 @@ impl SettingsWindow {
             leaving: None,
             storing: None,
             pending_writes: Vec::new(),
-            closing: false,
-            close_refused: false,
-            close_anyway: false,
+            closing: None,
+            close_question: None,
             next_write_id: 1,
             write_error: None,
             disk: config_text.to_string(),
@@ -3093,6 +3149,9 @@ impl SettingsWindow {
     pub fn send(&mut self, event: SettingsWindowEvent) {
         let reloads = matches!(event, SettingsWindowEvent::ConfigReloaded { .. });
         self.handle(event);
+        // an edit typed for a rule goes with the rule
+        let rules = self.remap_servers();
+        self.remap.retain_typed(&rules);
         self.announce_preferences();
         if reloads {
             // an answer from before the reload may be out of date
@@ -3161,6 +3220,10 @@ impl SettingsWindow {
                 self.handle(SettingsWindowEvent::HistoryLimitCommitted);
                 self.handle(SettingsWindowEvent::ThumbnailNetworkLimitCommitted);
                 self.drop_typed_limits();
+                // the host's forms went with its dialog
+                self.drop_forms();
+                self.close_question = None;
+                self.closing = None;
                 self.wanted_category = None;
                 self.dialog_open = false;
             }
@@ -3507,10 +3570,11 @@ impl SettingsWindow {
                 effect,
                 permission,
             } => {
-                let action = self
-                    .admin
-                    .access(&server)
-                    .and_then(|a| a.add_rule(&database, path, effect, permission));
+                let action = self.admin.access(&server).and_then(|a| {
+                    let action = a.add_rule(&database, path, effect, permission)?;
+                    a.form_sent(&action);
+                    Some(action)
+                });
                 self.access_call(&server, action);
             }
             SettingsWindowEvent::AccessRuleReplaced {
@@ -3521,10 +3585,11 @@ impl SettingsWindow {
                 effect,
                 permission,
             } => {
-                let action = self
-                    .admin
-                    .access(&server)
-                    .and_then(|a| a.replace_rule(id, &database, path, effect, permission));
+                let action = self.admin.access(&server).and_then(|a| {
+                    let action = a.replace_rule(id, &database, path, effect, permission)?;
+                    a.form_sent(&action);
+                    Some(action)
+                });
                 self.access_call(&server, action);
             }
             SettingsWindowEvent::AccessRuleRemoved { server, id } => {
@@ -3556,11 +3621,19 @@ impl SettingsWindow {
                 self.database_calls(&server, actions.into_iter().flatten());
             }
             SettingsWindowEvent::ServerDatabaseCreated { server, spec } => {
-                let action = self.admin.databases(&server).and_then(|d| d.create(spec));
+                let action = self.admin.databases(&server).and_then(|d| {
+                    let action = d.create(spec)?;
+                    d.form_sent(&action);
+                    Some(action)
+                });
                 self.database_calls(&server, action);
             }
             SettingsWindowEvent::ServerDatabaseReplaced { server, spec } => {
-                let action = self.admin.databases(&server).and_then(|d| d.replace(spec));
+                let action = self.admin.databases(&server).and_then(|d| {
+                    let action = d.replace(spec)?;
+                    d.form_sent(&action);
+                    Some(action)
+                });
                 self.database_calls(&server, action);
             }
             SettingsWindowEvent::ServerDatabaseDeleteRequested { server, name } => {
@@ -3697,6 +3770,10 @@ impl SettingsWindow {
                 call,
                 result,
             } => {
+                let closing = self
+                    .closing
+                    .is_some()
+                    .then(|| (call.clone(), result.clone()));
                 let wizard = self.wizard.as_mut().filter(|w| w.server() == server);
                 let by_wizard = wizard.as_ref().is_some_and(|w| w.owns(&call));
                 let answered = wizard.map(|w| w.database_answered(&call, &result));
@@ -3709,6 +3786,10 @@ impl SettingsWindow {
                         self.store_wizard_link(&server, link)
                     }
                     _ => {}
+                }
+                if let Some((call, result)) = closing {
+                    self.close_answered(&server, &call, &result);
+                    self.finish_close();
                 }
             }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
@@ -3826,15 +3907,36 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::RemapRuleDraftCancelled => self.remap.cancel_draft(),
+            SettingsWindowEvent::RemapRuleTyped {
+                server,
+                index,
+                from,
+                to,
+            } => {
+                if let Some(rule) = self
+                    .remap_rules(&server)
+                    .and_then(|rules| rules.get(index).cloned())
+                {
+                    self.remap
+                        .typed(server, index, rule, RemapRuleText::new(from, to));
+                }
+            }
             SettingsWindowEvent::RemapRuleEdited {
                 server,
                 index,
                 from,
                 to,
-            } => self.remap_change(
-                &server,
-                RemapChange::Edit(index, RemapRuleText::new(from, to)),
-            ),
+            } => {
+                let text = RemapRuleText::new(from, to);
+                // kept as typed, so that a refused edit stays pending
+                if let Some(rule) = self
+                    .remap_rules(&server)
+                    .and_then(|rules| rules.get(index).cloned())
+                {
+                    self.remap.typed(server.clone(), index, rule, text.clone());
+                }
+                self.remap_change(&server, RemapChange::Edit(index, text));
+            }
             SettingsWindowEvent::RemapRuleRemoved { server, index } => {
                 self.remap_change(&server, RemapChange::Remove(index))
             }
@@ -4025,7 +4127,11 @@ impl SettingsWindow {
                 }
                 self.save();
             }
+            SettingsWindowEvent::ExcludeTextEdited { root, text } => {
+                self.exclude_texts.insert(root, text);
+            }
             SettingsWindowEvent::ExcludeAdded { root, glob } => {
+                self.exclude_texts.remove(&root);
                 if !glob.trim().is_empty()
                     && let Some(r) = self.root_mut(root)
                 {
@@ -4203,50 +4309,20 @@ impl SettingsWindow {
             SettingsWindowEvent::ScheduleChanged { result } => {
                 self.commands.extend(self.schedule.changed(result));
             }
-            SettingsWindowEvent::CloseRequested => {
-                // asked again while the answer of the retry is awaited: close
-                if self.close_anyway {
-                    self.closing = false;
-                    self.close_anyway = false;
-                    self.flush_landed_deletions();
-                    self.commands.push(SettingsWindowCommand::CloseWindow);
-                    return;
+            SettingsWindowEvent::CloseRequested => self.close_requested(),
+            SettingsWindowEvent::FooterPressed => self.footer_pressed(),
+            SettingsWindowEvent::CloseQuestionAnswered { answer } => {
+                self.close_question_answered(answer)
+            }
+            SettingsWindowEvent::ServerDatabaseFormEdited { server, form } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.form_edited(form);
                 }
-                // a valid limit still being typed is saved with the rest (written once, by `save`)
-                if !self.conflicts.contains(&FieldId::HistoryLimit)
-                    && self.preferences.typed_limit_valid(&FieldId::HistoryLimit)
-                {
-                    self.chosen.history_limit = true;
-                    self.preferences.commit_history_limit(&mut self.applied);
+            }
+            SettingsWindowEvent::AccessRuleFormEdited { server, form } => {
+                if let Some(a) = self.admin.access(&server) {
+                    a.form_edited(form);
                 }
-                if !self.conflicts.contains(&FieldId::NetworkLimit) {
-                    self.preferences.commit_network_limit(&mut self.applied);
-                }
-                // what is typed and valid is saved; the rest is dropped with the window
-                let fields: Vec<FieldId> = self
-                    .typing
-                    .keys()
-                    .filter(|f| !self.conflicts.contains(f))
-                    .cloned()
-                    .collect();
-                for field in fields {
-                    self.take_typing(&field);
-                }
-                // a second request after a failed write closes anyway
-                if self.close_refused {
-                    // what was typed since is still tried once; the answers
-                    // come first, so the Index deletions of a write that
-                    // works are not lost, and the window closes on either
-                    self.close_refused = false;
-                    self.close_anyway = true;
-                    self.closing = true;
-                    self.save();
-                    self.close_if_written();
-                    return;
-                }
-                self.closing = true;
-                self.save();
-                self.close_if_written();
             }
             SettingsWindowEvent::ConfigReloaded { text } => {
                 self.global_error = None;
@@ -4565,10 +4641,7 @@ impl SettingsWindow {
                     }
                 }
                 self.prune_updates();
-                if self.pending_writes.is_empty() {
-                    self.close_refused = false;
-                }
-                self.close_if_written();
+                self.finish_close();
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::ConfigWriteRefused { id, current } => {
@@ -4950,6 +5023,7 @@ impl SettingsWindow {
                     scan_path_error: p.scan,
                     published_path_error: p.published,
                     global_exclude: r.state.global_exclude,
+                    add_text: self.exclude_texts.get(&r.id).cloned().unwrap_or_default(),
                     exclude: r
                         .state
                         .exclude
@@ -5389,7 +5463,6 @@ impl SettingsWindow {
             }
             self.refused_in_a_row = 0;
             self.write_error = Some(Message::plain("settings-error-config-write-failed"));
-            self.close_after_failure();
         }
     }
 
@@ -5439,11 +5512,7 @@ impl SettingsWindow {
         for (field, ours) in limit_conflicts {
             self.put_limit_back(field, ours);
         }
-        if self.pending_writes.is_empty() {
-            self.close_refused = false;
-            self.flush_landed_deletions();
-        }
-        self.close_if_written();
+        self.finish_close();
     }
 
     /// The host did not write: the file is not what the write was planned on.
@@ -5501,11 +5570,7 @@ impl SettingsWindow {
         self.refused_in_a_row += 1;
         let again = self.refused_in_a_row <= MAX_REFUSED_WRITES_IN_A_ROW;
         self.rebase_with(current, &known, doc, patches, before, again);
-        if self.closing && self.pending_writes.is_empty() && !self.conflicts.is_empty() {
-            // a conflict the user has not seen: the window stays open once
-            self.close_after_failure();
-        }
-        self.close_if_written();
+        self.finish_close();
     }
 
     /// Takes `doc` as the written document. Values follow it, except text
@@ -6718,17 +6783,6 @@ impl SettingsWindow {
         }
     }
 
-    /// Closes the window once it was asked to and no write is in flight (the
-    /// Index deletions of the writes are queued by then).
-    fn close_if_written(&mut self) {
-        self.flush_landed_deletions();
-        if self.closing && self.pending_writes.is_empty() {
-            self.closing = false;
-            self.close_anyway = false;
-            self.commands.push(SettingsWindowCommand::CloseWindow);
-        }
-    }
-
     fn config_write_failed(&mut self, id: u64) {
         let Some(i) = self.pending_writes.iter().position(|w| w.id == id) else {
             return;
@@ -6762,23 +6816,7 @@ impl SettingsWindow {
         self.unsaved.append(failed.patch);
         self.write_error = Some(Message::plain("settings-error-config-write-failed"));
         // removals that landed before may be owed their Indexes now
-        self.flush_landed_deletions();
-        self.close_after_failure();
-    }
-
-    /// A write failed (or was refused) while closing: the window stays open to
-    /// show it; asking again closes anyway.
-    fn close_after_failure(&mut self) {
-        if self.closing {
-            self.closing = false;
-            if self.close_anyway {
-                self.close_anyway = false;
-                self.flush_landed_deletions();
-                self.commands.push(SettingsWindowCommand::CloseWindow);
-            } else {
-                self.close_refused = true;
-            }
-        }
+        self.finish_close();
     }
 
     fn start_leaving(&mut self, url: String, kind: LeaveKind) {
@@ -7112,6 +7150,10 @@ impl SettingsWindow {
     /// `WriteConfig`, none if that changes nothing), the rest stays as edits.
     /// After a failed write that nothing else retries, writes again.
     fn save(&mut self) -> bool {
+        // the web has no config file: nothing would answer a write
+        if self.web {
+            return true;
+        }
         let plan = self.plan();
         let doc = self.edited_document(&plan.written);
         let removing = self.databases.iter().any(|d| !d.live());
@@ -7133,11 +7175,13 @@ impl SettingsWindow {
         // stay unsaved and the problem is shown
         if let Some(problem) = refused_write(&self.disk, &doc.to_string()) {
             self.write_error = Some(config_problem(problem));
-            if self.closing {
+            if self.closing.is_some() {
                 // like a failed write: what was marked for removal comes back
-                // and the window stays open once to show it
+                // and the window stays open to show it
                 self.restore(self.snapshot(), false);
-                self.close_after_failure();
+                if let Some(closing) = &mut self.closing {
+                    closing.failed = true;
+                }
             }
             return false;
         }
@@ -7233,6 +7277,8 @@ impl SettingsWindow {
                 .any(|d| d.live() && self.update_now_enabled(d)),
         };
         ViewState {
+            footer: self.footer_view(),
+            close_question: self.close_question.clone(),
             global_exclusions,
             databases: self
                 .databases

@@ -1,0 +1,921 @@
+//! What is pending in the Settings window, the footer button (Close / Save)
+//! and the close question (spec `settings-save`, ADR-0019).
+
+use crate::common;
+use locate64_core::TransformPreset;
+use locate64_core::settings_window::{
+    AccessAction, AccessEffect, AccessPermission, AccessRuleForm, AdminAction, AdminCall,
+    AdminFailure, AdminOutcome, AdminServerView, CloseAnswer, DatabaseRowId, FieldId, FooterButton,
+    MessageArg, Platform, RootRowId, ServerDatabase, ServerDatabaseAction as Db,
+    ServerDatabaseForm, ServerDatabaseSpec, ServerFieldProblem, ServerGlobalExclusions,
+    ServerRootSpec, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+};
+
+const DOC: &str = "[history]\nlimit = 50\n\n[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\n";
+
+fn window() -> SettingsWindow {
+    SettingsWindow::new(&common::portable_roots(DOC), Platform::default()).unwrap()
+}
+
+fn media(w: &SettingsWindow) -> DatabaseRowId {
+    w.view().databases[0].id
+}
+
+fn type_name(w: &mut SettingsWindow, to: &str) {
+    let field = FieldId::DatabaseName(media(w));
+    w.send(Ev::FieldEdited {
+        field,
+        value: to.into(),
+    });
+}
+
+fn commit_name(w: &mut SettingsWindow) {
+    let field = FieldId::DatabaseName(media(w));
+    w.send(Ev::FieldCommitted { field });
+}
+
+/// Answers every write as made.
+fn written(w: &mut SettingsWindow, cmds: &[Cmd]) {
+    for c in cmds {
+        if let Cmd::WriteConfig { id, .. } = c {
+            w.send(Ev::ConfigWritten { id: *id });
+        }
+    }
+}
+
+fn button(w: &SettingsWindow) -> FooterButton {
+    w.view().footer.button
+}
+
+#[test]
+fn typing_makes_the_footer_save_and_committing_makes_it_close() {
+    let mut w = window();
+    assert_eq!(button(&w), FooterButton::Close);
+    type_name(&mut w, "movies");
+    assert_eq!(button(&w), FooterButton::Save);
+    commit_name(&mut w);
+    assert_eq!(button(&w), FooterButton::Close);
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    assert_eq!(button(&w), FooterButton::Save);
+    w.send(Ev::HistoryLimitEdited("50".into()));
+    assert_eq!(button(&w), FooterButton::Close, "the value it has");
+}
+
+#[test]
+fn an_invalid_commit_stays_save() {
+    let mut w = window();
+    type_name(&mut w, "bad name");
+    commit_name(&mut w);
+    assert!(w.view().databases[0].error.is_some());
+    assert_eq!(button(&w), FooterButton::Save);
+    let mut w = window();
+    w.send(Ev::HistoryLimitEdited("abc".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    assert_eq!(button(&w), FooterButton::Save);
+}
+
+#[test]
+fn a_root_added_and_not_typed_in_is_not_pending() {
+    let mut w = window();
+    let database = media(&w);
+    w.send(Ev::AddRoot { database });
+    assert_eq!(button(&w), FooterButton::Close);
+    w.send(Ev::AddDatabase);
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn the_footer_with_nothing_pending_closes() {
+    let mut w = window();
+    w.send(Ev::FooterPressed);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+}
+
+#[test]
+fn the_footer_writes_a_typed_field_and_closes_once_it_is_written() {
+    let mut w = window();
+    type_name(&mut w, "movies");
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    let [Cmd::WriteConfig { text, .. }] = cmds.as_slice() else {
+        panic!("{cmds:?}")
+    };
+    assert!(text.contains("[databases.movies]") && text.contains("limit = 60"));
+    assert_eq!(
+        w.view().footer.saving.map(|m| m.id),
+        Some("settings-footer-saving")
+    );
+    written(&mut w, &cmds);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn an_invalid_field_keeps_the_window_open_with_its_error() {
+    let mut w = window();
+    type_name(&mut w, "bad name");
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    let v = w.view();
+    assert!(v.databases[0].error.is_some());
+    assert_eq!(v.footer.saving, None);
+    assert_eq!(v.footer.button, FooterButton::Save);
+}
+
+#[test]
+fn a_close_request_with_nothing_pending_closes() {
+    let mut w = window();
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+}
+
+/// A window with a name and a History limit typed, asked to close.
+fn asked() -> SettingsWindow {
+    let mut w = window();
+    type_name(&mut w, "movies");
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    w.send(Ev::CloseRequested);
+    assert!(w.drain_commands().is_empty());
+    w
+}
+
+fn answer(w: &mut SettingsWindow, answer: CloseAnswer) {
+    w.send(Ev::CloseQuestionAnswered { answer });
+}
+
+#[test]
+fn a_close_request_with_something_pending_asks_and_lists_it() {
+    let question = asked().view().close_question.unwrap();
+    assert_eq!(question.question.id, "settings-close-question");
+    let ids: Vec<&str> = question.pending.iter().map(|m| m.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "settings-pending-database",
+            "settings-pending-history-limit"
+        ]
+    );
+    assert_eq!(
+        question.pending[0].args,
+        [("name", MessageArg::Text("media".into()))]
+    );
+}
+
+#[test]
+fn keep_editing_stays_with_what_was_typed() {
+    let mut w = asked();
+    answer(&mut w, CloseAnswer::KeepEditing);
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(w.view().close_question, None);
+    assert_eq!(w.view().databases[0].name, "movies");
+    assert_eq!(button(&w), FooterButton::Save);
+}
+
+#[test]
+fn discard_drops_what_was_typed_writes_nothing_and_closes() {
+    let mut w = asked();
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(w.view().databases[0].name, "media");
+    assert_eq!(w.view().history.limit, 50);
+    assert_eq!(w.view().history.limit_error, None);
+    // a refused edit goes too
+    let mut w = window();
+    type_name(&mut w, "bad name");
+    commit_name(&mut w);
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(w.view().databases[0].name, "media");
+}
+
+#[test]
+fn save_in_the_close_question_does_what_the_footer_does() {
+    let mut w = asked();
+    answer(&mut w, CloseAnswer::Save);
+    let cmds = w.drain_commands();
+    let mut footer = window();
+    type_name(&mut footer, "movies");
+    footer.send(Ev::HistoryLimitEdited("60".into()));
+    footer.send(Ev::FooterPressed);
+    assert_eq!(cmds, footer.drain_commands());
+    written(&mut w, &cmds);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+const SRV: &str = "http://srv.test";
+
+/// A window that administers a Server, its Database `notes` listed and the
+/// User ann's rules selected.
+fn admin_window() -> SettingsWindow {
+    let doc = format!(
+        "[history]\nlimit = 50\n[servers.\"{SRV}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n"
+    );
+    let mut w = SettingsWindow::new(
+        &doc,
+        Platform {
+            admin_servers: vec![SRV.into()],
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    respond(
+        &mut w,
+        AdminCall::Databases(Db::List),
+        Ok(AdminOutcome::ServerDatabases(vec![ServerDatabase {
+            spec: spec("notes"),
+            managed_by: None,
+            schedule_managed_by: None,
+            remap_suggestions: vec![],
+        }])),
+    );
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    w.drain_commands();
+    w
+}
+
+fn spec(name: &str) -> ServerDatabaseSpec {
+    ServerDatabaseSpec {
+        name: name.into(),
+        transform: None,
+        one_filesystem: true,
+        schedule: None,
+        roots: vec![ServerRootSpec {
+            scan_path: if name.is_empty() { "" } else { "/scan" }.into(),
+            published_path: String::new(),
+            exclude: vec![],
+            global_exclude: true,
+        }],
+    }
+}
+
+fn respond(w: &mut SettingsWindow, call: AdminCall, result: Result<AdminOutcome, AdminFailure>) {
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call,
+        result,
+    });
+}
+
+fn database_form(w: &mut SettingsWindow, name: &str) {
+    w.send(Ev::ServerDatabaseFormEdited {
+        server: SRV.into(),
+        form: Some(ServerDatabaseForm {
+            replaces: false,
+            spec: spec(name),
+        }),
+    });
+}
+
+fn rule_form(w: &mut SettingsWindow, path: &str) {
+    w.send(Ev::AccessRuleFormEdited {
+        server: SRV.into(),
+        form: Some(AccessRuleForm {
+            id: None,
+            database: "notes".into(),
+            path: path.into(),
+            effect: AccessEffect::Allow,
+            permission: AccessPermission::Metadata,
+        }),
+    });
+}
+
+fn calls(cmds: &[Cmd]) -> Vec<AdminAction> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Cmd::AdminRequest { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn server(w: &SettingsWindow) -> AdminServerView {
+    w.view().admin.unwrap().servers.remove(0)
+}
+
+#[test]
+fn an_open_empty_form_is_not_pending_and_one_with_content_is() {
+    let mut w = admin_window();
+    database_form(&mut w, "");
+    rule_form(&mut w, "  ");
+    assert_eq!(button(&w), FooterButton::Close);
+    database_form(&mut w, "films");
+    assert_eq!(button(&w), FooterButton::Save);
+    database_form(&mut w, "");
+    rule_form(&mut w, "/a");
+    assert_eq!(button(&w), FooterButton::Save);
+    w.send(Ev::AccessRuleFormEdited {
+        server: SRV.into(),
+        form: None,
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn an_edit_form_is_pending_once_it_differs_from_what_is_listed() {
+    let mut w = admin_window();
+    let edit = |w: &mut SettingsWindow, schedule: Option<&str>| {
+        let mut spec = spec("notes");
+        spec.schedule = schedule.map(String::from);
+        w.send(Ev::ServerDatabaseFormEdited {
+            server: SRV.into(),
+            form: Some(ServerDatabaseForm {
+                replaces: true,
+                spec,
+            }),
+        });
+    };
+    edit(&mut w, None);
+    assert_eq!(button(&w), FooterButton::Close);
+    edit(&mut w, Some("every 6h"));
+    assert_eq!(button(&w), FooterButton::Save);
+}
+
+#[test]
+fn the_footer_submits_a_form_and_closes_only_once_the_server_answers() {
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    rule_form(&mut w, "/a");
+    w.send(Ev::FooterPressed);
+    let sent = calls(&w.drain_commands());
+    let [AdminAction::Databases(create), AdminAction::Access(add)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    assert!(matches!(create, Db::Create(s) if s.name == "films"));
+    assert!(matches!(add, AccessAction::AddRule { .. }));
+    respond(
+        &mut w,
+        AdminCall::Databases(create.clone()),
+        Ok(AdminOutcome::Done),
+    );
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    respond(
+        &mut w,
+        AdminCall::Access(add.clone()),
+        Ok(AdminOutcome::Done),
+    );
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn a_refused_form_keeps_the_window_open_while_a_config_field_is_written() {
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    assert!(
+        matches!(&cmds[..], [_, Cmd::WriteConfig { text, .. }] if text.contains("limit = 60")),
+        "{cmds:?}"
+    );
+    written(&mut w, &cmds);
+    let sent = calls(&cmds);
+    let [AdminAction::Databases(create)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    respond(
+        &mut w,
+        AdminCall::Databases(create.clone()),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "name".into(),
+            problem: "taken".into(),
+        }])),
+    );
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    let databases = server(&w).databases;
+    assert_eq!(databases.field_errors.len(), 1);
+    assert_eq!(databases.form.unwrap().spec.name, "films");
+    assert_eq!(button(&w), FooterButton::Save);
+    assert_eq!(w.view().footer.saving, None);
+}
+
+#[test]
+fn a_failed_or_unauthorized_answer_keeps_the_window_open() {
+    for failure in [AdminFailure::Unreachable, AdminFailure::NotSignedIn] {
+        let mut w = admin_window();
+        rule_form(&mut w, "/a");
+        w.send(Ev::FooterPressed);
+        let sent = calls(&w.drain_commands());
+        let [AdminAction::Access(add)] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        respond(&mut w, AdminCall::Access(add.clone()), Err(failure));
+        assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+        assert_eq!(w.view().footer.saving, None);
+    }
+}
+
+#[test]
+fn a_form_refused_before_it_is_sent_keeps_the_window_open() {
+    let mut w = admin_window();
+    rule_form(&mut w, "relative");
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        server(&w).access.error.map(|m| m.id),
+        Some("settings-access-error-path")
+    );
+}
+
+#[test]
+fn a_form_already_sent_is_not_sent_again() {
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    w.send(Ev::ServerDatabaseCreated {
+        server: SRV.into(),
+        spec: spec("films"),
+    });
+    let sent = calls(&w.drain_commands());
+    let [AdminAction::Databases(create)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    respond(
+        &mut w,
+        AdminCall::Databases(create.clone()),
+        Ok(AdminOutcome::Done),
+    );
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn saving_closes_the_empty_forms_and_discard_closes_the_others_sending_nothing() {
+    let mut w = admin_window();
+    database_form(&mut w, "");
+    type_server_exclusion(&mut w, "   ");
+    w.send(Ev::HistoryLimitEdited("abc".into()));
+    w.send(Ev::FooterPressed);
+    assert_eq!(server(&w).databases.form, None);
+
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    rule_form(&mut w, "/a");
+    type_server_exclusion(&mut w, "*.tmp");
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.view().close_question.unwrap().pending.len(), 3);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    let server = server(&w);
+    assert_eq!(server.databases.form, None);
+    assert_eq!(server.access.form, None);
+    assert_eq!(server.databases.global_exclusions.block.add_text, "");
+}
+
+fn type_server_exclusion(w: &mut SettingsWindow, text: &str) {
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: text.into(),
+    });
+}
+
+#[test]
+fn a_typed_global_exclusion_and_remap_rule_are_pending_and_saved() {
+    let mut w = admin_window();
+    w.send(Ev::GlobalExcludeTextEdited {
+        text: "*.tmp".into(),
+    });
+    w.send(Ev::RemapNewRuleEdited {
+        server: SRV.into(),
+        from: "/pub".into(),
+        to: String::new(),
+    });
+    assert_eq!(button(&w), FooterButton::Save);
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    written(&mut w, &cmds);
+    // the rule has no target: its row keeps what was typed
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(w.view().global_exclusions.add_text, "");
+    w.send(Ev::RemapNewRuleEdited {
+        server: SRV.into(),
+        from: "/pub".into(),
+        to: "/mnt/pub".into(),
+    });
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    written(&mut w, &cmds);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn a_change_that_could_not_be_written_stays_pending_and_discard_gives_it_up() {
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let cmds = w.drain_commands();
+    let Some(Cmd::WriteConfig { id, .. }) =
+        cmds.iter().find(|c| matches!(c, Cmd::WriteConfig { .. }))
+    else {
+        panic!("{cmds:?}")
+    };
+    w.send(Ev::ConfigWriteFailed { id: *id });
+    assert_eq!(button(&w), FooterButton::Save);
+    // Save tries again
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    let [Cmd::WriteConfig { id, text, .. }] = cmds.as_slice() else {
+        panic!("{cmds:?}")
+    };
+    assert!(text.contains("dark"), "{text}");
+    w.send(Ev::ConfigWriteFailed { id: *id });
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+fn web_window() -> SettingsWindow {
+    let mut w = SettingsWindow::new(
+        "",
+        Platform {
+            web: true,
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    w.drain_commands();
+    w
+}
+
+/// The web has no config file: nothing answers a `WriteConfig`.
+fn closes_without_a_write(cmds: &[Cmd]) {
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::WriteConfig { .. })),
+        "{cmds:?}"
+    );
+    assert!(cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
+}
+
+#[test]
+fn on_the_web_a_theme_change_does_not_hold_up_closing() {
+    let mut w = web_window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    w.drain_commands();
+    w.send(Ev::CloseRequested);
+    closes_without_a_write(&w.drain_commands());
+}
+
+#[test]
+fn on_the_web_the_footer_stores_a_typed_limit_and_closes() {
+    let mut w = web_window();
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::StorePreferences(p) if format!("{p:?}").contains("60"))),
+        "{cmds:?}"
+    );
+    closes_without_a_write(&cmds);
+}
+
+#[test]
+fn a_server_that_never_answers_does_not_lock_the_window() {
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    w.send(Ev::CloseRequested);
+    assert!(w.drain_commands().is_empty());
+    let v = w.view();
+    assert_eq!(v.footer.saving, None);
+    assert_eq!(v.close_question.unwrap().pending.len(), 1);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+}
+
+#[test]
+fn a_second_close_request_does_not_wait_for_a_write_that_is_not_answered() {
+    let mut w = window();
+    type_name(&mut w, "movies");
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+
+    // the first request with nothing pending waits, the second does not
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    w.drain_commands();
+    w.send(Ev::CloseRequested);
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+}
+
+#[test]
+fn a_close_request_while_saving_asks_about_what_is_still_pending() {
+    let mut w = window();
+    type_name(&mut w, "movies");
+    w.send(Ev::HistoryLimitEdited("abc".into()));
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    w.send(Ev::CloseRequested);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().close_question.is_some());
+}
+
+fn root(w: &SettingsWindow) -> RootRowId {
+    w.view().databases[0].roots[0].id
+}
+
+fn type_exclusion(w: &mut SettingsWindow, text: &str) {
+    let root = root(w);
+    w.send(Ev::ExcludeTextEdited {
+        root,
+        text: text.into(),
+    });
+}
+
+#[test]
+fn a_pattern_typed_in_a_roots_add_field_is_pending() {
+    let mut w = window();
+    type_exclusion(&mut w, "*.tmp");
+    assert_eq!(button(&w), FooterButton::Save);
+    assert_eq!(w.view().databases[0].roots[0].add_text, "*.tmp");
+    type_exclusion(&mut w, " ");
+    assert_eq!(button(&w), FooterButton::Close);
+
+    type_exclusion(&mut w, "*.tmp");
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    let [Cmd::WriteConfig { text, .. }] = cmds.as_slice() else {
+        panic!("{cmds:?}")
+    };
+    assert!(text.contains("*.tmp"), "{text}");
+    assert_eq!(w.view().databases[0].roots[0].add_text, "");
+    written(&mut w, &cmds);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+
+    let mut w = window();
+    type_exclusion(&mut w, "*.tmp");
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(w.view().databases[0].roots[0].add_text, "");
+}
+
+#[test]
+fn the_add_button_empties_the_roots_add_field() {
+    let mut w = window();
+    type_exclusion(&mut w, "*.tmp");
+    let root = root(&w);
+    w.send(Ev::ExcludeAdded {
+        root,
+        glob: "*.tmp".into(),
+    });
+    assert_eq!(w.view().databases[0].roots[0].add_text, "");
+}
+
+const RULES: &str = "[servers.\"http://srv.test\"]\nusername = \"a\"\nremap = [{ from = \"/pub\", to = \"/mnt/pub\" }, { from = \"/b\", to = \"/mnt/b\" }]\n";
+
+fn remap_window() -> SettingsWindow {
+    let mut w = SettingsWindow::new(RULES, Platform::default()).unwrap();
+    w.drain_commands();
+    w
+}
+
+fn type_rule(w: &mut SettingsWindow, index: usize, from: &str, to: &str) {
+    w.send(Ev::RemapRuleTyped {
+        server: SRV.into(),
+        index,
+        from: from.into(),
+        to: to.into(),
+    });
+}
+
+fn rule_texts(w: &SettingsWindow, index: usize) -> (String, Option<String>) {
+    let rule = w.view().remap.servers[0].rules[index].clone();
+    (rule.to, rule.typed.map(|t| t.to))
+}
+
+#[test]
+fn an_edit_typed_into_a_remap_rule_is_pending_until_committed() {
+    let mut w = remap_window();
+    type_rule(&mut w, 0, "/pub", "/media/pub");
+    assert_eq!(button(&w), FooterButton::Save);
+    assert_eq!(
+        rule_texts(&w, 0),
+        ("/mnt/pub".into(), Some("/media/pub".into()))
+    );
+    type_rule(&mut w, 0, "/pub", "/mnt/pub");
+    assert_eq!(button(&w), FooterButton::Close, "the rule as it is");
+
+    type_rule(&mut w, 0, "/pub", "/media/pub");
+    w.send(Ev::RemapRuleEdited {
+        server: SRV.into(),
+        index: 0,
+        from: "/pub".into(),
+        to: "/media/pub".into(),
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+    assert_eq!(rule_texts(&w, 0), ("/media/pub".into(), None));
+}
+
+#[test]
+fn a_refused_remap_edit_stays_pending_and_follows_its_rule() {
+    let mut w = remap_window();
+    w.send(Ev::RemapRuleEdited {
+        server: SRV.into(),
+        index: 0,
+        from: "/pub".into(),
+        to: String::new(),
+    });
+    assert_eq!(button(&w), FooterButton::Save);
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 0,
+        to_index: 1,
+    });
+    assert_eq!(rule_texts(&w, 0).1, None);
+    assert_eq!(rule_texts(&w, 1), ("/mnt/pub".into(), Some(String::new())));
+    w.send(Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 1,
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn the_footer_saves_typed_remap_edits_and_keeps_the_error_of_a_refused_one() {
+    let mut w = remap_window();
+    type_rule(&mut w, 0, "/pub", "");
+    type_rule(&mut w, 1, "/b", "/media/b");
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    let Some(Cmd::WriteConfig { text, .. }) =
+        cmds.iter().find(|c| matches!(c, Cmd::WriteConfig { .. }))
+    else {
+        panic!("{cmds:?}")
+    };
+    assert!(text.contains("/media/b"), "{text}");
+    written(&mut w, &cmds);
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    let server = w.view().remap.servers.remove(0);
+    assert!(server.error.is_some());
+    assert_eq!(server.error_row, Some(0));
+
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(rule_texts(&w, 0).1, None);
+}
+
+#[test]
+fn a_refused_transform_id_on_a_new_database_is_not_dropped_unasked() {
+    let mut w = window();
+    w.send(Ev::AddDatabase);
+    let database = w.view().databases[1].id;
+    w.send(Ev::TransformChosen {
+        database,
+        choice: TransformPreset::Custom,
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+    w.send(Ev::FieldEdited {
+        field: FieldId::TransformId(database),
+        value: "no such id".into(),
+    });
+    w.send(Ev::FieldCommitted {
+        field: FieldId::TransformId(database),
+    });
+    w.drain_commands();
+    assert_eq!(button(&w), FooterButton::Save);
+}
+
+#[test]
+fn a_form_reported_again_unchanged_is_not_sent_twice() {
+    let mut w = admin_window();
+    database_form(&mut w, "films");
+    rule_form(&mut w, "/a");
+    w.send(Ev::FooterPressed);
+    let sent = calls(&w.drain_commands());
+    database_form(&mut w, "films");
+    rule_form(&mut w, "/a");
+    // asked and saved again: still the same calls, waited for and not repeated
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Save);
+    assert!(w.drain_commands().is_empty());
+    for action in sent {
+        respond(&mut w, action.call(), Ok(AdminOutcome::Done));
+    }
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn an_exclusion_typed_before_the_server_told_its_list_says_why_it_is_not_saved() {
+    let mut w = admin_window();
+    type_server_exclusion(&mut w, "*.tmp");
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    let error = server(&w).databases.global_exclusions.block.error;
+    assert_eq!(
+        error.map(|m| m.id),
+        Some("settings-global-exclusions-not-loaded")
+    );
+    respond(
+        &mut w,
+        AdminCall::Databases(Db::GetExclude),
+        Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+            patterns: vec![],
+            managed_by: None,
+        })),
+    );
+    assert_eq!(server(&w).databases.global_exclusions.block.error, None);
+}
+
+#[test]
+fn a_second_close_request_still_waits_for_a_write_that_deletes_an_index() {
+    let mut w = window();
+    let database = media(&w);
+    w.send(Ev::RemoveDatabaseRequested { database });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    let cmds = w.drain_commands();
+    w.send(Ev::CloseRequested);
+    w.send(Ev::CloseRequested);
+    assert!(w.drain_commands().is_empty());
+    written(&mut w, &cmds);
+    assert_eq!(
+        w.drain_commands(),
+        [
+            Cmd::DeleteIndex {
+                database: "media".into()
+            },
+            Cmd::CloseWindow
+        ]
+    );
+}
+
+fn server_list(patterns: &[&str]) -> Result<AdminOutcome, AdminFailure> {
+    Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+        patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        managed_by: None,
+    }))
+}
+
+#[test]
+fn a_global_exclusion_typed_while_another_is_being_saved_is_sent_after_it() {
+    let mut w = admin_window();
+    respond(
+        &mut w,
+        AdminCall::Databases(Db::GetExclude),
+        server_list(&[]),
+    );
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "a".into(),
+    });
+    let first = calls(&w.drain_commands()).remove(0);
+    type_server_exclusion(&mut w, "b");
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().footer.saving.is_some());
+
+    respond(&mut w, first.call(), server_list(&["a"]));
+    let cmds = w.drain_commands();
+    assert!(!cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
+    let second = calls(&cmds).remove(0);
+    assert_eq!(
+        second,
+        AdminAction::Databases(Db::SetExclude(vec!["a".into(), "b".into()]))
+    );
+    respond(&mut w, second.call(), server_list(&["a", "b"]));
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn a_typed_remap_edit_does_not_come_back_with_a_rule_the_file_had_changed() {
+    let mut w = remap_window();
+    type_rule(&mut w, 0, "/pub", "/half");
+    w.send(Ev::ConfigReloaded {
+        text: RULES.replace("/mnt/pub", "/elsewhere"),
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+    w.send(Ev::ConfigReloaded { text: RULES.into() });
+    assert_eq!(button(&w), FooterButton::Close);
+    assert_eq!(rule_texts(&w, 0).1, None);
+}
+
+#[test]
+fn typing_a_rule_back_takes_the_reason_of_its_refused_edit_along() {
+    let mut w = remap_window();
+    let refuse = |w: &mut SettingsWindow| {
+        w.send(Ev::RemapRuleEdited {
+            server: SRV.into(),
+            index: 0,
+            from: "/pub".into(),
+            to: String::new(),
+        })
+    };
+    refuse(&mut w);
+    // another rule's fields say nothing about it
+    type_rule(&mut w, 1, "/b", "/mnt/b");
+    assert!(w.view().remap.servers[0].error.is_some());
+    type_rule(&mut w, 0, "/pub", "/mnt/pub");
+    assert_eq!(w.view().remap.servers[0].error, None);
+    assert_eq!(w.view().remap.servers[0].error_row, None);
+}

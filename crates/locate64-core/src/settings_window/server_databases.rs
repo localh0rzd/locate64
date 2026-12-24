@@ -45,6 +45,7 @@
 //! `ServerGlobalExcludeUpdateAllRequested`. An ending Update
 //! (`ServerUpdateFinished`) asks for the status and the Database's history.
 
+use super::closing::FormDraft;
 use super::exclusions::{self, GlobalExclusionsView};
 use super::managed::ManagedBy;
 use super::{AdminFailure, AdminOutcome};
@@ -416,6 +417,36 @@ pub struct ServerDatabaseView {
     pub remap_suggestions: Vec<ServerRemapSuggestion>,
 }
 
+/// The inline Database form as its host holds it (`ServerDatabaseFormEdited`):
+/// what its Save would send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub struct ServerDatabaseForm {
+    /// The form edits a listed Database (`ServerDatabaseReplaced`), rather
+    /// than making a new one.
+    pub replaces: bool,
+    /// The definition; a pattern still in a Root's add field belongs in its
+    /// `exclude`.
+    pub spec: ServerDatabaseSpec,
+}
+
+impl ServerDatabaseForm {
+    /// Something was typed in: text in a new form, any change in an edit.
+    fn has_content(&self, listed: Option<&ServerDatabaseSpec>) -> bool {
+        if self.replaces {
+            return listed != Some(&self.spec);
+        }
+        let typed = |s: &str| !s.trim().is_empty();
+        typed(&self.spec.name)
+            || self.spec.schedule.as_deref().is_some_and(typed)
+            || self
+                .spec
+                .roots
+                .iter()
+                .any(|r| typed(&r.scan_path) || typed(&r.published_path) || !r.exclude.is_empty())
+    }
+}
+
 /// The Databases part of the section, for one Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
@@ -441,6 +472,9 @@ pub struct ServerDatabasesView {
     /// How many creates and replaces the Server has accepted so far: the
     /// form is done when this grows after its Save.
     pub saved: u64,
+    /// The inline form the window holds: the host closes its form when this
+    /// goes.
+    pub form: Option<ServerDatabaseForm>,
 }
 
 struct DatabaseCache {
@@ -489,6 +523,7 @@ pub(super) struct DatabasesState {
     remap_errors: Vec<ServerFieldProblem>,
     pending_delete: Option<String>,
     saved: u64,
+    form: Option<FormDraft<ServerDatabaseForm, ServerDatabaseAction>>,
     /// The latest event clock seen (a poll or a detail).
     clock: Option<SystemTime>,
 }
@@ -564,6 +599,100 @@ impl DatabasesState {
             remap_errors: self.remap_errors.clone(),
             pending_delete: self.pending_delete.clone(),
             saved: self.saved,
+            form: self.form.as_ref().map(|f| f.form.clone()),
+        }
+    }
+
+    /// The inline form changed; `None` when it was closed.
+    pub(super) fn form_edited(&mut self, form: Option<ServerDatabaseForm>) {
+        // the same form reported again: the call it was sent with still stands
+        if form.is_some() && self.form.as_ref().map(|f| &f.form) == form.as_ref() {
+            return;
+        }
+        self.form = form.map(FormDraft::new);
+    }
+
+    /// The form's own Save sent `action`.
+    pub(super) fn form_sent(&mut self, action: &Action) {
+        if let Some(f) = &mut self.form {
+            f.sent = Some(action.clone());
+        }
+    }
+
+    pub(super) fn form_has_content(&self) -> bool {
+        self.form.as_ref().is_some_and(|f| {
+            let listed = self
+                .databases
+                .get(&f.form.spec.name)
+                .and_then(|e| e.listed.as_ref())
+                .map(|d| &d.spec);
+            f.form.has_content(listed)
+        })
+    }
+
+    /// Submits the form, or closes it when it is empty: the call to send, and
+    /// the one whose answer a close waits for. A refused form stays.
+    pub(super) fn submit_form(&mut self) -> (Option<Action>, Option<Action>) {
+        if !self.form_has_content() {
+            self.form = None;
+        }
+        let Some(f) = &self.form else {
+            return (None, None);
+        };
+        if let Some(sent) = &f.sent {
+            return (None, Some(sent.clone()));
+        }
+        let form = f.form.clone();
+        let action = if form.replaces {
+            self.replace(form.spec)
+        } else {
+            self.create(form.spec)
+        };
+        if let Some(a) = &action {
+            self.form_sent(a);
+        }
+        (action.clone(), action)
+    }
+
+    pub(super) fn drop_form(&mut self) {
+        self.form = None;
+    }
+
+    /// Something is typed in the add field of the Global exclusions.
+    pub(super) fn exclusion_typed(&self) -> bool {
+        !self.exclude_add_text.trim().is_empty()
+    }
+
+    /// Adds what the add field holds: the call to send, and the one whose
+    /// answer a close waits for. A pattern the list has already is dropped.
+    pub(super) fn submit_exclusion(&mut self) -> (Option<Action>, Option<Action>) {
+        let text = self.exclude_add_text.trim().to_string();
+        // one change at a time: the one on its way is waited for first
+        if let Some(saving) = &self.exclude_saving {
+            return (None, Some(Action::SetExclude(saving.list.clone())));
+        }
+        if self.exclusions.is_none() {
+            self.exclude_error = Some(Message::plain("settings-global-exclusions-not-loaded"));
+            self.exclude_error_is_about_add = true;
+            return (None, None);
+        }
+        if self
+            .exclusions
+            .as_ref()
+            .is_some_and(|e| matches!(exclusions::with_pattern(&e.patterns, &text), Ok(None)))
+        {
+            self.discard_exclusion_text();
+            return (None, None);
+        }
+        let action = self.exclude_added(&text);
+        (action.clone(), action)
+    }
+
+    pub(super) fn discard_exclusion_text(&mut self) {
+        self.exclude_add_text.clear();
+        if self.exclude_error_is_about_add {
+            self.exclude_error = None;
+            self.exclude_error_is_about_add = false;
         }
     }
 
@@ -896,6 +1025,15 @@ impl DatabasesState {
         if matches!(action, Action::List) {
             self.loading = false;
         }
+        if let Some(f) = &mut self.form
+            && f.sent.as_ref() == Some(action)
+        {
+            if matches!(result, Ok(AdminOutcome::Done)) && !by_wizard {
+                self.form = None;
+            } else {
+                f.sent = None;
+            }
+        }
         match result {
             Ok(AdminOutcome::ServerDatabases(list)) => {
                 self.listed = true;
@@ -977,6 +1115,11 @@ impl DatabasesState {
                         self.exclude_add_text.clear();
                     }
                     self.exclude_row_errors.clear();
+                    self.exclude_error = None;
+                    self.exclude_error_is_about_add = false;
+                }
+                // what was waiting for the list is no longer
+                if self.exclusions.is_none() && self.exclude_error_is_about_add {
                     self.exclude_error = None;
                     self.exclude_error_is_about_add = false;
                 }

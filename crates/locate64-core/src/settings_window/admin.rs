@@ -769,6 +769,47 @@ impl AdminSection {
         }
     }
 
+    /// The Servers whose Global exclusions add field holds text.
+    pub(super) fn pending_exclusions(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.databases.exclusion_typed())
+            .map(|(url, _)| url.clone())
+    }
+
+    pub(super) fn pending_database_forms(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.databases.form_has_content())
+            .map(|(url, _)| url.clone())
+    }
+
+    pub(super) fn pending_access_forms(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.access.form_has_content())
+            .map(|(url, _)| url.clone())
+    }
+
+    /// Closes the inline forms with nothing in them.
+    pub(super) fn drop_empty_forms(&mut self) {
+        for s in self.servers.values_mut() {
+            if !s.databases.form_has_content() {
+                s.databases.drop_form();
+            }
+            if !s.access.form_has_content() {
+                s.access.drop_form();
+            }
+        }
+    }
+
+    pub(super) fn drop_forms(&mut self) {
+        for s in self.servers.values_mut() {
+            s.databases.drop_form();
+            s.access.drop_form();
+        }
+    }
+
     pub(super) fn view(&self) -> Option<AdminView> {
         if self.servers.is_empty() {
             return None;
