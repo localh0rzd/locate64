@@ -47,6 +47,9 @@ pub struct ThumbnailsBlock {
     pub network_conflict: String,
     /// The per-mount limits as (mount, "N MB").
     pub mounts: Vec<(String, String)>,
+    /// What the "add a per-mount limit" fields show.
+    pub new_mount: String,
+    pub new_limit: String,
     /// Why the last per-mount edit was refused.
     pub error: String,
 }
@@ -97,6 +100,8 @@ pub fn block(view: &ViewState) -> PrefsBlock {
                 .iter()
                 .map(|m| (m.mount.clone(), format!("{} MB", m.limit_mb)))
                 .collect(),
+            new_mount: t.new_mount.clone(),
+            new_limit: t.new_limit.clone(),
             error: text(&t.mount_error),
         }),
     }

@@ -21,7 +21,7 @@
 | Web `QueryBar.svelte`, `input[type=search]` | The browser's clear button beside our "×" | Fixed: hidden in `app.css`; Edge's `::-ms-clear` / `::-ms-reveal` too (Edge itself not checked) |
 | History limit (both UIs), network limit (desktop) | Leaving the field dropped an invalid text and its error line; the buttons below moved | Fixed: text and error stay; on closing a valid text is committed, the rest goes |
 | Web Remap rules, error line | Came or went on leaving a box, above the import button | Fixed: its room is always kept |
-| Web Public URL | Saved on leaving the field, answer lines came later | Fixed: "Set" or Return, "Saving…", room kept |
+| Web Public URL | Saved on leaving the field, answer lines came later | Fixed: "Set" or Return, "Saving…", room kept. Since settings-save/03 leaving the field commits again, without "Set": the status line keeps its room, so the commit and its answer move nothing |
 | Desktop chip value editor | Cancelled on focus loss: chips moved, text lost | Fixed: ends with Return, Escape or a click on a chip; survives renders |
 | Desktop Autocomplete list | Came back with the focus; Tab completed from it unseen | Fixed: dismissal held in the core until an edit or a caret the User moves |
 | Desktop Transform note | Could wrap and move the rows below | Fixed: one line, elided, with tooltip |

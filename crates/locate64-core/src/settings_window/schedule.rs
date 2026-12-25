@@ -4,14 +4,22 @@
 //! [`SettingsWindowCommand`]s and renders the answers. The schedule is not
 //! part of the config document, so it acts at once.
 //!
-//! Which control sends what: the schedule controls (mode, time, interval and
-//! their "Set" button) send `ScheduleSetRequested` with `Daily` or
-//! `EveryHours`; the "Remove the timer" button and the "off" mode both send
-//! `ScheduleSetRequested { request: Off }`, enabled by
+//! Which control sends what: the time or hour field sends
+//! `ScheduleTextEdited` on every keystroke and `ScheduleSetRequested` with
+//! `Daily` or `EveryHours` when it is committed (Return or focus lost); the
+//! mode chooser sends `ScheduleModeChosen`, which alone sets nothing; "Remove
+//! the timer" sends `ScheduleSetRequested { request: Off }`, enabled by
 //! [`ScheduleView::remove_enabled`]; opening the section sends
 //! `ScheduleStatusRequested`.
+//!
+//! A commit acts only on text typed since it was last committed, so leaving
+//! the field unchanged does nothing; for Return the host sends
+//! `ScheduleTextEdited` first, so that it acts whatever was there before. The
+//! footer's Save also retries what failed. A commit while the host is busy is
+//! sent after its answer.
 
 use super::SettingsWindowCommand;
+use super::field_commit::{Answered, FieldCommit};
 use crate::message::{Message, MessageArg};
 
 /// A schedule the OS timer can run Updates on. The one type of the CLI and
@@ -170,10 +178,11 @@ pub struct ScheduleView {
     pub busy: bool,
     /// What is wrong with the typed schedule, or why a command failed.
     pub error: Option<Message>,
-    /// Whether a schedule can be set now.
-    pub set_enabled: bool,
-    /// Whether "Remove the timer" (`Off`) can be used now: not while busy
-    /// and not when the timer is known to be missing.
+    /// The mode and text that are typed or on their way: the field shows them
+    /// instead of the installed schedule.
+    pub typed: Option<ScheduleRequest>,
+    /// Whether "Remove the timer" (`Off`) can be used now: not when the timer
+    /// is known to be missing.
     pub remove_enabled: bool,
 }
 
@@ -192,6 +201,47 @@ pub(super) struct ScheduleSection {
     state: ScheduleState,
     pending: Pending,
     error: Option<Message>,
+    field: FieldCommit<ScheduleRequest>,
+    /// The installed schedule, `Some(None)` for none; `None` when not known.
+    installed: Option<Option<ScheduleSetting>>,
+}
+
+/// The schedule `request` asks for, `None` for no timer, or what is wrong.
+fn setting_of(request: &ScheduleRequest) -> Result<Option<ScheduleSetting>, Message> {
+    match request {
+        ScheduleRequest::Off => Ok(None),
+        ScheduleRequest::Daily { time } => parse_daily(time)
+            .map(Some)
+            .map_err(|_| Message::plain("settings-schedule-error-invalid-time")),
+        ScheduleRequest::EveryHours { hours } => {
+            let hours = hours.trim();
+            let hours = hours.strip_suffix(['h', 'H']).unwrap_or(hours);
+            parse_every(&format!("{hours}h"))
+                .map(Some)
+                .map_err(|e| match e {
+                    ScheduleParseError::NotADivisorOf24 => Message {
+                        id: "settings-schedule-error-interval-not-divisor",
+                        args: vec![(
+                            "allowed",
+                            MessageArg::List(
+                                EVERY_HOURS_CHOICES.iter().map(u32::to_string).collect(),
+                            ),
+                        )],
+                    },
+                    ScheduleParseError::BadFormat => {
+                        Message::plain("settings-schedule-error-invalid-interval")
+                    }
+                })
+        }
+    }
+}
+
+fn blank(request: &ScheduleRequest) -> bool {
+    match request {
+        ScheduleRequest::Off => false,
+        ScheduleRequest::Daily { time } => time.trim().is_empty(),
+        ScheduleRequest::EveryHours { hours } => hours.trim().is_empty(),
+    }
 }
 
 impl ScheduleSection {
@@ -201,6 +251,8 @@ impl ScheduleSection {
             state: ScheduleState::Unknown,
             pending: Pending::Nothing,
             error: None,
+            field: FieldCommit::default(),
+            installed: None,
         }
     }
 
@@ -208,18 +260,139 @@ impl ScheduleSection {
         self.pending != Pending::Nothing
     }
 
-    /// The user asked to set or remove the schedule.
+    /// Whether `request` differs from what the timer has, or is about to have.
+    fn differs(&self, request: &ScheduleRequest) -> bool {
+        let target = match self.field.on_the_way() {
+            Some(r) => setting_of(r).ok(),
+            None => self.installed,
+        };
+        // an emptied field with no timer asks for what there is
+        if blank(request) && target == Some(None) {
+            return false;
+        }
+        match setting_of(request) {
+            Ok(s) => target != Some(s),
+            Err(_) => true,
+        }
+    }
+
+    /// The field holds text that is not set.
+    pub(super) fn is_pending(&self) -> bool {
+        self.field.typed().is_some_and(|r| self.differs(r))
+    }
+
+    /// A change of the timer is under way or waiting to be.
+    pub(super) fn changing(&self) -> bool {
+        self.field.on_the_way().is_some()
+    }
+
+    /// A change is committed and not yet asked of the host.
+    pub(super) fn has_queued(&self) -> bool {
+        self.field.queued().is_some()
+    }
+
+    pub(super) fn drop_queued(&mut self) {
+        self.field.take_queued();
+    }
+
+    /// The field was typed in.
+    pub(super) fn edited(&mut self, request: ScheduleRequest) {
+        if self.backend && request != ScheduleRequest::Off {
+            self.field.edit(request);
+        }
+    }
+
+    /// The mode was chosen: typed text now means that mode, and what was said
+    /// about the old one goes.
+    pub(super) fn mode_chosen(&mut self, request: ScheduleRequest) {
+        self.error = None;
+        if self.field.typed().is_some_and(|t| *t != request) {
+            self.field.edit(request);
+        }
+    }
+
+    /// The field was committed, or (`Off`) the timer is to be removed.
     pub(super) fn set(&mut self, request: ScheduleRequest) -> Option<SettingsWindowCommand> {
-        if !self.backend {
+        if !self.backend || (request != ScheduleRequest::Off && !self.field.needs_commit(&request))
+        {
             return None;
         }
-        self.set_checked(request)
+        self.commit(request)
+    }
+
+    /// The footer's Save: commits the typed text, again if it failed.
+    pub(super) fn save(&mut self) -> Option<SettingsWindowCommand> {
+        let request = self.field.typed()?.clone();
+        self.commit(request)
+    }
+
+    /// Drops the typed text.
+    pub(super) fn discard(&mut self) {
+        self.field.drop_typed();
+        self.error = None;
+    }
+
+    fn commit(&mut self, request: ScheduleRequest) -> Option<SettingsWindowCommand> {
+        if request == ScheduleRequest::Off {
+            if self.installed == Some(None) && !self.changing() {
+                return None;
+            }
+        } else if !self.differs(&request) {
+            self.discard();
+            return None;
+        }
+        if let Err(error) = setting_of(&request) {
+            self.error = Some(error);
+            self.field.refuse(request);
+            return None;
+        }
+        self.field.drop_typed();
+        self.error = None;
+        if self.busy() {
+            self.field.queue(request);
+            None
+        } else {
+            self.send(request)
+        }
+    }
+
+    /// Asks the host for a valid request.
+    fn send(&mut self, request: ScheduleRequest) -> Option<SettingsWindowCommand> {
+        let command = match setting_of(&request).ok()? {
+            Some(schedule) => SettingsWindowCommand::InstallSchedule { schedule },
+            None => SettingsWindowCommand::RemoveSchedule,
+        };
+        self.error = None;
+        self.pending = Pending::Change;
+        self.field.start(request);
+        Some(command)
+    }
+
+    /// Sends what was queued, unless the timer has it by now.
+    fn send_queued(&mut self) -> Option<SettingsWindowCommand> {
+        let request = self.field.take_queued()?;
+        if !self.differs(&request) {
+            return None;
+        }
+        self.send(request)
+    }
+
+    /// Whether the typed text was committed and is not a schedule: its error
+    /// stays.
+    fn typed_is_refused(&self) -> bool {
+        self.field
+            .typed()
+            .is_some_and(|r| !self.field.needs_commit(r) && setting_of(r).is_err())
     }
 
     /// The section opened: ask the host for the timer's status.
     pub(super) fn request_status(&mut self) -> Option<SettingsWindowCommand> {
         if !self.backend || self.busy() {
             return None;
+        }
+        self.state = ScheduleState::Checking;
+        if !self.typed_is_refused() {
+            self.error = None;
         }
         Some(self.query())
     }
@@ -228,104 +401,92 @@ impl ScheduleSection {
     pub(super) fn status_reported(
         &mut self,
         result: Result<Option<ScheduleStatus>, ScheduleFailure>,
-    ) {
+    ) -> Option<SettingsWindowCommand> {
         // only the answer to our own query counts
         if !self.backend || self.pending != Pending::Query {
-            return;
+            return None;
         }
         self.pending = Pending::Nothing;
+        let refused = self.typed_is_refused();
         match result {
-            Ok(None) => {
-                self.state = ScheduleState::NotInstalled;
-                self.error = None;
-            }
-            Ok(Some(status)) => {
-                self.state = ScheduleState::Installed(status);
-                self.error = None;
+            Ok(status) => {
+                self.installed = match &status {
+                    None => Some(None),
+                    Some(s) => s.schedule.map(Some),
+                };
+                self.state = match status {
+                    None => ScheduleState::NotInstalled,
+                    Some(status) => ScheduleState::Installed(status),
+                };
+                if let Some(installed) = self.installed {
+                    self.field
+                        .settle(|typed| setting_of(typed) == Ok(installed));
+                }
+                if !refused {
+                    self.error = None;
+                }
             }
             Err(f) => {
+                self.installed = None;
                 self.state = ScheduleState::Unknown;
-                self.error = Some(failure_message(&f));
+                if !refused {
+                    self.error = Some(failure_message(&f));
+                }
             }
         }
+        self.send_queued()
     }
 
-    /// The host answered an install or remove.
+    /// The host answered an install or remove; the flag says that it failed
+    /// and nothing replaces what failed.
     pub(super) fn changed(
         &mut self,
         result: Result<(), ScheduleFailure>,
-    ) -> Option<SettingsWindowCommand> {
+    ) -> (Option<SettingsWindowCommand>, bool) {
         if !self.backend || self.pending != Pending::Change {
-            return None;
+            return (None, false);
         }
+        let Some(sent) = self.field.sent().cloned() else {
+            return (None, false);
+        };
+        let Some(answered) = self.field.answered(result.is_ok()) else {
+            return (None, false);
+        };
+        self.pending = Pending::Nothing;
+        if result.is_ok() {
+            self.installed = setting_of(&sent).ok();
+        }
+        // a later commit replaces this change, also when the timer has it
+        let replaced = matches!(answered, Answered::Next(_));
+        let next = match answered {
+            Answered::Next(request) if self.differs(&request) => self.send(request),
+            _ => None,
+        };
         match result {
-            // stay busy until the fresh status is in
-            Ok(()) => Some(self.query()),
+            // stay busy until the fresh status is in; the last one stays shown
+            Ok(()) => (next.or_else(|| Some(self.query())), false),
             Err(f) => {
-                self.pending = Pending::Nothing;
-                self.error = Some(failure_message(&f));
-                None
+                let failed = !replaced;
+                if failed {
+                    if sent != ScheduleRequest::Off {
+                        self.field.restore(sent);
+                    }
+                    // that of a text that is not a schedule says more
+                    if !self.typed_is_refused() {
+                        self.error = Some(failure_message(&f));
+                    }
+                }
+                (next, failed)
             }
         }
     }
 
     fn query(&mut self) -> SettingsWindowCommand {
         self.pending = Pending::Query;
-        self.state = ScheduleState::Checking;
-        self.error = None;
         SettingsWindowCommand::QuerySchedule
     }
 
-    fn set_checked(&mut self, request: ScheduleRequest) -> Option<SettingsWindowCommand> {
-        if self.busy() {
-            return None;
-        }
-        let command = match request {
-            ScheduleRequest::Off => {
-                if self.state == ScheduleState::NotInstalled {
-                    return None;
-                }
-                SettingsWindowCommand::RemoveSchedule
-            }
-            ScheduleRequest::Daily { time } => match parse_daily(&time) {
-                Ok(schedule) => SettingsWindowCommand::InstallSchedule { schedule },
-                Err(_) => {
-                    self.error = Some(Message::plain("settings-schedule-error-invalid-time"));
-                    return None;
-                }
-            },
-            ScheduleRequest::EveryHours { hours } => {
-                let hours = hours.trim();
-                let hours = hours.strip_suffix(['h', 'H']).unwrap_or(hours);
-                match parse_every(&format!("{hours}h")) {
-                    Ok(schedule) => SettingsWindowCommand::InstallSchedule { schedule },
-                    Err(ScheduleParseError::NotADivisorOf24) => {
-                        self.error = Some(Message {
-                            id: "settings-schedule-error-interval-not-divisor",
-                            args: vec![(
-                                "allowed",
-                                MessageArg::List(
-                                    EVERY_HOURS_CHOICES.iter().map(u32::to_string).collect(),
-                                ),
-                            )],
-                        });
-                        return None;
-                    }
-                    Err(ScheduleParseError::BadFormat) => {
-                        self.error =
-                            Some(Message::plain("settings-schedule-error-invalid-interval"));
-                        return None;
-                    }
-                }
-            }
-        };
-        self.error = None;
-        self.pending = Pending::Change;
-        Some(command)
-    }
-
     pub(super) fn view(&self) -> ScheduleView {
-        let idle = self.backend && !self.busy();
         ScheduleView {
             available: self.backend,
             unavailable_reason: (!self.backend)
@@ -333,8 +494,12 @@ impl ScheduleSection {
             state: self.state.clone(),
             busy: self.busy(),
             error: self.error.clone(),
-            set_enabled: idle,
-            remove_enabled: idle && self.state != ScheduleState::NotInstalled,
+            typed: self
+                .field
+                .shown()
+                .filter(|r| **r != ScheduleRequest::Off)
+                .cloned(),
+            remove_enabled: self.backend && self.installed != Some(None),
         }
     }
 }

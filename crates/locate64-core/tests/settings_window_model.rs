@@ -14,10 +14,11 @@
 
 use crate::common;
 use locate64_core::settings_window::{
-    AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminOutcome, CloseAnswer,
-    ExcludePreset, FieldId, FooterButton, PickTarget, Platform, RootRowId, Secret,
-    ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
+    CloseAnswer, ExcludePreset, FieldId, FooterButton, PickTarget, Platform, RootRowId,
+    ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret, ServerDatabaseForm,
+    ServerDatabaseSpec, ServerRootSpec, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, Theme,
 };
 use locate64_core::{Config, TransformPreset};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -107,6 +108,8 @@ struct Model {
     queue: VecDeque<(u64, String, String, bool)>,
     /// Admin calls not answered yet.
     calls: VecDeque<AdminCall>,
+    /// Commands to the OS timer not answered yet; `true` for a status query.
+    timer: VecDeque<bool>,
     /// Executed writes whose answer has not come.
     answers: VecDeque<(u64, Answer)>,
     /// The theme the user chose last, and the global patterns they added.
@@ -201,6 +204,9 @@ impl Model {
         let platform = Platform {
             // for the inline forms of a Server's admin sections
             admin_servers: vec![SERVER.into()],
+            // for the fields that commit like every other
+            schedule_backend: true,
+            native_thumbnails: true,
             ..Platform::default()
         };
         let w = SettingsWindow::new(&text, platform).unwrap();
@@ -213,6 +219,7 @@ impl Model {
             acked: None,
             queue: VecDeque::new(),
             calls: VecDeque::new(),
+            timer: VecDeque::new(),
             answers: VecDeque::new(),
             theme: None,
             global_added: BTreeSet::new(),
@@ -344,7 +351,10 @@ impl Model {
         let v = self.w.view();
         if v.footer.saving.is_some() {
             assert!(
-                !self.queue.is_empty() || !self.answers.is_empty() || !self.calls.is_empty(),
+                !self.queue.is_empty()
+                    || !self.answers.is_empty()
+                    || !self.calls.is_empty()
+                    || !self.timer.is_empty(),
                 "the window waits for nothing"
             );
         }
@@ -394,6 +404,8 @@ impl Model {
         for c in self.w.drain_commands() {
             match c {
                 Cmd::AdminRequest { action, .. } => self.calls.push_back(action.call()),
+                Cmd::InstallSchedule { .. } | Cmd::RemoveSchedule => self.timer.push_back(false),
+                Cmd::QuerySchedule => self.timer.push_back(true),
                 Cmd::WriteConfig { id, text, base } => {
                     let ok = self.rng.chance(85);
                     self.steps.push(format!(
@@ -658,7 +670,7 @@ impl Model {
         self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(43);
+        let pick = self.rng.below(46);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -1106,8 +1118,14 @@ impl Model {
             }
             42 => {
                 if let Some(call) = self.calls.pop_front() {
-                    let result = match self.rng.below(2) {
-                        0 => Ok(AdminOutcome::Done),
+                    let result = match (&call, self.rng.below(3)) {
+                        (AdminCall::PublicUrl(_), 2) => Err(AdminFailure::PublicUrlScheme),
+                        (AdminCall::PublicUrl(_), 1) => Ok(AdminOutcome::PublicUrl {
+                            url: Some("https://a.test".into()),
+                            locked: false,
+                            warning_http: false,
+                        }),
+                        (_, 0) => Ok(AdminOutcome::Done),
                         _ => Ok(AdminOutcome::Rejected(vec![])),
                     };
                     self.send(Ev::AdminResponded {
@@ -1115,6 +1133,80 @@ impl Model {
                         call,
                         result,
                     });
+                }
+            }
+            43 => {
+                // the schedule's field: typed, committed, its mode, removal
+                let text = ["", "03:00", "04:30", "6", "5", "x"][self.rng.below(6)];
+                let request = if self.rng.chance(50) {
+                    ScheduleRequest::Daily { time: text.into() }
+                } else {
+                    ScheduleRequest::EveryHours { hours: text.into() }
+                };
+                match self.rng.below(7) {
+                    0 | 1 => self.send(Ev::ScheduleTextEdited { request }),
+                    2 => self.send(Ev::ScheduleModeChosen { request }),
+                    3 | 4 => self.send(Ev::ScheduleSetRequested { request }),
+                    5 => self.send(Ev::ScheduleSetRequested {
+                        request: ScheduleRequest::Off,
+                    }),
+                    _ => self.send(Ev::ScheduleStatusRequested),
+                }
+            }
+            44 => {
+                if let Some(query) = self.timer.pop_front() {
+                    let ok = self.rng.chance(70);
+                    let failure = || ScheduleFailure {
+                        problem: "no".into(),
+                    };
+                    let found = self.rng.chance(50);
+                    self.send(if query {
+                        Ev::ScheduleStatusReported {
+                            result: match (ok, found) {
+                                (true, false) => Ok(None),
+                                (true, true) => Ok(Some(ScheduleStatus {
+                                    schedule: Some(ScheduleSetting::Daily { hour: 3, minute: 0 }),
+                                    timer: None,
+                                    last_run: None,
+                                    next_run: None,
+                                    last_result: None,
+                                })),
+                                (false, _) => Err(failure()),
+                            },
+                        }
+                    } else {
+                        Ev::ScheduleChanged {
+                            result: if ok { Ok(()) } else { Err(failure()) },
+                        }
+                    });
+                }
+            }
+            45 => {
+                let server = SERVER.to_string();
+                let url = ["", "https://a.test", "https://b.test", "x"][self.rng.below(4)];
+                let mount = ["", "/mnt/a", "/mnt/b"][self.rng.below(3)];
+                let limit = ["", "8", "0"][self.rng.below(3)];
+                match self.rng.below(6) {
+                    0 => self.send(Ev::AdminPublicUrlEdited {
+                        server,
+                        url: url.into(),
+                    }),
+                    1 => self.send(Ev::AdminPublicUrlSet {
+                        server,
+                        url: url.into(),
+                    }),
+                    2 => self.send(Ev::AdminPublicUrlRequested { server }),
+                    3 => self.send(Ev::ThumbnailMountLimitEdited {
+                        mount: mount.into(),
+                        limit: limit.into(),
+                    }),
+                    4 => self.send(Ev::ThumbnailMountLimitSet {
+                        mount: mount.into(),
+                        limit: limit.into(),
+                    }),
+                    _ => self.send(Ev::ThumbnailMountLimitRemoved {
+                        mount: mount.into(),
+                    }),
                 }
             }
             36 => self.send(Ev::FooterPressed),

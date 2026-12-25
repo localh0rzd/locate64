@@ -220,8 +220,6 @@ pub struct ScheduleBlock {
     pub status: String,
     /// The last refusal or failure.
     pub error: String,
-    /// "Set" is usable.
-    pub set_enabled: bool,
     /// "Remove the timer" is usable.
     pub remove_enabled: bool,
 }
@@ -260,7 +258,6 @@ pub fn block(view: &ViewState) -> ScheduleBlock {
         controls: s.available,
         status,
         error: s.error.as_ref().map(message_text).unwrap_or_default(),
-        set_enabled: s.set_enabled,
         remove_enabled: s.remove_enabled,
     }
 }
@@ -282,4 +279,33 @@ pub fn prefill(status: &ScheduleStatus) -> Option<(ScheduleMode, String)> {
         }
         ScheduleSetting::EveryHours(n) => (ScheduleMode::EveryHours, n.to_string()),
     })
+}
+
+/// What to put into the controls now, if anything: the text that is typed or
+/// on its way, else the installed schedule, once per status (`prefilled`) so
+/// that a mode chosen since is not put back.
+pub fn fields(
+    view: &ViewState,
+    prefilled: &mut Option<ScheduleStatus>,
+) -> Option<(ScheduleMode, String)> {
+    if let Some(typed) = &view.schedule.typed {
+        *prefilled = None;
+        return match typed {
+            ScheduleRequest::Daily { time } => Some((ScheduleMode::Daily, time.clone())),
+            ScheduleRequest::EveryHours { hours } => {
+                Some((ScheduleMode::EveryHours, hours.clone()))
+            }
+            ScheduleRequest::Off => None,
+        };
+    }
+    match &view.schedule.state {
+        // while busy the status shown may be about to be replaced
+        ScheduleState::Installed(status)
+            if !view.schedule.busy && prefilled.as_ref() != Some(status) =>
+        {
+            *prefilled = Some(status.clone());
+            prefill(status)
+        }
+        _ => None,
+    }
 }

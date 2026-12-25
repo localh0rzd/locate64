@@ -235,7 +235,9 @@ component SyncedEdit inherits LineEdit {
     callback text-changed(string);
     // The user is done with the text: Return, or the focus moved elsewhere.
     callback committed();
-    accepted => { self.committed(); }
+    // Return, told before `committed`: for a field whose Return acts on text already there.
+    callback returned();
+    accepted => { self.returned(); self.committed(); }
     changed has-focus => { if !self.has-focus { self.committed(); } }
     init => { self.text = self.value; if self.take-focus { self.focus(); } }
     // Never rewrite what is already there: that would reset the cursor of the field being typed in.
@@ -687,31 +689,46 @@ component GlobalToolsView inherits VerticalLayout {
     if root.error != "" : Text { text: root.error; color: Pal.error; wrap: word-wrap; }
 }
 
-// The Server's Public URL: a field, "Set", the hint and what is wrong or notable.
+// The Server's Public URL: a field, the hint and what is wrong or notable.
 component PublicUrlView inherits VerticalLayout {
     in property <string> value;
     in property <string> hint;
     in property <string> reason;
     in property <string> error;
     in property <bool> editable: true;
+    in property <bool> saving;
+    callback edited(string);
+    // Return, or the focus left the field.
     callback accepted(string);
     spacing: Spacing.xs;
     SectionHeader { text: "Public URL"; }
     SettingsRow {
         title: "Address of this Server";
-        description: root.hint;
-        field := SyncedEdit {
+        SyncedEdit {
             placeholder-text: "https://example.com/files";
             enabled: root.editable;
             value: root.value;
             min-width: 0px;
             horizontal-stretch: 1;
-            accepted => { root.accepted(self.text); }
+            edited(t) => { root.edited(t); }
+            returned => { root.edited(self.text); }
+            committed => { root.accepted(self.text); }
         }
-        Button { text: "Set"; enabled: root.editable; clicked => { root.accepted(field.text); } }
     }
-    if root.reason != "" : Text { text: root.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-    if root.error != "" : Text { text: root.error; font-size: Type.caption; color: Pal.error; wrap: word-wrap; }
+    // not the row's description: a row does not grow for a text that wraps
+    Text { text: root.hint; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+    // One line that is there before there is anything to say: what a commit answers moves nothing.
+    status := Text {
+        text: root.error != "" ? root.error : root.reason;
+        font-size: Type.caption;
+        color: root.error != "" ? Pal.error : root.saving ? Pal.muted : Pal.warn;
+        overflow: elide;
+        wrap: no-wrap;
+        min-width: 0px;
+        min-height: Type.caption * 1.4;
+        max-height: Type.caption * 1.4;
+        if status.text != "" : Tooltip { text: @markdown("\{status.text}"); }
+    }
 }
 
 export struct MountLimitData {
@@ -1685,7 +1702,6 @@ export component SettingsWindow inherits Window {
     in property <bool> schedule-controls;
     in property <string> schedule-status;
     in property <string> schedule-error;
-    in property <bool> schedule-set-enabled;
     in property <bool> schedule-remove-enabled;
     in property <int> schedule-mode-value;
     in property <string> schedule-text-value;
@@ -1703,6 +1719,8 @@ export component SettingsWindow inherits Window {
     in property <string> network-error;
     in property <string> network-conflict;
     in property <string> mount-error;
+    in property <string> mount-new;
+    in property <string> mount-new-limit;
     in property <[MountLimitData]> mounts;
 
     callback line-edited(int, string);
@@ -1737,6 +1755,7 @@ export component SettingsWindow inherits Window {
     callback slow-link-toggled(bool);
     callback network-limit-edited(string);
     callback network-limit-committed();
+    callback mount-edited(string, string);
     callback mount-set(string, string);
     callback mount-removed(string);
     callback remove-database(int);
@@ -1764,6 +1783,8 @@ export component SettingsWindow inherits Window {
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
+    callback schedule-edited(int, string);
+    callback schedule-mode-chosen(int, string);
     callback schedule-set(int, string);
     callback schedule-remove();
     callback open-config();
@@ -2089,30 +2110,24 @@ export component SettingsWindow inherits Window {
                     spacing: Spacing.s;
                     SettingsRow {
                         title: "Repeat";
-                        description: root.schedule-status;
                         schedule-mode := SyncedCombo {
                             horizontal-stretch: 1;
                             model: ["Every day at (HH:MM)", "Every N hours"];
                             value: root.schedule-mode-value;
-                            enabled: root.schedule-set-enabled;
+                            selected(_) => { root.schedule-mode-chosen(self.current-index, schedule-text.text); }
                         }
                     }
                     SettingsRow {
                         title: schedule-mode.current-index == 0 ? "Time of day" : "Hours between Updates";
                         schedule-text := SyncedEdit {
                             value: root.schedule-text-value;
-                            enabled: root.schedule-set-enabled;
                             placeholder-text: schedule-mode.current-index == 0 ? "03:00" : "6";
-                            // Shares the control column with Set and the More button.
+                            // Shares the control column with the More button.
                             min-width: 0px;
                             horizontal-stretch: 1;
-                            accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
-                        }
-                        RowButton {
-                            text: "Set";
-                            enabled: root.schedule-set-enabled;
-                            primary: true;
-                            clicked => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                            edited(t) => { root.schedule-edited(schedule-mode.current-index, t); }
+                            returned => { root.schedule-edited(schedule-mode.current-index, self.text); }
+                            committed => { root.schedule-set(schedule-mode.current-index, self.text); }
                         }
                         MoreSlot {
                             MoreButton {
@@ -2129,7 +2144,20 @@ export component SettingsWindow inherits Window {
                             }
                         }
                     }
-                    if root.schedule-error != "" : Text { text: root.schedule-error; color: Pal.error; wrap: word-wrap; }
+                    // there before there is an error, as under the Database fields
+                    Text {
+                        text: root.schedule-error;
+                        color: Pal.error;
+                        overflow: elide;
+                        wrap: no-wrap;
+                        min-width: 0px;
+                        min-height: Type.body * 1.4;
+                        max-height: Type.body * 1.4;
+                        if root.schedule-error != "" : Tooltip { text: @markdown("\{root.schedule-error}"); }
+                    }
+                    // Below the controls, not a row's description: a row does not grow for several
+                    // lines, and a status that grows after a commit then moves no control.
+                    if root.schedule-status != "" : Text { text: root.schedule-status; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                 }
             }
 
@@ -2693,6 +2721,8 @@ export component SettingsWindow inherits Window {
                         reason: line.reason;
                         error: line.error;
                         editable: line.enabled;
+                        saving: line.busy;
+                        edited(t) => { root.admin-edited(i, t); }
                         accepted(t) => { root.admin-press(i, AdminAct.add, t); }
                     }
                     // the first Update history of a Server's page heads the rest
@@ -3000,20 +3030,30 @@ export component SettingsWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: Spacing.s;
-                        mount-field := LineEdit { placeholder-text: "mount path, e.g. /mnt/nas"; horizontal-stretch: 1; }
-                        // The size and its button take the control column, lined up with the rows above.
+                        // One entry in two fields: Return commits it, or the focus leaving both.
+                        mount-field := SyncedEdit {
+                            placeholder-text: "mount path, e.g. /mnt/nas";
+                            horizontal-stretch: 1;
+                            value: root.mount-new;
+                            edited(t) => { root.mount-edited(t, mount-limit-field.text); }
+                            accepted => { root.mount-set(self.text, mount-limit-field.text); }
+                            changed has-focus => {
+                                if !self.has-focus && !mount-limit-field.has-focus { root.mount-set(self.text, mount-limit-field.text); }
+                            }
+                        }
+                        // The size takes the control column, lined up with the rows above.
                         HorizontalLayout {
-                            spacing: Spacing.s;
                             horizontal-stretch: 0;
                             min-width: RowControl.width;
                             max-width: RowControl.width;
-                            mount-limit-field := LineEdit { placeholder-text: "MB"; horizontal-stretch: 1; }
-                            RowButton {
-                                text: "Set limit";
-                                clicked => {
-                                    root.mount-set(mount-field.text, mount-limit-field.text);
-                                    // the window has already re-rendered: no error means the limit was taken
-                                    if (root.mount-error == "") { mount-field.text = ""; mount-limit-field.text = ""; }
+                            mount-limit-field := SyncedEdit {
+                                placeholder-text: "MB";
+                                horizontal-stretch: 1;
+                                value: root.mount-new-limit;
+                                edited(t) => { root.mount-edited(mount-field.text, t); }
+                                accepted => { root.mount-set(mount-field.text, self.text); }
+                                changed has-focus => {
+                                    if !self.has-focus && !mount-field.has-focus { root.mount-set(mount-field.text, self.text); }
                                 }
                             }
                         }

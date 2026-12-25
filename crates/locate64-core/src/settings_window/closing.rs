@@ -7,7 +7,8 @@
 
 use super::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, DatabaseDraft, DatabaseRowId, FieldId,
-    RemapChange, RootRowId, SettingsWindow, SettingsWindowCommand, SettingsWindowEvent,
+    PublicUrlAction, RemapChange, RootRowId, SettingsWindow, SettingsWindowCommand,
+    SettingsWindowEvent,
 };
 use crate::message::{Message, MessageArg};
 
@@ -97,6 +98,11 @@ enum PendingWork {
     Database(DatabaseRowId),
     HistoryLimit,
     NetworkLimit,
+    /// The "add a per-mount limit" fields.
+    MountLimit,
+    /// The schedule's text.
+    Schedule,
+    PublicUrl(String),
     GlobalExclusion,
     /// Text in a Root's "add exclusion" field.
     RootExclusion(RootRowId),
@@ -124,6 +130,12 @@ impl SettingsWindow {
                 pending.push(work);
             }
         }
+        if self.preferences.mount_limit_pending() {
+            pending.push(PendingWork::MountLimit);
+        }
+        if self.schedule.is_pending() {
+            pending.push(PendingWork::Schedule);
+        }
         if !self.global_add_text.trim().is_empty() {
             pending.push(PendingWork::GlobalExclusion);
         }
@@ -139,6 +151,7 @@ impl SettingsWindow {
                 })
                 .map(|r| PendingWork::RootExclusion(r.id)),
         );
+        pending.extend(self.admin.pending_public_urls().map(PendingWork::PublicUrl));
         pending.extend(
             self.admin
                 .pending_exclusions()
@@ -187,6 +200,9 @@ impl SettingsWindow {
             }
             PendingWork::HistoryLimit => Message::plain("settings-pending-history-limit"),
             PendingWork::NetworkLimit => Message::plain("settings-pending-network-limit"),
+            PendingWork::MountLimit => Message::plain("settings-pending-mount-limit"),
+            PendingWork::Schedule => Message::plain("settings-pending-schedule"),
+            PendingWork::PublicUrl(server) => with("settings-pending-public-url", "server", server),
             PendingWork::GlobalExclusion => Message::plain("settings-pending-global-exclusion"),
             PendingWork::ServerGlobalExclusion(server) => {
                 with("settings-pending-server-global-exclusion", "server", server)
@@ -244,8 +260,17 @@ impl SettingsWindow {
     /// that answer.
     pub(super) fn close_requested(&mut self) {
         let waiting = self.closing.take().is_some();
+        let mut pending = self.pending();
+        // a commit still queued is lost when the window goes now
+        self.asked_queued = waiting;
+        if waiting {
+            if self.schedule.has_queued() {
+                pending.push(PendingWork::Schedule);
+            }
+            pending.extend(self.admin.queued_public_urls().map(PendingWork::PublicUrl));
+        }
         let mut lines: Vec<Message> = Vec::new();
-        for work in self.pending() {
+        for work in pending {
             let line = self.pending_line(&work);
             if !lines.contains(&line) {
                 lines.push(line);
@@ -280,6 +305,10 @@ impl SettingsWindow {
         match answer {
             CloseAnswer::Save => self.save_and_close(),
             CloseAnswer::Discard => {
+                if std::mem::take(&mut self.asked_queued) {
+                    self.schedule.drop_queued();
+                    self.admin.drop_queued_public_urls();
+                }
                 self.discard_pending();
                 self.closing = Some(Closing::default());
                 self.finish_close();
@@ -295,8 +324,12 @@ impl SettingsWindow {
         self.closing = Some(Closing::default());
         let mut pending = self.pending();
         // the limits first: whatever writes the document then has them
-        pending
-            .sort_by_key(|w| !matches!(w, PendingWork::HistoryLimit | PendingWork::NetworkLimit));
+        pending.sort_by_key(|w| {
+            !matches!(
+                w,
+                PendingWork::HistoryLimit | PendingWork::NetworkLimit | PendingWork::MountLimit
+            )
+        });
         for work in pending {
             self.save_work(work);
         }
@@ -324,6 +357,15 @@ impl SettingsWindow {
             }
             PendingWork::HistoryLimit => self.commit_typed_limit(FieldId::HistoryLimit),
             PendingWork::NetworkLimit => self.commit_typed_limit(FieldId::NetworkLimit),
+            // into the document `save` writes
+            PendingWork::MountLimit => {
+                self.preferences.save_mount_limit(&mut self.applied);
+            }
+            PendingWork::Schedule => self.commands.extend(self.schedule.save()),
+            PendingWork::PublicUrl(server) => {
+                let action = self.admin.public_url_save(&server);
+                self.admin_call(&server, action);
+            }
             PendingWork::GlobalExclusion => {
                 let pattern = self.global_add_text.clone();
                 self.handle(SettingsWindowEvent::GlobalExcludeAdded { pattern });
@@ -447,6 +489,28 @@ impl SettingsWindow {
         }
     }
 
+    /// A write the close waits for did not work: the window stays open.
+    pub(super) fn close_failed(&mut self) {
+        if let Some(closing) = &mut self.closing {
+            closing.failed = true;
+        }
+    }
+
+    /// The calls open to the Server get no answer: a close waiting for one of
+    /// them is over, and the window stays.
+    pub(super) fn close_calls_lost(&mut self, server: &str) {
+        if let Some(closing) = &mut self.closing {
+            let before = closing.awaiting.len();
+            closing.awaiting.retain(|awaited| match awaited {
+                Awaited::Admin { server: s, .. } | Awaited::ExclusionAhead { server: s, .. } => {
+                    s != server
+                }
+            });
+            closing.failed |= closing.awaiting.len() != before;
+        }
+        self.finish_close();
+    }
+
     /// Takes the answer of a call the close waits for.
     pub(super) fn close_answered(
         &mut self,
@@ -457,6 +521,13 @@ impl SettingsWindow {
         let Some(closing) = &mut self.closing else {
             return;
         };
+        // not in `awaiting`: `finish_close` waits for any Set of a Public URL
+        closing.failed |= matches!(call, AdminCall::PublicUrl(PublicUrlAction::Set { .. }))
+            && self
+                .admin
+                .public_url_failed(server)
+                // signed out: the address went with the Server's state
+                .unwrap_or(result.is_err());
         let Some(i) = closing.awaiting.iter().position(|awaited| match awaited {
             Awaited::Admin { server: s, call: c }
             | Awaited::ExclusionAhead { server: s, call: c } => s == server && c == call,
@@ -483,7 +554,11 @@ impl SettingsWindow {
         let Some(closing) = &self.closing else {
             return;
         };
-        if !self.pending_writes.is_empty() || !closing.awaiting.is_empty() {
+        if !self.pending_writes.is_empty()
+            || !closing.awaiting.is_empty()
+            || self.schedule.changing()
+            || self.admin.public_url_saving()
+        {
             return;
         }
         let failed = closing.failed;
@@ -531,6 +606,9 @@ impl SettingsWindow {
             }
             PendingWork::HistoryLimit => self.discard_typed_limit(FieldId::HistoryLimit),
             PendingWork::NetworkLimit => self.discard_typed_limit(FieldId::NetworkLimit),
+            PendingWork::MountLimit => self.preferences.drop_mount_limit(),
+            PendingWork::Schedule => self.schedule.discard(),
+            PendingWork::PublicUrl(server) => self.admin.public_url_discard(&server),
             PendingWork::GlobalExclusion => {
                 self.global_add_text.clear();
                 self.global_error = None;

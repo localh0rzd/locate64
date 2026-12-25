@@ -53,7 +53,7 @@ use locate64_gui::settings_rows::{
 };
 use locate64_gui::settings_schedule::{
     ExeScheduleRunner, ScheduleMode, ScheduleRunner, block as schedule_block,
-    prefill as schedule_prefill, request as schedule_request,
+    fields as schedule_fields, request as schedule_request,
 };
 use locate64_gui::settings_sync_rows::{
     DeletionPrompt, SyncAct, SyncKind, SyncLine, SyncRef, deletion_prompt, event as sync_event,
@@ -706,6 +706,12 @@ fn wire(ui: &SettingsWindow) {
     ui.on_slow_link_toggled(|on| dispatch(Some(Ev::ThumbnailSlowLinkToggled(on))));
     ui.on_network_limit_edited(|t| dispatch(Some(Ev::ThumbnailNetworkLimitEdited(t.into()))));
     ui.on_network_limit_committed(|| dispatch(Some(Ev::ThumbnailNetworkLimitCommitted)));
+    ui.on_mount_edited(|mount, limit| {
+        dispatch(Some(Ev::ThumbnailMountLimitEdited {
+            mount: mount.into(),
+            limit: limit.into(),
+        }))
+    });
     ui.on_mount_set(|mount, limit| {
         dispatch(Some(Ev::ThumbnailMountLimitSet {
             mount: mount.into(),
@@ -872,6 +878,16 @@ fn wire(ui: &SettingsWindow) {
                 to: to.into(),
             },
         )
+    });
+    ui.on_schedule_edited(|mode, text| {
+        dispatch(Some(Ev::ScheduleTextEdited {
+            request: schedule_request(ScheduleMode::from_index(mode), text.as_str()),
+        }));
+    });
+    ui.on_schedule_mode_chosen(|mode, text| {
+        dispatch(Some(Ev::ScheduleModeChosen {
+            request: schedule_request(ScheduleMode::from_index(mode), text.as_str()),
+        }));
     });
     ui.on_schedule_set(|mode, text| {
         dispatch(Some(Ev::ScheduleSetRequested {
@@ -1735,9 +1751,8 @@ fn schedule_runner(env: &Environment) -> Option<Arc<dyn ScheduleRunner>> {
     })
 }
 
-/// The Schedule section: its lines, and the controls set from the installed
-/// schedule once (a status that changed since is the user's cue, not ours to
-/// overwrite while typing).
+/// The Schedule section: its lines, and the controls (see
+/// `settings_schedule::fields`).
 fn render_schedule(
     ui: &SettingsWindow,
     prefilled: &mut Option<model::ScheduleStatus>,
@@ -1748,16 +1763,10 @@ fn render_schedule(
     ui.set_schedule_controls(b.controls);
     ui.set_schedule_status(b.status.into());
     ui.set_schedule_error(b.error.into());
-    ui.set_schedule_set_enabled(b.set_enabled);
     ui.set_schedule_remove_enabled(b.remove_enabled);
-    if let model::ScheduleState::Installed(status) = &view.schedule.state
-        && prefilled.as_ref() != Some(status)
-    {
-        if let Some((mode, text)) = schedule_prefill(status) {
-            ui.set_schedule_mode_value(mode.index());
-            ui.set_schedule_text_value(text.into());
-        }
-        *prefilled = Some(status.clone());
+    if let Some((mode, text)) = schedule_fields(view, prefilled) {
+        ui.set_schedule_mode_value(mode.index());
+        ui.set_schedule_text_value(text.into());
     }
 }
 
@@ -1776,6 +1785,8 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
     ui.set_network_error(t.network_error.into());
     ui.set_network_conflict(t.network_conflict.into());
     ui.set_mount_error(t.error.into());
+    ui.set_mount_new(t.new_mount.into());
+    ui.set_mount_new_limit(t.new_limit.into());
     ui.set_mounts(slint::ModelRc::new(VecModel::from(
         t.mounts
             .into_iter()

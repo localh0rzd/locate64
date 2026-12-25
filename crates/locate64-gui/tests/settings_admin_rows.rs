@@ -886,6 +886,10 @@ fn a_locked_public_url_is_read_only_with_its_reason_and_a_refusal_shows_under_it
             warning_http: false,
         }),
     );
+    w.send(Ev::AdminPublicUrlEdited {
+        server: SRV.into(),
+        url: "ftp://x".into(),
+    });
     w.send(Ev::AdminPublicUrlSet {
         server: SRV.into(),
         url: "ftp://x".into(),
@@ -903,6 +907,50 @@ fn a_locked_public_url_is_read_only_with_its_reason_and_a_refusal_shows_under_it
         public_url_line(&w).error,
         "The address must start with http:// or https://."
     );
+}
+
+#[test]
+fn typing_in_the_public_url_field_tells_the_model() {
+    let w = window();
+    let mut ui = AdminUi::default();
+    assert_eq!(
+        ui.act(
+            &target(AdminRow::PublicUrl),
+            Act::Edited("https://e".into()),
+            &w.view()
+        ),
+        Some(Ev::AdminPublicUrlEdited {
+            server: SRV.into(),
+            url: "https://e".into()
+        })
+    );
+}
+
+#[test]
+fn the_public_url_line_says_saving_while_a_set_is_open() {
+    let mut w = window();
+    w.send(Ev::AdminPublicUrlRequested { server: SRV.into() });
+    w.drain_commands();
+    public_url_answer(
+        &mut w,
+        Ok(AdminOutcome::PublicUrl {
+            url: Some("http://nas.lan".into()),
+            locked: false,
+            warning_http: true,
+        }),
+    );
+    assert!(!public_url_line(&w).busy);
+    w.send(Ev::AdminPublicUrlEdited {
+        server: SRV.into(),
+        url: "https://nas.lan".into(),
+    });
+    w.send(Ev::AdminPublicUrlSet {
+        server: SRV.into(),
+        url: "https://nas.lan".into(),
+    });
+    let line = public_url_line(&w);
+    assert!(line.busy);
+    assert_eq!(line.reason, "Saving\u{2026}");
 }
 
 #[test]

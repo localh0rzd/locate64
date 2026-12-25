@@ -3327,8 +3327,8 @@ fn without_a_runner_every_schedule_command_still_answers_once() {
 
 // ---- schedule: the section's lines and the event its controls send ----
 
-use locate64_core::settings_window::ScheduleRequest;
-use locate64_gui::settings_schedule::{ScheduleMode, block, prefill, request};
+use locate64_core::settings_window::{CloseAnswer, ScheduleRequest};
+use locate64_gui::settings_schedule::{ScheduleMode, block, fields, prefill, request};
 
 fn schedule_window(backend: bool) -> SettingsWindow {
     SettingsWindow::new(
@@ -3382,8 +3382,92 @@ fn the_section_reports_the_timers_state_after_the_answer() {
 }
 
 #[test]
+fn the_field_shows_the_typed_text_when_it_is_drawn_again() {
+    let mut w = schedule_window(true);
+    let installed = ScheduleStatus {
+        schedule: Some(ScheduleSetting::Daily { hour: 3, minute: 0 }),
+        timer: None,
+        last_run: None,
+        next_run: None,
+        last_result: None,
+    };
+    let mut prefilled = None;
+    w.send(Ev::ScheduleStatusRequested);
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(Some(installed)),
+    });
+    assert_eq!(
+        fields(&w.view(), &mut prefilled),
+        Some((ScheduleMode::Daily, "03:00".into()))
+    );
+    // once: the mode chosen since is not put back
+    assert_eq!(fields(&w.view(), &mut prefilled), None);
+    let typed = ScheduleRequest::EveryHours { hours: "5".into() };
+    w.send(Ev::ScheduleTextEdited { request: typed });
+    for _ in 0..2 {
+        assert_eq!(
+            fields(&w.view(), &mut prefilled),
+            Some((ScheduleMode::EveryHours, "5".into()))
+        );
+    }
+    // dropped: the installed schedule is back
+    w.send(Ev::CloseRequested);
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
+    assert_eq!(
+        fields(&w.view(), &mut prefilled),
+        Some((ScheduleMode::Daily, "03:00".into()))
+    );
+}
+
+#[test]
+fn a_committed_text_is_not_replaced_by_the_schedule_it_replaces() {
+    let mut w = schedule_window(true);
+    let daily = |hour| ScheduleStatus {
+        schedule: Some(ScheduleSetting::Daily { hour, minute: 0 }),
+        timer: None,
+        last_run: None,
+        next_run: None,
+        last_result: None,
+    };
+    let mut prefilled = None;
+    w.send(Ev::ScheduleStatusRequested);
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(Some(daily(3))),
+    });
+    fields(&w.view(), &mut prefilled);
+    let typed = ScheduleRequest::Daily {
+        time: "04:00".into(),
+    };
+    w.send(Ev::ScheduleTextEdited {
+        request: typed.clone(),
+    });
+    w.send(Ev::ScheduleSetRequested { request: typed });
+    assert_eq!(
+        fields(&w.view(), &mut prefilled),
+        Some((ScheduleMode::Daily, "04:00".into()))
+    );
+    // installed, the fresh status not yet in: the old one is still shown
+    w.send(Ev::ScheduleChanged { result: Ok(()) });
+    assert_eq!(fields(&w.view(), &mut prefilled), None);
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(Some(daily(4))),
+    });
+    assert_eq!(
+        fields(&w.view(), &mut prefilled),
+        Some((ScheduleMode::Daily, "04:00".into()))
+    );
+}
+
+#[test]
 fn a_failed_command_shows_its_problem_and_a_refused_time_its_reason() {
     let mut w = schedule_window(true);
+    w.send(Ev::ScheduleTextEdited {
+        request: ScheduleRequest::Daily {
+            time: "25:00".into(),
+        },
+    });
     w.send(Ev::ScheduleSetRequested {
         request: ScheduleRequest::Daily {
             time: "25:00".into(),
@@ -3393,6 +3477,9 @@ fn a_failed_command_shows_its_problem_and_a_refused_time_its_reason() {
         block(&w.view()).error,
         "Enter the time as HH:MM, for example 03:00."
     );
+    w.send(Ev::ScheduleTextEdited {
+        request: ScheduleRequest::EveryHours { hours: "5".into() },
+    });
     w.send(Ev::ScheduleSetRequested {
         request: ScheduleRequest::EveryHours { hours: "5".into() },
     });
@@ -3400,6 +3487,9 @@ fn a_failed_command_shows_its_problem_and_a_refused_time_its_reason() {
         block(&w.view()).error,
         "The interval must divide 24: 1, 2, 3, 4, 6, 8, 12, 24."
     );
+    w.send(Ev::ScheduleTextEdited {
+        request: ScheduleRequest::EveryHours { hours: "x".into() },
+    });
     w.send(Ev::ScheduleSetRequested {
         request: ScheduleRequest::EveryHours { hours: "x".into() },
     });
@@ -3456,6 +3546,11 @@ fn the_controls_start_from_the_installed_schedule() {
 #[test]
 fn a_failed_install_shows_the_problem_in_the_section() {
     let mut w = schedule_window(true);
+    w.send(Ev::ScheduleTextEdited {
+        request: ScheduleRequest::Daily {
+            time: "03:00".into(),
+        },
+    });
     w.send(Ev::ScheduleSetRequested {
         request: ScheduleRequest::Daily {
             time: "03:00".into(),

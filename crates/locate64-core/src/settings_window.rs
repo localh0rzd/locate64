@@ -11,6 +11,7 @@ mod closing;
 mod config_patch;
 mod credentials;
 mod exclusions;
+mod field_commit;
 mod managed;
 mod own_rules;
 mod own_tokens;
@@ -763,10 +764,24 @@ pub enum SettingsWindowEvent {
         /// What that Update did.
         result: UpdateResult,
     },
-    /// The user set the schedule (also "off"). Schedules are not part of the
-    /// config document: they act at once.
+    /// The schedule's time or hour field was typed in. Nothing is set until
+    /// it is committed.
+    ScheduleTextEdited {
+        /// The mode chosen and the field's text.
+        request: ScheduleRequest,
+    },
+    /// The schedule's mode was chosen. Alone it sets nothing; typed text is
+    /// now read in that mode.
+    ScheduleModeChosen {
+        /// The mode chosen and the field's text.
+        request: ScheduleRequest,
+    },
+    /// The schedule's text was committed (Return or focus lost), or (`Off`)
+    /// "Remove the timer" was chosen. A commit acts only on text typed since
+    /// it was last sent (see `ScheduleView`). Schedules are not part of the
+    /// config document.
     ScheduleSetRequested {
-        /// What was typed.
+        /// The mode chosen and the field's text.
         request: ScheduleRequest,
     },
     /// Ask for the OS timer's status (send when the section opens).
@@ -1186,7 +1201,16 @@ pub enum SettingsWindowEvent {
     /// Native: the network size limit field was committed (Enter or focus
     /// lost): a valid value is written, an invalid one is put back.
     ThumbnailNetworkLimitCommitted,
-    /// Native: a per-mount size limit was added or changed.
+    /// Native: the "add a per-mount limit" fields were typed in. Nothing is
+    /// written until they are committed.
+    ThumbnailMountLimitEdited {
+        /// The mount's path.
+        mount: String,
+        /// The limit in MB, as typed.
+        limit: String,
+    },
+    /// Native: those fields were committed (Return, or focus left both):
+    /// adds or changes the mount's limit. Nothing while either is empty.
     ThumbnailMountLimitSet {
         /// The mount's path.
         mount: String,
@@ -1326,8 +1350,18 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL.
         server: String,
     },
-    /// Admin: the Public URL was edited. Emits `AdminRequest {
-    /// PublicUrl(Set) }`, or nothing while it is locked; empty clears it.
+    /// Admin: the Public URL field was typed in. Nothing is sent until it is
+    /// committed.
+    AdminPublicUrlEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The field's text.
+        url: String,
+    },
+    /// Admin: the Public URL field was committed (Return or focus lost).
+    /// Emits `AdminRequest { PublicUrl(Set) }` for text typed since it was
+    /// last sent that differs from what the Server holds; empty clears it.
+    /// Nothing while it is locked.
     AdminPublicUrlSet {
         /// The Server's base URL.
         server: String,
@@ -2816,6 +2850,8 @@ pub struct SettingsWindow {
     closing: Option<Closing>,
     /// The close question awaits its answer.
     close_question: Option<CloseQuestionView>,
+    /// The close question lists commits still queued: Discard drops them.
+    asked_queued: bool,
     next_write_id: u64,
     write_error: Option<Message>,
     /// What the file holds once the writes in flight have landed: the text
@@ -3113,6 +3149,7 @@ impl SettingsWindow {
             pending_writes: Vec::new(),
             closing: None,
             close_question: None,
+            asked_queued: false,
             next_write_id: 1,
             write_error: None,
             disk: config_text.to_string(),
@@ -3220,6 +3257,13 @@ impl SettingsWindow {
                 self.handle(SettingsWindowEvent::HistoryLimitCommitted);
                 self.handle(SettingsWindowEvent::ThumbnailNetworkLimitCommitted);
                 self.drop_typed_limits();
+                // a complete per-mount limit is kept, as the focus would have
+                if self.preferences.save_mount_limit(&mut self.applied) {
+                    self.write_applied();
+                }
+                self.preferences.drop_mount_limit();
+                self.schedule.discard();
+                self.admin.drop_typed_public_urls();
                 // the host's forms went with its dialog
                 self.drop_forms();
                 self.close_question = None;
@@ -3420,6 +3464,9 @@ impl SettingsWindow {
                     self.write_applied();
                 }
             }
+            SettingsWindowEvent::ThumbnailMountLimitEdited { mount, limit } => {
+                self.preferences.edit_mount_limit(mount, limit);
+            }
             SettingsWindowEvent::ThumbnailMountLimitSet { mount, limit } => {
                 if self
                     .preferences
@@ -3544,6 +3591,9 @@ impl SettingsWindow {
             SettingsWindowEvent::AdminPublicUrlRequested { server } => {
                 let action = self.admin.public_url_get(&server);
                 self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminPublicUrlEdited { server, url } => {
+                self.admin.public_url_edited(&server, url);
             }
             SettingsWindowEvent::AdminPublicUrlSet { server, url } => {
                 let action = self.admin.public_url_set(&server, &url);
@@ -3774,6 +3824,13 @@ impl SettingsWindow {
                     .closing
                     .is_some()
                     .then(|| (call.clone(), result.clone()));
+                // signing out drops the Server's state, and with it an address
+                // whose Set is not answered yet, whichever call the 401 was for
+                if result == Err(AdminFailure::NotSignedIn)
+                    && self.admin.public_url_on_the_way(&server)
+                {
+                    self.close_failed();
+                }
                 let wizard = self.wizard.as_mut().filter(|w| w.server() == server);
                 let by_wizard = wizard.as_ref().is_some_and(|w| w.owns(&call));
                 let answered = wizard.map(|w| w.database_answered(&call, &result));
@@ -4297,6 +4354,10 @@ impl SettingsWindow {
                     self.updates.entry(row).or_default().last = Some(result);
                 }
             }
+            SettingsWindowEvent::ScheduleTextEdited { request } => self.schedule.edited(request),
+            SettingsWindowEvent::ScheduleModeChosen { request } => {
+                self.schedule.mode_chosen(request)
+            }
             SettingsWindowEvent::ScheduleSetRequested { request } => {
                 self.commands.extend(self.schedule.set(request));
             }
@@ -4304,10 +4365,16 @@ impl SettingsWindow {
                 self.commands.extend(self.schedule.request_status());
             }
             SettingsWindowEvent::ScheduleStatusReported { result } => {
-                self.schedule.status_reported(result);
+                self.commands.extend(self.schedule.status_reported(result));
+                self.finish_close();
             }
             SettingsWindowEvent::ScheduleChanged { result } => {
-                self.commands.extend(self.schedule.changed(result));
+                let (command, failed) = self.schedule.changed(result);
+                self.commands.extend(command);
+                if failed {
+                    self.close_failed();
+                }
+                self.finish_close();
             }
             SettingsWindowEvent::CloseRequested => self.close_requested(),
             SettingsWindowEvent::FooterPressed => self.footer_pressed(),
@@ -6473,6 +6540,7 @@ impl SettingsWindow {
             .retain(|(u, c)| *u != url || *c != ConnectionStatus::Testing);
         // an Admin call that was out got this instead of its answer
         self.admin.calls_lost(&url);
+        self.close_calls_lost(&url);
         self.sync.lost(&url);
         if let Some(l) = &mut self.leaving
             && l.url == url

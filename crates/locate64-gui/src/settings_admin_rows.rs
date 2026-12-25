@@ -659,20 +659,26 @@ impl AdminUi {
             },
         );
         let pu = &s.public_url;
-        let reasons: Vec<String> = [&pu.locked_reason, &pu.warning]
-            .into_iter()
-            .flatten()
-            .map(message_text)
-            .collect();
+        // one status line: "Saving…" takes the place of what else it says
+        let reasons: Vec<String> = if pu.saving {
+            vec!["Saving\u{2026}".into()]
+        } else {
+            [&pu.locked_reason, &pu.warning]
+                .into_iter()
+                .flatten()
+                .map(message_text)
+                .collect()
+        };
         push(
             AdminRow::PublicUrl,
             AdminLine {
-                text: pu.url.clone(),
+                text: pu.text.clone(),
                 note: message_text(&pu.hint),
                 reason: reasons.join(" "),
                 error: text(&pu.error),
-                enabled: !pu.locked && pu.loaded && !pu.loading,
-                busy: pu.loading,
+                // not while loading: disabling would take the focus from it
+                enabled: !pu.locked && pu.loaded,
+                busy: pu.saving,
                 ..line(AdminKind::PublicUrl)
             },
         );
@@ -828,6 +834,9 @@ impl AdminUi {
                 server,
                 index: *index,
             }),
+            (AdminRow::PublicUrl, Act::Edited(url)) => {
+                Some(Ev::AdminPublicUrlEdited { server, url })
+            }
             (AdminRow::PublicUrl, Act::Add(url)) => Some(Ev::AdminPublicUrlSet { server, url }),
             (AdminRow::GlobalTools, Act::Edited(text)) => {
                 Some(Ev::ServerGlobalExcludeTextEdited { server, text })

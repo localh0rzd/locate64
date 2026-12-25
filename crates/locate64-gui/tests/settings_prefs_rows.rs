@@ -101,8 +101,17 @@ fn thumbnail_settings_list_the_mount_limits_and_errors() {
         mount: " ".into(),
         limit: "5".into(),
     });
+    // half an entry is still being typed: nothing new is said
+    let t = block(&w.view()).thumbnails.unwrap();
+    assert_eq!(t.error, "Enter a size from 1 to 10000 MB.");
+    w.send(Ev::ThumbnailMountLimitEdited {
+        mount: " ".into(),
+        limit: "5".into(),
+    });
+    w.send(Ev::FooterPressed);
     let t = block(&w.view()).thumbnails.unwrap();
     assert_eq!(t.error, "Enter the path of the mount.");
+    assert_eq!((t.new_mount.as_str(), t.new_limit.as_str()), (" ", "5"));
 }
 
 #[test]

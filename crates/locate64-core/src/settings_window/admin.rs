@@ -27,6 +27,7 @@ use super::access::{AccessAction, AccessState, AccessView, DatabasePreview, List
 use super::credentials::{
     CredentialAction, CredentialsState, CredentialsView, ListedSession, ListedToken,
 };
+use super::field_commit::{Answered, FieldCommit};
 use super::managed::{ManagedBy, ManagedUser};
 use super::server_databases::{
     DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
@@ -443,6 +444,8 @@ pub struct GuestAccessView {
 pub struct PublicUrlView {
     /// The address as the Server holds it; empty when unset.
     pub url: String,
+    /// What the field shows: the text typed or on its way, else `url`.
+    pub text: String,
     /// The field cannot be changed here.
     pub locked: bool,
     /// Why (`settings-public-url-locked`).
@@ -457,8 +460,7 @@ pub struct PublicUrlView {
     pub loaded: bool,
     /// A call is under way.
     pub loading: bool,
-    /// A Set is under way: the field and its button wait for the answer, which says "Saving…"
-    /// where the status lines are.
+    /// A Set is under way; "Saving…" is shown where the status lines are.
     pub saving: bool,
     /// Why the last call failed (`settings-admin-error-*`).
     pub error: Option<Message>,
@@ -495,21 +497,83 @@ struct PublicUrlState {
     loaded: bool,
     error: Option<Message>,
     get_open: bool,
-    set_open: bool,
+    /// The field: at most one Set is open.
+    field: FieldCommit<String>,
+    /// The last Set failed and no later commit replaces it.
+    set_failed: bool,
+    /// A Set failed and the Server has not been read since: it may have taken
+    /// the address, so `url` may not be what it holds.
+    url_unknown: bool,
     reread: bool,
     /// The error of a failed Set stays through the Get that follows it.
     keep_error: bool,
+    /// A Set started while the open Get was: its answer may be the old one.
+    get_stale: bool,
 }
 
 impl PublicUrlState {
     fn forget_open_calls(&mut self) {
         self.get_open = false;
-        self.set_open = false;
+        self.url_unknown |= self.field.sent().is_some();
+        self.field.lost();
         self.reread = false;
+        self.get_stale = false;
     }
 
     fn loading(&self) -> bool {
-        self.get_open || self.set_open
+        self.get_open || self.field.sent().is_some()
+    }
+
+    /// What the Server holds, or is about to.
+    fn held(&self) -> &str {
+        self.field.on_the_way().unwrap_or(&self.url)
+    }
+
+    fn differs(&self, text: &str) -> bool {
+        let unknown = self.url_unknown && self.field.on_the_way().is_none();
+        unknown || text.trim() != self.held()
+    }
+
+    fn is_pending(&self) -> bool {
+        self.field.typed().is_some_and(|t| self.differs(t))
+    }
+
+    fn discard(&mut self) {
+        self.field.drop_typed();
+        self.error = None;
+    }
+
+    /// The field was committed: the Set to send now, if any.
+    fn commit(&mut self, url: &str) -> Option<AdminAction> {
+        if !self.field.needs_commit(&url.to_string()) {
+            return None;
+        }
+        self.submit(url)
+    }
+
+    /// The footer's Save: commits the typed text, again if it failed.
+    fn save(&mut self) -> Option<AdminAction> {
+        let text = self.field.typed()?.clone();
+        self.submit(&text)
+    }
+
+    fn submit(&mut self, url: &str) -> Option<AdminAction> {
+        if !self.differs(url) {
+            self.discard();
+            return None;
+        }
+        if self.locked {
+            self.discard();
+            self.error = Some(AdminFailure::PublicUrlLocked.message());
+            return None;
+        }
+        self.field.drop_typed();
+        let url = url.trim().to_string();
+        if self.field.sent().is_some() {
+            self.field.queue(url);
+            return None;
+        }
+        Some(self.send(url))
     }
 
     fn ask_get(&mut self) -> Option<AdminAction> {
@@ -521,20 +585,12 @@ impl PublicUrlState {
         Some(AdminAction::PublicUrl(PublicUrlAction::Get))
     }
 
-    fn ask_set(&mut self, url: &str) -> Option<AdminAction> {
-        if self.locked {
-            self.error = Some(AdminFailure::PublicUrlLocked.message());
-            return None;
-        }
-        if self.set_open {
-            return None;
-        }
-        self.set_open = true;
+    fn send(&mut self, url: String) -> AdminAction {
+        self.field.start(url.clone());
         self.error = None;
         self.keep_error = false;
-        Some(AdminAction::PublicUrl(PublicUrlAction::Set {
-            url: url.trim().to_string(),
-        }))
+        self.get_stale = self.get_open;
+        AdminAction::PublicUrl(PublicUrlAction::Set { url })
     }
 
     fn responded(
@@ -543,16 +599,20 @@ impl PublicUrlState {
         result: Result<AdminOutcome, AdminFailure>,
     ) -> Option<AdminAction> {
         let is_set = matches!(action, PublicUrlAction::Set { .. });
+        let ok = matches!(result, Ok(AdminOutcome::PublicUrl { .. }));
+        let mut answered = None;
         if is_set {
-            if !self.set_open {
-                return None;
-            }
-            self.set_open = false;
+            answered = Some(self.field.answered(ok)?);
+            self.url_unknown = !ok;
         } else {
             if !self.get_open {
                 return None;
             }
             self.get_open = false;
+            if std::mem::take(&mut self.get_stale) {
+                self.reread = false;
+                return self.ask_get();
+            }
         }
         match result {
             Ok(AdminOutcome::PublicUrl {
@@ -564,6 +624,7 @@ impl PublicUrlState {
                 self.locked = locked;
                 self.warning_http = warning_http;
                 self.loaded = true;
+                self.url_unknown = false;
                 if !self.keep_error {
                     self.error = None;
                 }
@@ -583,6 +644,30 @@ impl PublicUrlState {
         }
         if !is_set {
             self.keep_error = false;
+            let url = &self.url;
+            if self.field.settle(|typed| typed == url) {
+                // the Set that was not answered did arrive
+                self.error = None;
+            }
+        }
+        if let Some(answered) = answered {
+            self.set_failed = matches!(answered, Answered::Failed(_));
+            // what was committed meanwhile is sent now; else what failed is
+            // in the field again
+            match answered {
+                // after a failure the Server may hold either address
+                Answered::Next(url) if !ok || url != self.url => {
+                    if !self.locked {
+                        return Some(self.send(url));
+                    }
+                    if url != self.url {
+                        self.field.restore(url);
+                        self.set_failed = true;
+                    }
+                }
+                Answered::Failed(url) => self.field.restore(url),
+                _ => {}
+            }
         }
         if self.reread && !self.loading() {
             self.reread = false;
@@ -594,6 +679,7 @@ impl PublicUrlState {
     fn view(&self) -> PublicUrlView {
         PublicUrlView {
             url: self.url.clone(),
+            text: self.field.shown().unwrap_or(&self.url).clone(),
             locked: self.locked,
             locked_reason: self
                 .locked
@@ -604,7 +690,7 @@ impl PublicUrlState {
                 .then(|| Message::plain("settings-public-url-warning-http")),
             loaded: self.loaded,
             loading: self.loading(),
-            saving: self.set_open,
+            saving: self.field.sent().is_some(),
             error: self.error.clone(),
         }
     }
@@ -889,9 +975,77 @@ impl AdminSection {
         if p.loaded { p.ask_get() } else { None }
     }
 
-    /// Sets the Public URL; refused while it is locked.
+    /// The Public URL field was typed in.
+    pub(super) fn public_url_edited(&mut self, server: &str, url: String) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.public_url.field.edit(url);
+        }
+    }
+
+    /// The field was committed: the Set to send now, if any (none while the
+    /// field is locked).
     pub(super) fn public_url_set(&mut self, server: &str, url: &str) -> Option<AdminAction> {
-        self.servers.get_mut(server)?.public_url.ask_set(url)
+        self.servers.get_mut(server)?.public_url.commit(url)
+    }
+
+    /// The footer's Save of the typed address.
+    pub(super) fn public_url_save(&mut self, server: &str) -> Option<AdminAction> {
+        self.servers.get_mut(server)?.public_url.save()
+    }
+
+    pub(super) fn public_url_discard(&mut self, server: &str) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.public_url.discard();
+        }
+    }
+
+    /// The Servers whose Public URL field holds text that is not sent.
+    pub(super) fn pending_public_urls(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.public_url.is_pending())
+            .map(|(url, _)| url.clone())
+    }
+
+    /// A Set of a Public URL is open.
+    pub(super) fn public_url_saving(&self) -> bool {
+        self.servers
+            .values()
+            .any(|s| s.public_url.field.sent().is_some())
+    }
+
+    /// A Set of the Server's Public URL is open or queued.
+    pub(super) fn public_url_on_the_way(&self, server: &str) -> bool {
+        self.servers
+            .get(server)
+            .is_some_and(|s| s.public_url.field.on_the_way().is_some())
+    }
+
+    /// Whether the last Set of the Server's Public URL failed and nothing
+    /// replaces it. `None` when nothing is held about the Server (any more).
+    pub(super) fn public_url_failed(&self, server: &str) -> Option<bool> {
+        self.servers.get(server).map(|s| s.public_url.set_failed)
+    }
+
+    /// The Servers with a Public URL committed and not yet sent.
+    pub(super) fn queued_public_urls(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.public_url.field.queued().is_some())
+            .map(|(url, _)| url.clone())
+    }
+
+    pub(super) fn drop_queued_public_urls(&mut self) {
+        for s in self.servers.values_mut() {
+            s.public_url.field.take_queued();
+        }
+    }
+
+    /// The window went: what was typed in it is gone.
+    pub(super) fn drop_typed_public_urls(&mut self) {
+        for s in self.servers.values_mut() {
+            s.public_url.discard();
+        }
     }
 
     /// Reads the Guest access switch.

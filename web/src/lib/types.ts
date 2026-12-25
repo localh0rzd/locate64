@@ -804,6 +804,8 @@ export interface GuestAccessView {
 export interface PublicUrlView {
   /** The address as the Server holds it; empty when unset. */
   url: string;
+  /** What the field shows: the text typed or on its way, else `url`. */
+  text: string;
   locked: boolean;
   locked_reason: Message | null;
   /** Always shown under the field. */
@@ -812,7 +814,7 @@ export interface PublicUrlView {
   warning: Message | null;
   loaded: boolean;
   loading: boolean;
-  /** A Set is under way: the field and its button wait for the answer. */
+  /** A Set is under way. */
   saving: boolean;
   error: Message | null;
 }

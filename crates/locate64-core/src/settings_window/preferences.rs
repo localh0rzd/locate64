@@ -20,8 +20,10 @@
 //! History" `HistoryClearRequested`, then its confirmation
 //! `HistoryClearConfirmed` / `HistoryClearCancelled`; the thumbnail controls
 //! `ThumbnailSlowLinkToggled`, `ThumbnailNetworkLimitEdited` while typing and
-//! `ThumbnailNetworkLimitCommitted` on Enter or blur, `ThumbnailMountLimitSet`
-//! and `ThumbnailMountLimitRemoved`.
+//! `ThumbnailNetworkLimitCommitted` on Enter or blur; the "add a per-mount
+//! limit" fields `ThumbnailMountLimitEdited` while typing and
+//! `ThumbnailMountLimitSet` on Enter or when focus leaves both, and each row
+//! `ThumbnailMountLimitRemoved`.
 //!
 //! [`opens_settings`] is the shortcut that opens the Settings window.
 
@@ -271,6 +273,10 @@ pub struct ThumbnailsView {
     pub network_limit_conflict: Option<String>,
     /// The per-mount limits, in mount-path order.
     pub mounts: Vec<MountLimitView>,
+    /// What the "add a per-mount limit" mount field shows.
+    pub new_mount: String,
+    /// What its limit field shows.
+    pub new_limit: String,
     /// Why the last per-mount edit was refused
     /// (`settings-thumbnails-error-limit` or `settings-thumbnails-error-mount`).
     pub mount_error: Option<Message>,
@@ -287,6 +293,8 @@ pub(super) struct PreferencesSection {
     network_text: Option<String>,
     network_error: Option<Message>,
     mount_error: Option<Message>,
+    /// The mount and limit typed in the "add a per-mount limit" fields.
+    mount_typed: Option<(String, String)>,
 }
 
 /// The web preferences the user chose since startup.
@@ -530,19 +538,60 @@ impl PreferencesSection {
         true
     }
 
-    pub fn set_mount_limit(&mut self, doc: &mut DocumentMut, mount: &str, text: &str) -> bool {
+    pub fn edit_mount_limit(&mut self, mount: String, limit: String) {
         if self.no_thumbnails {
+            return;
+        }
+        if mount.trim().is_empty() && limit.trim().is_empty() {
+            self.mount_typed = None;
+            self.mount_error = None;
+        } else {
+            self.mount_typed = Some((mount, limit));
+        }
+    }
+
+    /// Whether the "add a per-mount limit" fields hold text.
+    pub fn mount_limit_pending(&self) -> bool {
+        self.mount_typed.is_some()
+    }
+
+    pub fn drop_mount_limit(&mut self) {
+        self.mount_typed = None;
+        self.mount_error = None;
+    }
+
+    /// The fields were committed. While either is empty the entry is still
+    /// being typed: nothing is said.
+    pub fn set_mount_limit(&mut self, doc: &mut DocumentMut, mount: &str, text: &str) -> bool {
+        if self.no_thumbnails || mount.trim().is_empty() || text.trim().is_empty() {
             return false;
         }
+        self.write_mount_limit(doc, mount, text)
+    }
+
+    /// The footer's Save of the typed entry: says what is wrong with it.
+    pub fn save_mount_limit(&mut self, doc: &mut DocumentMut) -> bool {
+        match self.mount_typed.clone() {
+            Some((mount, limit)) => self.write_mount_limit(doc, &mount, &limit),
+            None => false,
+        }
+    }
+
+    /// Whether the document changed.
+    fn write_mount_limit(&mut self, doc: &mut DocumentMut, mount: &str, text: &str) -> bool {
+        let typed = (mount.to_string(), text.to_string());
         let mount = mount.trim();
         if mount.is_empty() {
+            self.mount_typed = Some(typed);
             self.mount_error = Some(Message::plain("settings-thumbnails-error-mount"));
             return false;
         }
         let Some(n) = parse_number(text, 1, THUMBNAIL_LIMIT_MAX_MB) else {
+            self.mount_typed = Some(typed);
             self.mount_error = Some(Message::plain("settings-thumbnails-error-limit"));
             return false;
         };
+        self.mount_typed = None;
         self.mount_error = None;
         let raw = doc
             .get("thumbnails")
@@ -605,6 +654,7 @@ impl PreferencesSection {
         }
         let limit = network_limit(doc);
         let mounts = mount_limits(doc);
+        let (new_mount, new_limit) = self.mount_typed.clone().unwrap_or_default();
         Some(ThumbnailsView {
             slow_link: slow_link(doc),
             network_limit_mb: limit,
@@ -615,6 +665,8 @@ impl PreferencesSection {
             network_limit_error: self.network_error.clone(),
             network_limit_conflict: None,
             mounts,
+            new_mount,
+            new_limit,
             mount_error: self.mount_error.clone(),
         })
     }

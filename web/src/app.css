@@ -44,7 +44,10 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; a
 input::-ms-clear { display: none; }
 input::-ms-reveal { display: none; }
 /* the room of a line that may come after an action stays: no button moves when it does */
-.remap-status, .public-url-status { min-height: 1.6em; }
+.remap-status { min-height: 1.6em; }
+/* room for two lines: the warning or "Saving…", and an error */
+.public-url-status { min-height: 3.2em; }
+.public-url-status p { margin: 0; }
 .public-url-form { max-width: 480px; display: flex; gap: 6px; align-items: center; }
 .public-url-form input { flex: 1; min-width: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

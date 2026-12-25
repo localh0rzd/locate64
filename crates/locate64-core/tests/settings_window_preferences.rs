@@ -3,8 +3,8 @@
 
 use locate64_core::search_window::{Key, Language, Modifiers};
 use locate64_core::settings_window::{
-    ColorScheme, Platform, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
-    Theme, opens_settings,
+    CloseAnswer, ColorScheme, FooterButton, Platform, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, Theme, opens_settings,
 };
 
 fn native() -> Platform {
@@ -498,9 +498,9 @@ fn removing_a_mount_limit_trims_the_mount_like_setting_does() {
 }
 
 #[test]
-fn a_bad_per_mount_limit_or_empty_mount_is_refused() {
+fn a_bad_per_mount_limit_is_refused() {
     let mut w = window("");
-    for (mount, limit) in [("/mnt/nas", "0"), ("/mnt/nas", "x"), ("  ", "5")] {
+    for (mount, limit) in [("/mnt/nas", "0"), ("/mnt/nas", "x")] {
         w.send(Ev::ThumbnailMountLimitSet {
             mount: mount.into(),
             limit: limit.into(),
@@ -510,6 +510,109 @@ fn a_bad_per_mount_limit_or_empty_mount_is_refused() {
         assert!(t.mounts.is_empty());
         assert!(t.mount_error.is_some());
     }
+}
+
+// --- committing the typed per-mount limit (settings-save/03) ---
+
+fn type_mount(w: &mut SettingsWindow, mount: &str, limit: &str) {
+    w.send(Ev::ThumbnailMountLimitEdited {
+        mount: mount.into(),
+        limit: limit.into(),
+    });
+}
+
+fn commit_mount(w: &mut SettingsWindow, mount: &str, limit: &str) {
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: mount.into(),
+        limit: limit.into(),
+    });
+}
+
+fn typed_mount(w: &SettingsWindow) -> (String, String) {
+    let t = w.view().thumbnails.unwrap();
+    (t.new_mount, t.new_limit)
+}
+
+#[test]
+fn committing_a_typed_mount_limit_writes_it_once_and_empties_the_fields() {
+    let mut w = window("");
+    type_mount(&mut w, "/mnt/nas", "8");
+    assert_eq!(w.view().footer.button, FooterButton::Save);
+    assert!(no_write(&w.drain_commands()));
+    commit_mount(&mut w, "/mnt/nas", "8");
+    let t = parsed(&written(&w.drain_commands()));
+    assert_eq!(
+        t["thumbnails"]["mount_limit_mb"]["/mnt/nas"].as_integer(),
+        Some(8)
+    );
+    assert_eq!(typed_mount(&w), (String::new(), String::new()));
+    assert_eq!(w.view().footer.button, FooterButton::Close);
+    commit_mount(&mut w, "", ""); // the blur after Return
+    assert!(no_write(&w.drain_commands()));
+}
+
+#[test]
+fn a_half_filled_mount_limit_is_kept_without_an_error() {
+    let mut w = window("");
+    for (mount, limit) in [("/mnt/nas", ""), ("  ", "5")] {
+        type_mount(&mut w, mount, limit);
+        commit_mount(&mut w, mount, limit);
+        assert!(no_write(&w.drain_commands()));
+        assert_eq!(w.view().thumbnails.unwrap().mount_error, None);
+        assert_eq!(typed_mount(&w), (mount.into(), limit.into()));
+        assert_eq!(w.view().footer.button, FooterButton::Save);
+    }
+    type_mount(&mut w, "", "");
+    assert_eq!(w.view().footer.button, FooterButton::Close);
+}
+
+#[test]
+fn an_invalid_mount_limit_shows_its_error_and_stays_pending() {
+    let mut w = window("");
+    type_mount(&mut w, "/mnt/nas", "0");
+    commit_mount(&mut w, "/mnt/nas", "0");
+    assert!(no_write(&w.drain_commands()));
+    assert!(w.view().thumbnails.unwrap().mount_error.is_some());
+    assert_eq!(w.view().footer.button, FooterButton::Save);
+}
+
+#[test]
+fn the_footers_save_writes_a_typed_mount_limit_or_says_what_is_missing() {
+    let mut w = window("");
+    type_mount(&mut w, "/mnt/nas", "");
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty(), "stays open");
+    assert_eq!(
+        w.view().thumbnails.unwrap().mount_error.unwrap().id,
+        "settings-thumbnails-error-limit"
+    );
+    type_mount(&mut w, "/mnt/nas", "8");
+    w.send(Ev::FooterPressed);
+    let cmds = w.drain_commands();
+    written(&cmds);
+    for c in cmds {
+        if let Cmd::WriteConfig { id, .. } = c {
+            w.send(Ev::ConfigWritten { id });
+        }
+    }
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn discard_drops_a_typed_mount_limit() {
+    let mut w = window("");
+    type_mount(&mut w, "/mnt/nas", "8");
+    w.send(Ev::CloseRequested);
+    assert_eq!(
+        w.view().close_question.unwrap().pending[0].id,
+        "settings-pending-mount-limit"
+    );
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
+    let cmds = w.drain_commands();
+    assert!(no_write(&cmds) && cmds.contains(&Cmd::CloseWindow));
+    assert_eq!(typed_mount(&w), (String::new(), String::new()));
 }
 
 #[test]
