@@ -63,10 +63,10 @@ export struct SyncLineData {
 
 // Which controls a line of the Web links section has (see
 // settings_web_links_rows.rs).
-export enum WebLinkKind { server, loading, load-error, heading, row, add-form, tools, test-path, test-result }
+export enum WebLinkKind { server, loading, load-error, heading, row, add-form, status, test-path, test-result }
 
 // What a button of a Web links line asks for.
-export enum WebLinkAct { remove, save, retry }
+export enum WebLinkAct { retry }
 
 export struct WebLinkLineData {
     kind: WebLinkKind,
@@ -79,8 +79,9 @@ export struct WebLinkLineData {
     editable: bool,
     matched: bool,
     focus-url: bool,
-    can-save: bool,
     saving: bool,
+    // names a row while lines come and go: what its controls hand back
+    row-id: int,
 }
 
 // Which controls a line of the Remap rules section has (see settings_remap_rows.rs).
@@ -363,6 +364,38 @@ component RemapFields inherits HorizontalLayout {
         value: root.to;
         edited(_) => { root.typed(row-from.text, row-to.text); }
         committed => { root.committed(row-from.text, row-to.text); }
+    }
+}
+
+/// The two fields of a Web link. `typed` tells the model of every key (the row is pending);
+/// `committed` is Return or the focus leaving a field, when the row is saved.
+component WebLinkFields inherits HorizontalLayout {
+    in property <string> prefix;
+    in property <string> url;
+    in property <string> placeholder-prefix;
+    in property <string> placeholder-url;
+    in property <bool> take-focus;
+    out property <string> prefix-text <=> prefix-edit.text;
+    out property <string> url-text <=> url-edit.text;
+    callback typed(string, string);
+    callback committed(string, string);
+    spacing: Spacing.s;
+    prefix-edit := SyncedEdit {
+        horizontal-stretch: 1;
+        min-width: 60px;
+        placeholder-text: root.placeholder-prefix;
+        value: root.prefix;
+        edited(_) => { root.typed(prefix-edit.text, url-edit.text); }
+        committed => { root.committed(prefix-edit.text, url-edit.text); }
+    }
+    url-edit := SyncedEdit {
+        horizontal-stretch: 2;
+        min-width: 60px;
+        placeholder-text: root.placeholder-url;
+        value: root.url;
+        take-focus: root.take-focus;
+        edited(_) => { root.typed(prefix-edit.text, url-edit.text); }
+        committed => { root.committed(prefix-edit.text, url-edit.text); }
     }
 }
 
@@ -1783,8 +1816,11 @@ export component SettingsWindow inherits Window {
     callback sync-press(int, SyncAct, bool);
     callback category-chosen(int);
     callback web-link-press(int, WebLinkAct);
-    callback web-link-prefix-edited(int, string);
-    callback web-link-url-edited(int, string);
+    // these three get the row's `row-id`, not its line
+    callback web-link-remove(int);
+    callback web-link-typed(int, string, string);
+    callback web-link-committed(int, string, string);
+    callback web-link-new-typed(int, string, string);
     callback web-link-added(int, string, string);
     callback web-link-test-edited(int, string);
     callback remap-press(int, RemapAct);
@@ -2302,22 +2338,22 @@ export component SettingsWindow inherits Window {
                     if line.kind == WebLinkKind.row : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;
-                            if line.editable : SyncedEdit {
+                            if line.editable : WebLinkFields {
                                 horizontal-stretch: 1;
-                                min-width: 60px;
-                                placeholder-text: "/path/prefix";
-                                value: line.prefix;
-                                edited(t) => { root.web-link-prefix-edited(i, t); }
-                            }
-                            if line.editable : SyncedEdit {
-                                horizontal-stretch: 2;
-                                min-width: 60px;
-                                placeholder-text: "https://files.example/";
-                                value: line.url;
+                                prefix: line.prefix;
+                                url: line.url;
                                 take-focus: line.focus-url;
-                                edited(t) => { root.web-link-url-edited(i, t); }
+                                placeholder-prefix: "/path/prefix";
+                                placeholder-url: "https://files.example/";
+                                typed(p, u) => { root.web-link-typed(line.row-id, p, u); }
+                                committed(p, u) => { root.web-link-committed(line.row-id, p, u); }
                             }
-                            if line.editable : RowButton { text: "Remove"; clicked => { root.web-link-press(i, WebLinkAct.remove); } }
+                            if line.editable : FocusButton {
+                                min-width: RowControl.button;
+                                text: "Remove";
+                                focus-key: "weblinks:" + i;
+                                clicked => { root.web-link-remove(line.row-id); }
+                            }
                             if !line.editable : Text { text: line.prefix; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if !line.editable : Text { text: line.url; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; color: Pal.muted; }
                             if line.matched : Text { text: "\u{2190} matched"; font-size: Type.caption; color: Pal.accent; vertical-alignment: center; }
@@ -2327,25 +2363,27 @@ export component SettingsWindow inherits Window {
                     }
                     if line.kind == WebLinkKind.add-form : HorizontalLayout {
                         spacing: Spacing.s;
-                        add-prefix := SyncedEdit { horizontal-stretch: 1; min-width: 60px; placeholder-text: "New prefix /path"; value: ""; }
-                        add-url := SyncedEdit { horizontal-stretch: 2; min-width: 60px; placeholder-text: "New URL https://\u{2026}"; value: ""; }
+                        add := WebLinkFields {
+                            horizontal-stretch: 1;
+                            prefix: line.prefix;
+                            url: line.url;
+                            placeholder-prefix: "New prefix /path";
+                            placeholder-url: "New URL https://\u{2026}";
+                            typed(p, u) => { root.web-link-new-typed(i, p, u); }
+                        }
                         RowButton {
                             text: "Add";
-                            clicked => {
-                                root.web-link-added(i, add-prefix.text, add-url.text);
-                                add-prefix.text = "";
-                                add-url.text = "";
-                            }
+                            clicked => { root.web-link-added(i, add.prefix-text, add.url-text); }
                         }
                     }
-                    if line.kind == WebLinkKind.tools : VerticalLayout {
-                        spacing: Spacing.xs;
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            alignment: start;
-                            RowButton { text: line.saving ? "Saving\u{2026}" : "Save"; enabled: line.can-save; clicked => { root.web-link-press(i, WebLinkAct.save); } }
-                        }
-                        if line.note != "" : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
+                    // one line, there from the start: a store that begins as a field is left
+                    // moves nothing below (the focus rule)
+                    if line.kind == WebLinkKind.status : Text {
+                        text: line.saving ? "Saving\u{2026}" : line.note;
+                        color: line.saving ? Pal.muted : Pal.error;
+                        font-size: Type.caption;
+                        min-height: Type.caption * 1.6;
+                        wrap: word-wrap;
                     }
                     if line.kind == WebLinkKind.test-path : HorizontalLayout {
                         spacing: Spacing.m;

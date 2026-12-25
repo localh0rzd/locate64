@@ -652,7 +652,7 @@ fn a_link_is_checked_with_the_web_links_rules_and_waits_for_the_list() {
 }
 
 #[test]
-fn a_link_waits_for_unsaved_edits_of_the_web_links_list() {
+fn a_link_waits_for_a_store_of_the_web_links_list() {
     let mut w = at_web_link(&[], "/srv/media");
     links_loaded(&mut w, &[("/a", "https://a.test")]);
     w.send(Ev::WebLinkAdded {
@@ -666,8 +666,46 @@ fn a_link_waits_for_unsaved_edits_of_the_web_links_list() {
     });
     assert_eq!(
         wizard(&w).finish_blocked.unwrap().id,
-        "settings-wizard-reason-web-links-unsaved"
+        "settings-wizard-reason-web-links-saving"
     );
+}
+
+#[test]
+fn a_link_is_finished_while_another_row_is_being_typed() {
+    let mut w = at_web_link(&[], "/srv/media");
+    links_loaded(&mut w, &[("/a", "https://a.test")]);
+    let id = w.view().web_links.unwrap().servers[0].admin.rows[0].id;
+    let scope = locate64_core::settings_window::WebLinkScope::Admin;
+    w.send(Ev::WebLinkTyped {
+        server: SRV.into(),
+        scope,
+        id,
+        prefix: "/a".into(),
+        url: "https://half".into(),
+    });
+    w.send(Ev::FolderWizardWebLinkUrlEdited {
+        url: "https://files.test/media".into(),
+    });
+    assert!(wizard(&w).finish_blocked.is_none());
+    w.send(Ev::FolderWizardFinish);
+    let sent = db_requests(&w.drain_commands());
+    answer(&mut w, sent[0].clone(), Ok(AdminOutcome::Done));
+    assert!(w.drain_commands().contains(&Cmd::StoreAdminWebLinks {
+        server: SRV.into(),
+        storage: Default::default(),
+        pin: None,
+        links: vec![
+            WebLinkText::new("/a", "https://a.test"),
+            WebLinkText::new("/srv/media", "https://files.test/media"),
+        ],
+    }));
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope,
+        result: Ok(()),
+    });
+    let list = &w.view().web_links.unwrap().servers[0].admin;
+    assert_eq!(list.rows[0].url, "https://half", "the typing stays");
 }
 
 // --- Finish ---
@@ -896,7 +934,7 @@ fn a_refused_link_returns_to_its_step_and_a_retry_stores_only_the_link() {
     assert!(v.web_link.server_error.is_some());
     assert!(!v.can_back, "the Database exists now");
     // the list of the Web links category is back to what the Server has
-    assert!(!w.view().web_links.unwrap().servers[0].admin.dirty);
+    assert!(w.view().web_links.unwrap().servers[0].admin.rows.is_empty());
     // the Databases are listed again, now with the new Root: the Source and
     // Published path no longer pass their checks, which must not matter
     list_databases(&mut w, &[("media", &[("/srv/media", "/srv/media")])]);
@@ -1183,7 +1221,7 @@ fn a_link_that_cannot_be_put_into_the_list_says_why_and_can_be_retried() {
     });
     w.send(Ev::FolderWizardFinish);
     let sent = db_requests(&w.drain_commands());
-    // the Admin edits the Web links list while the Database is on its way
+    // the Admin adds to the Web links list while the Database is on its way
     w.send(Ev::WebLinkAdded {
         server: SRV.into(),
         scope: WebLinkScope::Admin,
@@ -1196,16 +1234,16 @@ fn a_link_that_cannot_be_put_into_the_list_says_why_and_can_be_retried() {
     assert!(v.database_saved);
     assert_eq!(
         v.error.unwrap().id,
-        "settings-wizard-reason-web-links-unsaved"
+        "settings-wizard-reason-web-links-saving"
     );
     assert_eq!(
         v.finish_blocked.unwrap().id,
-        "settings-wizard-reason-web-links-unsaved"
+        "settings-wizard-reason-web-links-saving"
     );
-    w.send(Ev::WebLinkRemoved {
+    w.send(Ev::WebLinksStored {
         server: SRV.into(),
         scope: WebLinkScope::Admin,
-        index: 0,
+        result: Ok(()),
     });
     w.drain_commands();
     w.send(Ev::FolderWizardFinish);
@@ -1576,4 +1614,217 @@ fn opening_it_again_while_it_is_open_keeps_what_was_typed() {
     open(&mut w);
     assert_eq!(wizard(&w).folder.path.as_deref(), Some("/data"));
     assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn a_row_committed_while_the_refused_link_is_stored_still_goes() {
+    let mut w = at_web_link(&[], "/srv/media");
+    links_loaded(&mut w, &[("/a", "https://a.test")]);
+    let id = w.view().web_links.unwrap().servers[0].admin.rows[0].id;
+    w.send(Ev::FolderWizardWebLinkUrlEdited {
+        url: "https://files.test/media".into(),
+    });
+    w.send(Ev::FolderWizardFinish);
+    let sent = db_requests(&w.drain_commands());
+    answer(&mut w, sent[0].clone(), Ok(AdminOutcome::Done));
+    w.drain_commands();
+    w.send(Ev::WebLinkEdited {
+        server: SRV.into(),
+        scope: WebLinkScope::Admin,
+        id,
+        prefix: "/a".into(),
+        url: "https://a2.test".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope: WebLinkScope::Admin,
+        result: Err(WebLinksFailure::Rejected(vec![WebLinkFieldError {
+            index: 1,
+            field: WebLinkField::Url,
+            problem: WebLinkProblem::InvalidUrl,
+        }])),
+    });
+    assert!(w.drain_commands().contains(&Cmd::StoreAdminWebLinks {
+        server: SRV.into(),
+        storage: Default::default(),
+        pin: None,
+        links: vec![WebLinkText::new("/a", "https://a2.test")],
+    }));
+}
+
+#[test]
+fn the_wizards_link_leaves_what_is_typed_in_its_row() {
+    let mut w = at_web_link(&[], "/srv/media");
+    links_loaded(&mut w, &[("/srv/media", "https://old.test")]);
+    let scope = WebLinkScope::Admin;
+    let w_id = w.view().web_links.unwrap().servers[0].admin.rows[0].id;
+    let typed = |url: &str| Ev::WebLinkTyped {
+        server: SRV.into(),
+        scope,
+        id: w_id,
+        prefix: "/srv/media".into(),
+        url: url.into(),
+    };
+    let shown = |w: &SettingsWindow| {
+        w.view().web_links.unwrap().servers[0].admin.rows[0]
+            .url
+            .clone()
+    };
+    w.send(typed("https://half"));
+    w.send(Ev::FolderWizardWebLinkUrlEdited {
+        url: "https://files.test/media".into(),
+    });
+    w.send(Ev::FolderWizardFinish);
+    let sent = db_requests(&w.drain_commands());
+    answer(&mut w, sent[0].clone(), Ok(AdminOutcome::Done));
+    assert_eq!(shown(&w), "https://half");
+    // and what is typed while the link is stored survives its refusal
+    w.send(typed("https://more"));
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope,
+        result: Err(WebLinksFailure::Failed),
+    });
+    assert_eq!(shown(&w), "https://more");
+}
+
+/// The wizard storing its link over the row `/srv/media` of [`/a`, `/srv/media`].
+fn storing_the_wizards_link() -> (SettingsWindow, [u64; 2]) {
+    let mut w = at_web_link(&[], "/srv/media");
+    links_loaded(
+        &mut w,
+        &[("/a", "https://a.test"), ("/srv/media", "https://old.test")],
+    );
+    let rows = w.view().web_links.unwrap().servers[0].admin.rows.clone();
+    w.send(Ev::FolderWizardWebLinkUrlEdited {
+        url: "https://files.test/media".into(),
+    });
+    w.send(Ev::FolderWizardFinish);
+    let sent = db_requests(&w.drain_commands());
+    answer(&mut w, sent[0].clone(), Ok(AdminOutcome::Done));
+    assert_eq!(admin_stores(&mut w).len(), 1);
+    (w, [rows[0].id, rows[1].id])
+}
+
+fn admin_stores(w: &mut SettingsWindow) -> Vec<Vec<(String, String)>> {
+    w.drain_commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::StoreAdminWebLinks { links, .. } => {
+                Some(links.into_iter().map(|l| (l.prefix, l.url)).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn commit_admin(w: &mut SettingsWindow, id: u64, prefix: &str, url: &str) {
+    w.send(Ev::WebLinkEdited {
+        server: SRV.into(),
+        scope: WebLinkScope::Admin,
+        id,
+        prefix: prefix.into(),
+        url: url.into(),
+    });
+}
+
+fn answer_store(w: &mut SettingsWindow, result: Result<(), WebLinksFailure>) {
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope: WebLinkScope::Admin,
+        result,
+    });
+}
+
+fn pairs(links: &[(&str, &str)]) -> Vec<(String, String)> {
+    links
+        .iter()
+        .map(|(p, u)| (p.to_string(), u.to_string()))
+        .collect()
+}
+
+fn refusal() -> Result<(), WebLinksFailure> {
+    Err(WebLinksFailure::Rejected(vec![]))
+}
+
+#[test]
+fn a_refused_wizard_link_leaves_no_prefix_twice() {
+    let (mut w, [a, media]) = storing_the_wizards_link();
+    commit_admin(&mut w, media, "/c", "https://files.test/media");
+    commit_admin(&mut w, a, "/srv/media", "https://a.test");
+    answer_store(&mut w, refusal());
+    assert_eq!(
+        admin_stores(&mut w),
+        [pairs(&[
+            ("/srv/media", "https://a.test"),
+            ("/c", "https://files.test/media")
+        ])]
+    );
+}
+
+#[test]
+fn a_url_committed_in_the_row_the_wizard_took_is_sent_after_the_refusal() {
+    let (mut w, [_, media]) = storing_the_wizards_link();
+    commit_admin(&mut w, media, "/srv/media", "https://mine.test");
+    answer_store(&mut w, refusal());
+    assert_eq!(
+        admin_stores(&mut w),
+        [pairs(&[
+            ("/a", "https://a.test"),
+            ("/srv/media", "https://mine.test")
+        ])]
+    );
+}
+
+#[test]
+fn a_wizard_store_that_gets_no_answer_leaves_the_server_unknown() {
+    let (mut w, [_, media]) = storing_the_wizards_link();
+    answer_store(&mut w, Err(WebLinksFailure::Failed));
+    let list = w.view().web_links.unwrap().servers[0].admin.clone();
+    assert!(list.error.is_some());
+    // the Server may hold the wizard's link: the old one is a change to send
+    commit_admin(&mut w, media, "/srv/media", "https://old.test");
+    assert_eq!(
+        admin_stores(&mut w),
+        [pairs(&[
+            ("/a", "https://a.test"),
+            ("/srv/media", "https://old.test")
+        ])]
+    );
+}
+
+#[test]
+fn an_unanswered_wizard_link_that_arrived_is_taken_from_the_server() {
+    let (mut w, _) = storing_the_wizards_link();
+    answer_store(&mut w, Err(WebLinksFailure::Failed));
+    links_loaded(
+        &mut w,
+        &[
+            ("/a", "https://a.test"),
+            ("/srv/media", "https://files.test/media"),
+        ],
+    );
+    let rows = w.view().web_links.unwrap().servers[0].admin.rows.clone();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].url, "https://files.test/media");
+    w.send(Ev::FooterPressed);
+    assert_eq!(admin_stores(&mut w), Vec::<Vec<(String, String)>>::new());
+}
+
+#[test]
+fn an_unanswered_wizard_link_is_not_doubled_by_a_row_moved_meanwhile() {
+    let (mut w, [_, media]) = storing_the_wizards_link();
+    commit_admin(&mut w, media, "/c", "https://files.test/media");
+    answer_store(&mut w, Err(WebLinksFailure::Failed));
+    links_loaded(
+        &mut w,
+        &[
+            ("/a", "https://a.test"),
+            ("/srv/media", "https://files.test/media"),
+        ],
+    );
+    let rows = w.view().web_links.unwrap().servers[0].admin.rows.clone();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].prefix, "/c");
 }

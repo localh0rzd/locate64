@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fireEvent, screen, within } from "@testing-library/svelte";
 import { describe, expect, it } from "vitest";
 import { built, json, openSettings, settle, type Request, type Route } from "./settings-support";
@@ -21,6 +23,13 @@ async function open(admin: boolean, route: Route = server()) {
 }
 
 const list = (name: string) => within(screen.getByRole("group", { name }));
+/** Types `value` into the field and leaves it (Return or the focus moving on). */
+async function commit(field: HTMLElement, value: string) {
+  await fireEvent.input(field, { target: { value } });
+  await fireEvent.change(field);
+  await settle();
+}
+
 const values = (group: ReturnType<typeof list>, label: string) => group.getAllByLabelText(label).map((e) => (e as HTMLInputElement).value);
 
 describe.skipIf(!built)("Settings: Web links", () => {
@@ -35,20 +44,20 @@ describe.skipIf(!built)("Settings: Web links", () => {
     expect(values(list("Your own links, which win over the Admin's"), "Web address")).toEqual(["https://mine.example/pics"]);
   });
 
-  it("lets the Admin edit the list for everyone and stores it with the session and the CSRF header", async () => {
+  it("stores the Admin's list when a field is done, with the session and the CSRF header", async () => {
     const { requests } = await open(true);
     const group = list("Links for everyone");
-    const save = group.getByRole("button", { name: "Save" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
+    expect(group.queryByRole("button", { name: "Save" })).toBeNull();
     await fireEvent.input(group.getByLabelText("Web address"), { target: { value: "https://other.example/media" } });
-    expect(save.disabled).toBe(false);
-    await fireEvent.click(save);
     await settle();
-    const put = requests.find((r) => r.method === "PUT")!;
-    expect(put.path).toBe("api/v1/admin/web-links");
-    expect(put.body).toEqual({ links: [{ prefix: "/media", url: "https://other.example/media" }] });
-    expect(put.headers).toMatchObject({ "x-locate64-csrf": "1", "content-type": "application/json" });
-    expect((list("Links for everyone").getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(requests.filter((r) => r.method === "PUT")).toEqual([]);
+    await fireEvent.change(group.getByLabelText("Web address"));
+    await settle();
+    const puts = requests.filter((r) => r.method === "PUT");
+    expect(puts).toHaveLength(1);
+    expect(puts[0].path).toBe("api/v1/admin/web-links");
+    expect(puts[0].body).toEqual({ links: [{ prefix: "/media", url: "https://other.example/media" }] });
+    expect(puts[0].headers).toMatchObject({ "x-locate64-csrf": "1", "content-type": "application/json" });
   });
 
   it("lets a User add an own link and stores only that list", async () => {
@@ -57,19 +66,72 @@ describe.skipIf(!built)("Settings: Web links", () => {
     await fireEvent.input(group.getByLabelText("New path prefix"), { target: { value: "/media/docs" } });
     await fireEvent.input(group.getByLabelText("New web address"), { target: { value: "https://mine.example/docs" } });
     await fireEvent.click(group.getByRole("button", { name: "Add link" }));
-    await fireEvent.click(group.getByRole("button", { name: "Save" }));
     await settle();
     const put = requests.find((r) => r.method === "PUT")!;
     expect(put.path).toBe("api/v1/web-links/own");
     expect(put.body.links.map((l: { prefix: string }) => l.prefix)).toEqual(["/media/pics", "/media/docs"]);
+    expect((group.getByLabelText("New path prefix") as HTMLInputElement).value).toBe("");
   });
 
-  it("marks a row the model finds wrong and keeps Save off", async () => {
-    await open(false);
+  it("marks a row the model finds wrong and sends nothing", async () => {
+    const { requests } = await open(false);
     const group = list("Your own links, which win over the Admin's");
-    await fireEvent.input(group.getByLabelText("Web address"), { target: { value: "ftp://mine.example" } });
+    await commit(group.getByLabelText("Web address"), "ftp://mine.example");
     expect(group.getByText("Enter an http or https address without ? or #")).toBeTruthy();
-    expect((group.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(requests.filter((r) => r.method === "PUT")).toEqual([]);
+  });
+
+  it("leaves Enter to the input method while text is being composed", async () => {
+    const { requests } = await open(false);
+    const group = list("Your own links, which win over the Admin's");
+    for (const [label, value] of [["Path prefix", "/half"], ["Web address", "https://half.example/"]]) {
+      const field = group.getByLabelText(label);
+      await fireEvent.input(field, { target: { value } });
+      await fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+      await fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+    }
+    await settle();
+    expect(requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+    await fireEvent.keyDown(group.getByLabelText("Web address"), { key: "Enter" });
+    await settle();
+    expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+  });
+
+  it("keeps room for Saving… so that leaving a field moves nothing", async () => {
+    let answer = () => {};
+    const stored = new Promise<void>((resolve) => (answer = resolve));
+    const slow: Route = async () => {
+      await stored;
+      return json({});
+    };
+    await open(false, server(slow));
+    const group = list("Your own links, which win over the Admin's");
+    const line = () => screen.getByRole("group", { name: "Your own links, which win over the Admin's" }).querySelector("[aria-live]")!;
+    const status = line();
+    expect(status.textContent).toBe("");
+    await commit(group.getByLabelText("Web address"), "https://mine.example/new");
+    expect(line()).toBe(status);
+    expect(status.textContent).toBe("Saving…");
+    answer();
+    await settle();
+    expect(status.textContent).toBe("");
+    const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+    expect(css).toMatch(/\.web-links-status\s*\{[^}]*min-height:/);
+    expect(status.classList.contains("web-links-status")).toBe(true);
+  });
+
+  it("asks before it removes a link, and stores the list without it once confirmed", async () => {
+    const { requests } = await open(false);
+    const group = list("Your own links, which win over the Admin's");
+    await fireEvent.click(group.getByRole("button", { name: "Remove" }));
+    expect(group.getByRole("alertdialog").textContent).toContain("Remove the web link for /media/pics?");
+    await fireEvent.click(group.getByRole("button", { name: "Cancel" }));
+    expect(group.queryByRole("alertdialog")).toBeNull();
+    await fireEvent.click(group.getByRole("button", { name: "Remove" }));
+    expect(requests.filter((r) => r.method === "PUT")).toEqual([]);
+    await fireEvent.click(group.getByRole("button", { name: "Remove web link" }));
+    await settle();
+    expect(requests.find((r) => r.method === "PUT")!.body).toEqual({ links: [] });
   });
 
   it("shows the field problem of the Server's 400 on the row it names", async () => {
@@ -79,11 +141,9 @@ describe.skipIf(!built)("Settings: Web links", () => {
         json({ code: "invalid_web_links", args: { errors: [{ field: "links[0].prefix", problem: "duplicate_prefix" }] } }, 400),
       ),
     );
-    const group = list("Links for everyone");
-    await fireEvent.input(group.getByLabelText("Web address"), { target: { value: "https://other.example/media" } });
-    await fireEvent.click(group.getByRole("button", { name: "Save" }));
-    await settle();
+    await commit(list("Links for everyone").getByLabelText("Web address"), "https://other.example/media");
     expect(list("Links for everyone").getByText("Another link already uses this path")).toBeTruthy();
+    expect(values(list("Links for everyone"), "Web address")).toEqual(["https://other.example/media"]);
   });
 
   it("says when the lists could not be loaded, and asks again on Try again", async () => {

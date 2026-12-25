@@ -8,7 +8,7 @@
 use super::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, DatabaseDraft, DatabaseRowId, FieldId,
     PublicUrlAction, RemapChange, RootRowId, SettingsWindow, SettingsWindowCommand,
-    SettingsWindowEvent,
+    SettingsWindowEvent, WebLinkScope,
 };
 use crate::message::{Message, MessageArg};
 
@@ -108,6 +108,8 @@ enum PendingWork {
     RootExclusion(RootRowId),
     ServerGlobalExclusion(String),
     RemapRule(String),
+    /// Rows or the add form of one of a Server's Web link lists.
+    WebLinks(String, WebLinkScope),
     ServerDatabaseForm(String),
     AccessRuleForm(String),
     /// A change of the config file that could not be written.
@@ -164,6 +166,12 @@ impl SettingsWindow {
                 .map(PendingWork::RemapRule),
         );
         pending.extend(
+            self.web_links
+                .pending(&self.web_links_servers())
+                .into_iter()
+                .map(|(server, scope)| PendingWork::WebLinks(server, scope)),
+        );
+        pending.extend(
             self.admin
                 .pending_database_forms()
                 .map(PendingWork::ServerDatabaseForm),
@@ -208,6 +216,7 @@ impl SettingsWindow {
                 with("settings-pending-server-global-exclusion", "server", server)
             }
             PendingWork::RemapRule(server) => with("settings-pending-remap-rule", "server", server),
+            PendingWork::WebLinks(server, _) => with("settings-pending-web-link", "server", server),
             PendingWork::ServerDatabaseForm(server) => {
                 with("settings-pending-database-form", "server", server)
             }
@@ -257,7 +266,11 @@ impl SettingsWindow {
     /// cannot lock the window: what is still pending (a form whose Server is
     /// silent) is asked about, and with nothing pending (a config write not
     /// answered) the window closes at once, unless an Index deletion hangs on
-    /// that answer.
+    /// that answer, or natively a Web links list queued behind a store: the
+    /// desktop drops answers once closed. Its calls time out by themselves, so
+    /// a silent Server holds the window only until then. A store already on its
+    /// way does not hold it: one the Server then fails is lost, and nobody is
+    /// told.
     pub(super) fn close_requested(&mut self) {
         let waiting = self.closing.take().is_some();
         let mut pending = self.pending();
@@ -281,7 +294,7 @@ impl SettingsWindow {
                 question: Message::plain("settings-close-question"),
                 pending: lines,
             });
-        } else if waiting && !self.owes_index_deletions() {
+        } else if waiting && !self.owes_index_deletions() && !self.owes_web_links() {
             self.close_now();
         } else {
             self.save_and_close();
@@ -296,6 +309,12 @@ impl SettingsWindow {
                 .pending_writes
                 .iter()
                 .any(|w| !w.delete_indexes.is_empty())
+    }
+
+    /// Whether a committed list is still to be sent, which only an answer of
+    /// the Server makes happen; the web's model outlives its dialog.
+    fn owes_web_links(&self) -> bool {
+        !self.web && self.web_links.queued(&self.web_links_servers())
     }
 
     pub(super) fn close_question_answered(&mut self, answer: CloseAnswer) {
@@ -376,6 +395,10 @@ impl SettingsWindow {
             }
             PendingWork::ServerGlobalExclusion(server) => self.submit_server_exclusion(&server),
             PendingWork::RemapRule(server) => self.submit_remap_rules(&server),
+            PendingWork::WebLinks(server, scope) => {
+                let command = self.web_links.save(&server, scope);
+                self.commands.extend(command);
+            }
             PendingWork::ServerDatabaseForm(server) => self.submit_database_form(&server),
             PendingWork::AccessRuleForm(server) => self.submit_access_form(&server),
             // the save that follows tries the write again
@@ -546,6 +569,14 @@ impl SettingsWindow {
         }
     }
 
+    /// A Web links store was answered: a close waits for those too.
+    pub(super) fn web_link_answered(&mut self, failed: bool) {
+        if let Some(closing) = &mut self.closing {
+            closing.failed |= failed;
+            self.finish_close();
+        }
+    }
+
     /// Closes the window once it was asked to, no write or awaited call is
     /// in flight and nothing is pending (the Index deletions of the writes are
     /// queued by then).
@@ -558,6 +589,7 @@ impl SettingsWindow {
             || !closing.awaiting.is_empty()
             || self.schedule.changing()
             || self.admin.public_url_saving()
+            || self.web_links.storing(&self.web_links_servers())
         {
             return;
         }
@@ -578,6 +610,7 @@ impl SettingsWindow {
     pub(super) fn drop_forms(&mut self) {
         self.admin.drop_forms();
         self.remap.cancel_draft();
+        self.web_links.discard_all();
     }
 
     /// Drops everything pending; nothing is written for it.
@@ -622,6 +655,7 @@ impl SettingsWindow {
                 }
             }
             PendingWork::RemapRule(server) => self.remap.discard_typed(&server),
+            PendingWork::WebLinks(server, scope) => self.web_links.discard(&server, scope),
             PendingWork::ServerDatabaseForm(server) => {
                 if let Some(d) = self.admin.databases(&server) {
                     d.drop_form();

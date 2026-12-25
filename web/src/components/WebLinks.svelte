@@ -1,24 +1,29 @@
 <script lang="ts">
   import { m, t } from "../lib/i18n.svelte";
-  import type { ModelEvent, WebLinkListView, WebLinkScope, WebLinksServerView } from "../lib/types";
+  import InlineConfirm from "./InlineConfirm.svelte";
+  import type { ModelEvent, WebLinkListView, WebLinkRowView, WebLinkScope, WebLinksServerView, WebLinkText } from "../lib/types";
 
   let { servers, send, title }: { servers: WebLinksServerView[]; send: (e: ModelEvent) => void; title: string } = $props();
 
   const titleId = $props.id();
 
-  /** The add form's fields, per list. */
-  let drafts = $state<Record<string, { prefix: string; url: string }>>({});
-  const key = (server: string, scope: WebLinkScope) => `${server}\u0000${scope}`;
-  const draft = (server: string, scope: WebLinkScope) => drafts[key(server, scope)] ?? { prefix: "", url: "" };
-  const setDraft = (server: string, scope: WebLinkScope, change: Partial<{ prefix: string; url: string }>) =>
-    (drafts[key(server, scope)] = { ...draft(server, scope), ...change });
+  /** A row's field was typed into (nothing is stored), or is done and its list is to be stored. */
+  /** Enter, unless the input method is taking it to finish its composition. */
+  const entered = (e: KeyboardEvent) => e.key === "Enter" && !e.isComposing && e.keyCode !== 229;
 
-  function add(e: SubmitEvent, server: string, scope: WebLinkScope) {
+  function row(event: "WebLinkTyped" | "WebLinkEdited", server: string, scope: WebLinkScope, link: WebLinkRowView, change: Partial<WebLinkText>) {
+    const { id, prefix, url } = { ...link, ...change };
+    send({ [event]: { server, scope, id, prefix, url } } as ModelEvent);
+  }
+
+  function typeNew(server: string, scope: WebLinkScope, list: WebLinkListView, change: Partial<WebLinkText>) {
+    send({ WebLinkNewTyped: { server, scope, ...list.new, ...change } });
+  }
+
+  function add(e: SubmitEvent, server: string, scope: WebLinkScope, list: WebLinkListView) {
     e.preventDefault();
-    const d = draft(server, scope);
-    if (d.prefix === "" && d.url === "") return;
-    send({ WebLinkAdded: { server, scope, prefix: d.prefix, url: d.url } });
-    setDraft(server, scope, { prefix: "", url: "" });
+    if (list.new.prefix === "" && list.new.url === "") return;
+    send({ WebLinkAdded: { server, scope, ...list.new } });
   }
 
   /** Svelte action: the field takes the keyboard focus when `on` becomes true (the row "Add a web link for me…" added). */
@@ -55,53 +60,65 @@
         <div class="web-links-list" role="group" aria-label={listTitle(scope, list)}>
           <h3>{listTitle(scope, list)}</h3>
           <ul class="web-links">
-            {#each list.rows as row, index (index)}
+            {#each list.rows as link, index (link.id)}
               <li class:matched={server.test?.matched?.scope === scope && server.test.matched.index === index}>
                 <label>
                   <span class="sr-only">{t("ui-settings-web-links-prefix")}</span>
                   <input
-                    value={row.prefix}
+                    value={link.prefix}
                     readonly={!list.editable}
-                    aria-invalid={row.prefix_error ? "true" : undefined}
-                    oninput={(e) => send({ WebLinkEdited: { server: server.url, scope, index, prefix: e.currentTarget.value, url: row.url } })}
+                    aria-invalid={link.prefix_error ? "true" : undefined}
+                    oninput={(e) => row("WebLinkTyped", server.url, scope, link, { prefix: e.currentTarget.value })}
+                    onchange={(e) => row("WebLinkEdited", server.url, scope, link, { prefix: e.currentTarget.value })}
+                    onkeydown={(e) => entered(e) && row("WebLinkEdited", server.url, scope, link, { prefix: e.currentTarget.value })}
                   />
                 </label>
                 <label>
                   <span class="sr-only">{t("ui-settings-web-links-url")}</span>
                   <input
-                    value={row.url}
+                    value={link.url}
                     readonly={!list.editable}
-                    aria-invalid={row.url_error ? "true" : undefined}
-                    use:focusWhen={scope === "Own" && server.focused_own_row === index}
-                    oninput={(e) => send({ WebLinkEdited: { server: server.url, scope, index, prefix: row.prefix, url: e.currentTarget.value } })}
+                    aria-invalid={link.url_error ? "true" : undefined}
+                    use:focusWhen={scope === "Own" && server.focused_own_row === link.id}
+                    oninput={(e) => row("WebLinkTyped", server.url, scope, link, { url: e.currentTarget.value })}
+                    onchange={(e) => row("WebLinkEdited", server.url, scope, link, { url: e.currentTarget.value })}
+                    onkeydown={(e) => entered(e) && row("WebLinkEdited", server.url, scope, link, { url: e.currentTarget.value })}
                   />
                 </label>
                 {#if list.editable}
-                  <button type="button" aria-label={t("ui-settings-remove")} onclick={() => send({ WebLinkRemoved: { server: server.url, scope, index } })}>×</button>
+                  <button type="button" aria-label={t("ui-settings-remove")} onclick={() => send({ WebLinkRemoved: { server: server.url, scope, id: link.id } })}>×</button>
                 {/if}
-                {#if row.prefix_error}<small class="query-error">{m(row.prefix_error)}</small>{/if}
-                {#if row.url_error}<small class="query-error">{m(row.url_error)}</small>{/if}
+                {#if link.prefix_error}<small class="query-error">{m(link.prefix_error)}</small>{/if}
+                {#if link.url_error}<small class="query-error">{m(link.url_error)}</small>{/if}
+                {#if list.removal?.id === link.id}
+                  <InlineConfirm
+                    label={m(list.removal.question)}
+                    confirmLabel={m(list.removal.confirm)}
+                    onconfirm={() => send({ WebLinkRemoveConfirmed: { server: server.url, scope } })}
+                    oncancel={() => send({ WebLinkRemoveCancelled: { server: server.url, scope } })}
+                  >
+                    <span>{m(list.removal.question)}</span>
+                  </InlineConfirm>
+                {/if}
               </li>
             {:else}
               <li class="muted">{t("ui-settings-web-links-none")}</li>
             {/each}
           </ul>
           {#if list.editable}
-            <form class="web-links-add" onsubmit={(e) => add(e, server.url, scope)}>
+            <form class="web-links-add" onsubmit={(e) => add(e, server.url, scope, list)}>
               <label>
                 <span class="sr-only">{t("ui-settings-web-links-new-prefix")}</span>
-                <input placeholder="/media" value={draft(server.url, scope).prefix} oninput={(e) => setDraft(server.url, scope, { prefix: e.currentTarget.value })} />
+                <input placeholder="/media" value={list.new.prefix} oninput={(e) => typeNew(server.url, scope, list, { prefix: e.currentTarget.value })} />
               </label>
               <label>
                 <span class="sr-only">{t("ui-settings-web-links-new-url")}</span>
-                <input placeholder="https://files.example/media" value={draft(server.url, scope).url} oninput={(e) => setDraft(server.url, scope, { url: e.currentTarget.value })} />
+                <input placeholder="https://files.example/media" value={list.new.url} oninput={(e) => typeNew(server.url, scope, list, { url: e.currentTarget.value })} />
               </label>
               <button type="submit">{t("ui-settings-web-links-add")}</button>
             </form>
-            <button type="button" disabled={!list.can_save} onclick={() => send({ WebLinksSaveRequested: { server: server.url, scope } })}>
-              {list.saving ? t("ui-settings-web-links-saving") : t("ui-settings-web-links-save")}
-            </button>
-            {#if list.error}<p class="query-error" role="alert">{m(list.error)}</p>{/if}
+            <!-- one line, there from the start: a store that begins as a field is left moves nothing (the focus rule) -->
+            <p class="web-links-status" class:muted={list.saving} class:query-error={!list.saving && !!list.error} aria-live="polite">{list.saving ? t("ui-settings-web-links-saving") : list.error ? m(list.error) : ""}</p>
           {/if}
         </div>
       {/each}

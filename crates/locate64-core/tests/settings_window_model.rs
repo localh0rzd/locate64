@@ -17,10 +17,11 @@ use locate64_core::settings_window::{
     AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
     CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, PickTarget, Platform,
     RootRowId, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
-    ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    ServerConfigPart, ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsCategory,
+    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme, WebLinkField,
+    WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
 };
-use locate64_core::{Config, TransformPreset};
+use locate64_core::{Config, TransformPreset, WebLinkRule};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 
@@ -114,6 +115,8 @@ struct Model {
     calls: VecDeque<AdminCall>,
     /// Commands to the OS timer not answered yet; `true` for a status query.
     timer: VecDeque<bool>,
+    /// Web link stores not answered yet: the list and its length.
+    stores: VecDeque<(WebLinkScope, usize)>,
     /// Executed writes whose answer has not come.
     answers: VecDeque<(u64, Answer)>,
     /// The theme the user chose last, and the global patterns they added.
@@ -183,6 +186,11 @@ impl Model {
         }
         if rng.chance(30) {
             text += "servers = {}\n";
+        } else {
+            // signed in: it has Web links
+            text += &format!(
+                "\n[servers.\"{SERVER}\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"file\"\n"
+            );
         }
         for d in 0..1 + rng.below(3) {
             text += &format!("\n[databases.d{d}]\n");
@@ -222,7 +230,15 @@ impl Model {
             native_thumbnails: true,
             ..Platform::default()
         };
-        let w = SettingsWindow::new(&text, platform).unwrap();
+        let mut w = SettingsWindow::new(&text, platform).unwrap();
+        // the Web links of the signed-in Server are there from the start
+        w.send(Ev::CategoryChosen(SettingsCategory::WebLinks));
+        w.send(Ev::WebLinksLoaded {
+            server: SERVER.into(),
+            admin: vec![WebLinkText::new("/a", "https://s.test/a")],
+            own: vec![WebLinkText::new("/b", "https://s.test/b")],
+        });
+        w.drain_commands();
         let text_known = text.clone();
         Model {
             w,
@@ -233,6 +249,7 @@ impl Model {
             queue: VecDeque::new(),
             calls: VecDeque::new(),
             timer: VecDeque::new(),
+            stores: VecDeque::new(),
             answers: VecDeque::new(),
             theme: None,
             global_added: BTreeSet::new(),
@@ -379,7 +396,8 @@ impl Model {
                 !self.queue.is_empty()
                     || !self.answers.is_empty()
                     || !self.calls.is_empty()
-                    || !self.timer.is_empty(),
+                    || !self.timer.is_empty()
+                    || !self.stores.is_empty(),
                 "the window waits for nothing"
             );
         }
@@ -431,6 +449,10 @@ impl Model {
                 Cmd::AdminRequest { action, .. } => self.calls.push_back(action.call()),
                 Cmd::InstallSchedule { .. } | Cmd::RemoveSchedule => self.timer.push_back(false),
                 Cmd::QuerySchedule => self.timer.push_back(true),
+                Cmd::StoreAdminWebLinks { links, .. } => {
+                    self.check_store(WebLinkScope::Admin, &links)
+                }
+                Cmd::StoreOwnWebLinks { links, .. } => self.check_store(WebLinkScope::Own, &links),
                 Cmd::WriteConfig { id, text, base } => {
                     let ok = self.rng.chance(85);
                     self.steps.push(format!(
@@ -487,6 +509,10 @@ impl Model {
                         self.escaping || self.queue.is_empty() && self.answers.is_empty(),
                         "closed with a write in flight"
                     );
+                    assert!(
+                        self.escaping || self.stores.is_empty(),
+                        "closed with a Web link store in flight"
+                    );
                     assert_eq!(
                         self.w.view().footer.button,
                         FooterButton::Close,
@@ -494,6 +520,125 @@ impl Model {
                     );
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// One store per list at a time, of links the Server can take.
+    fn check_store(&mut self, scope: WebLinkScope, links: &[WebLinkText]) {
+        self.steps.push(format!("  -> store {scope:?} {links:?}"));
+        assert!(
+            self.stores.iter().all(|(s, _)| *s != scope),
+            "two stores of one list at once"
+        );
+        for l in links {
+            assert!(
+                WebLinkRule::new(&l.prefix, &l.url, false).is_ok(),
+                "an invalid link is sent: {l:?}"
+            );
+        }
+        self.stores.push_back((scope, links.len()));
+    }
+
+    fn answer_store(&mut self, result: Result<(), WebLinksFailure>) {
+        if let Some((scope, _)) = self.stores.pop_front() {
+            self.send(Ev::WebLinksStored {
+                server: SERVER.into(),
+                scope,
+                result,
+            });
+        }
+    }
+
+    fn web_link_text(&mut self) -> (String, String) {
+        let prefix = ["", "bad", "/a", "/b", "/c", "/d"][self.rng.below(6)];
+        let n = self.rng.below(6);
+        let url = ["", "ftp://x", "https://f.test/1", "https://f.test/2"]
+            .get(n)
+            .copied();
+        let url = url.unwrap_or("https://f.test/3");
+        (prefix.into(), url.into())
+    }
+
+    /// A step on the Web links of the signed-in Server.
+    fn web_links_step(&mut self) {
+        let server = String::from(SERVER);
+        let scope = [WebLinkScope::Admin, WebLinkScope::Own][self.rng.below(2)];
+        let list = self
+            .w
+            .view()
+            .web_links
+            .and_then(|v| v.servers.into_iter().find(|s| s.url == SERVER))
+            .map(|s| match scope {
+                WebLinkScope::Admin => s.admin,
+                WebLinkScope::Own => s.own,
+            });
+        let ids: Vec<u64> = list.map_or(Vec::new(), |l| l.rows.iter().map(|r| r.id).collect());
+        // now and then one that is gone
+        let id = ids
+            .get(self.rng.below(ids.len() + 1))
+            .copied()
+            .unwrap_or_default();
+        let (prefix, url) = self.web_link_text();
+        match self.rng.below(12) {
+            0 => self.send(Ev::CategoryChosen(SettingsCategory::WebLinks)),
+            1 => {
+                let links = |m: &mut Model| {
+                    (0..m.rng.below(3))
+                        .map(|i| WebLinkText::new(["/a", "/b", "/z"][i], "https://s.test/"))
+                        .collect::<Vec<_>>()
+                };
+                let (admin, own) = (links(self), links(self));
+                self.send(Ev::WebLinksLoaded { server, admin, own });
+            }
+            2 => self.send(Ev::ServerConfigChanged {
+                server,
+                part: ServerConfigPart::WebLinks,
+                database: None,
+            }),
+            3 => self.send(Ev::WebLinkTyped {
+                server,
+                scope,
+                id,
+                prefix,
+                url,
+            }),
+            4 => self.send(Ev::WebLinkEdited {
+                server,
+                scope,
+                id,
+                prefix,
+                url,
+            }),
+            5 => self.send(Ev::WebLinkNewTyped {
+                server,
+                scope,
+                prefix,
+                url,
+            }),
+            6 => self.send(Ev::WebLinkAdded {
+                server,
+                scope,
+                prefix,
+                url,
+            }),
+            7 => self.send(Ev::WebLinkRemoved { server, scope, id }),
+            8 => self.send(Ev::WebLinkRemoveConfirmed { server, scope }),
+            _ => {
+                let at = self
+                    .stores
+                    .front()
+                    .map_or(0, |(_, len)| self.rng.below(*len + 1));
+                let result = match self.rng.below(4) {
+                    0 => Err(WebLinksFailure::Failed),
+                    1 => Err(WebLinksFailure::Rejected(vec![WebLinkFieldError {
+                        index: at,
+                        field: WebLinkField::Url,
+                        problem: WebLinkProblem::InvalidUrl,
+                    }])),
+                    _ => Ok(()),
+                };
+                self.answer_store(result);
             }
         }
     }
@@ -705,7 +850,7 @@ impl Model {
         self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(46);
+        let pick = self.rng.below(61);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -1263,6 +1408,7 @@ impl Model {
                     }),
                 }
             }
+            46..=60 => self.web_links_step(),
             36 => self.send(Ev::FooterPressed),
             37 => self.send(Ev::CloseRequested),
             38 => {
@@ -1512,6 +1658,9 @@ impl Model {
         self.follow_typed_globs();
         for field in std::mem::take(&mut self.typing) {
             self.send(Ev::FieldCommitted { field });
+        }
+        while !self.stores.is_empty() {
+            self.answer_store(Ok(()));
         }
         self.drain();
         if self.known != self.file {

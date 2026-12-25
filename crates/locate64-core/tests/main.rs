@@ -73,6 +73,7 @@ mod settings_window_sync;
 mod settings_window_transforms;
 mod settings_window_web;
 mod settings_window_web_links;
+mod settings_window_web_links_model;
 mod size_filter;
 mod skeleton;
 mod sort_hits;

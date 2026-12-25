@@ -753,3 +753,45 @@ fn a_stopped_update_of_a_server_gives_the_keyboard_back_to_its_line() {
         })
     );
 }
+
+#[test]
+fn removing_a_web_link_is_asked_with_its_action_on_the_button() {
+    use locate64_core::settings_window::{SettingsCategory, WebLinkScope, WebLinkText};
+    let server = "http://srv.test";
+    let doc = "[servers.\"http://srv.test\"]\nusername = \"ann\"\ntoken_id = 7\n";
+    let mut w = SettingsWindow::new(doc, Platform::default()).unwrap();
+    w.send(Ev::CategoryChosen(SettingsCategory::WebLinks));
+    w.send(Ev::WebLinksLoaded {
+        server: server.into(),
+        admin: vec![],
+        own: vec![WebLinkText::new("/srv/me", "https://me.example/")],
+    });
+    let id = w.view().web_links.unwrap().servers[0].own.rows[0].id;
+    w.send(Ev::WebLinkRemoved {
+        server: server.into(),
+        scope: WebLinkScope::Own,
+        id,
+    });
+    let view = w.view();
+    let p = pick(&bare(&view)).unwrap();
+    assert_eq!(
+        p.key,
+        PromptKey::WebLinkRemoval(server.into(), WebLinkScope::Own)
+    );
+    assert_eq!(p.action, "Remove web link");
+    assert!(p.text.contains("/srv/me"), "{}", p.text);
+    assert_eq!(
+        outcome(&p.key, Answer::Action),
+        Outcome::Event(Ev::WebLinkRemoveConfirmed {
+            server: server.into(),
+            scope: WebLinkScope::Own,
+        })
+    );
+    assert_eq!(
+        outcome(&p.key, Answer::Cancel),
+        Outcome::Event(Ev::WebLinkRemoveCancelled {
+            server: server.into(),
+            scope: WebLinkScope::Own,
+        })
+    );
+}

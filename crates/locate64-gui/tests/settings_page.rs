@@ -242,10 +242,11 @@ fn the_wizard_moving_the_category_keeps_the_web_links_edits() {
         admin: vec![WebLinkText::new("/srv", "https://files.example/")],
         own: vec![],
     });
+    let id = w.view().web_links.unwrap().servers[0].admin.rows[0].id;
     w.send(Ev::WebLinkEdited {
         server: SRV.into(),
         scope: WebLinkScope::Admin,
-        index: 0,
+        id,
         prefix: "/srv".into(),
         url: "https://edited.example/".into(),
     });

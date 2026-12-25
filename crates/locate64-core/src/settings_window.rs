@@ -96,10 +96,11 @@ pub use sync_options::{
     SyncDatabaseInfo, SyncDatabaseView, SyncIndexDeletion, SyncOption, SyncServerView,
 };
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
-use web_links::WebLinksSection;
+use web_links::{WebLinkChange, WebLinksSection};
 pub use web_links::{
-    WebLinkField, WebLinkFieldError, WebLinkListView, WebLinkMatch, WebLinkProblem, WebLinkRowView,
-    WebLinkScope, WebLinkTestView, WebLinkText, WebLinksFailure, WebLinksServerView, WebLinksView,
+    WebLinkField, WebLinkFieldError, WebLinkListView, WebLinkMatch, WebLinkProblem,
+    WebLinkRemovalView, WebLinkRowView, WebLinkScope, WebLinkTestView, WebLinkText,
+    WebLinksFailure, WebLinksServerView, WebLinksView,
 };
 use wizard::FolderWizard;
 pub use wizard::{
@@ -931,8 +932,10 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL.
         server: String,
     },
-    /// A link was added at the end of a list. Ignored for a list the viewer
-    /// may not edit (the Admin's, for a User) and until the lists loaded.
+    /// A list's add form was confirmed: the row is added at the end and, when
+    /// valid, the list stored. This and the other events of a list up to
+    /// `WebLinkRemoveCancelled` are ignored for a list the viewer may not edit
+    /// (the Admin's, for a User) and until the lists loaded.
     WebLinkAdded {
         /// The Server's base URL.
         server: String,
@@ -943,32 +946,64 @@ pub enum SettingsWindowEvent {
         /// The URL as typed.
         url: String,
     },
-    /// The link at `index` was edited. Rows with a problem stay in the list,
-    /// marked (`WebLinkRowView`).
-    WebLinkEdited {
+    /// A list's add form was typed into: it is pending while it holds text.
+    WebLinkNewTyped {
         /// The Server's base URL.
         server: String,
         /// The list.
         scope: WebLinkScope,
-        /// The row.
-        index: usize,
         /// The prefix as typed.
         prefix: String,
         /// The URL as typed.
         url: String,
     },
-    /// The link at `index` was deleted.
+    /// A row was typed into: it is pending, nothing is sent.
+    WebLinkTyped {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+        /// The row (`WebLinkRowView::id`).
+        id: u64,
+        /// The prefix as typed.
+        prefix: String,
+        /// The URL as typed.
+        url: String,
+    },
+    /// The row's edit was committed (Return or the focus leaving): the list
+    /// is stored, after the store already on its way. A row with a problem
+    /// stays, marked (`WebLinkRowView`), and its text is not sent.
+    WebLinkEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+        /// The row (`WebLinkRowView::id`).
+        id: u64,
+        /// The prefix as typed.
+        prefix: String,
+        /// The URL as typed.
+        url: String,
+    },
+    /// The Remove button of a row: the user is asked
+    /// (`WebLinkListView::removal`).
     WebLinkRemoved {
         /// The Server's base URL.
         server: String,
         /// The list.
         scope: WebLinkScope,
-        /// The row.
-        index: usize,
+        /// The row (`WebLinkRowView::id`).
+        id: u64,
     },
-    /// Save was pressed on a list. Emits `StoreAdminWebLinks` or
-    /// `StoreOwnWebLinks` when the list is edited and every row is valid.
-    WebLinksSaveRequested {
+    /// The removal was confirmed: the list is stored without the row.
+    WebLinkRemoveConfirmed {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+    },
+    /// The removal was cancelled.
+    WebLinkRemoveCancelled {
         /// The Server's base URL.
         server: String,
         /// The list.
@@ -3861,10 +3896,12 @@ impl SettingsWindow {
                 self.remap.edit_new_rule(server, from, to)
             }
             SettingsWindowEvent::WebLinksLoaded { server, admin, own } => {
-                self.web_links.loaded(&server, admin, own)
+                let again = self.web_links.loaded(&server, admin, own);
+                self.commands.extend(again);
             }
             SettingsWindowEvent::WebLinksLoadFailed { server } => {
-                self.web_links.load_failed(&server)
+                let again = self.web_links.load_failed(&server);
+                self.commands.extend(again);
             }
             SettingsWindowEvent::WebLinksReloadRequested { server } => {
                 if self.web_links_listed(&server) {
@@ -3877,33 +3914,47 @@ impl SettingsWindow {
                 scope,
                 prefix,
                 url,
-            } => self.edit_web_links(&server, scope, |rows| {
-                rows.push(WebLinkText::new(prefix, url))
-            }),
+            } => {
+                let link = WebLinkText::new(prefix, url);
+                self.web_links_change(&server, scope, WebLinkChange::Add(link))
+            }
+            SettingsWindowEvent::WebLinkNewTyped {
+                server,
+                scope,
+                prefix,
+                url,
+            } => {
+                let link = WebLinkText::new(prefix, url);
+                self.web_links_change(&server, scope, WebLinkChange::NewTyped(link))
+            }
+            SettingsWindowEvent::WebLinkTyped {
+                server,
+                scope,
+                id,
+                prefix,
+                url,
+            } => {
+                let link = WebLinkText::new(prefix, url);
+                self.web_links_change(&server, scope, WebLinkChange::Typed(id, link))
+            }
             SettingsWindowEvent::WebLinkEdited {
                 server,
                 scope,
-                index,
+                id,
                 prefix,
                 url,
-            } => self.edit_web_links(&server, scope, |rows| {
-                if let Some(row) = rows.get_mut(index) {
-                    *row = WebLinkText::new(prefix, url);
-                }
-            }),
-            SettingsWindowEvent::WebLinkRemoved {
-                server,
-                scope,
-                index,
-            } => self.edit_web_links(&server, scope, |rows| {
-                if index < rows.len() {
-                    rows.remove(index);
-                }
-            }),
-            SettingsWindowEvent::WebLinksSaveRequested { server, scope } => {
-                let editable = self.web_links_editable(&server, scope);
-                let command = self.web_links.save(&server, scope, editable);
-                self.commands.extend(command);
+            } => {
+                let link = WebLinkText::new(prefix, url);
+                self.web_links_change(&server, scope, WebLinkChange::Commit(id, link))
+            }
+            SettingsWindowEvent::WebLinkRemoved { server, scope, id } => {
+                self.web_links_change(&server, scope, WebLinkChange::Remove(id))
+            }
+            SettingsWindowEvent::WebLinkRemoveConfirmed { server, scope } => {
+                self.web_links_change(&server, scope, WebLinkChange::RemoveConfirmed)
+            }
+            SettingsWindowEvent::WebLinkRemoveCancelled { server, scope } => {
+                self.web_links_change(&server, scope, WebLinkChange::RemoveCancelled)
             }
             SettingsWindowEvent::WebLinksStored {
                 server,
@@ -3918,13 +3969,13 @@ impl SettingsWindow {
                             .and_then(|w| w.link_stored(&result))
                     })
                     .flatten();
-                self.web_links.stored(&server, scope, result);
-                match wizard_done {
-                    Some(true) => self.close_wizard_done(),
-                    // the refused link is no edit of the Web links list
-                    Some(false) => self.web_links.discard_admin_edits(&server),
-                    None => {}
+                let failed = result.is_err();
+                let commands = self.web_links.stored(&server, scope, result);
+                self.commands.extend(commands);
+                if wizard_done == Some(true) {
+                    self.close_wizard_done();
                 }
+                self.web_link_answered(failed);
             }
             SettingsWindowEvent::WebLinkTestPathEdited { server, path } => {
                 self.web_links.set_test_path(&server, path)
@@ -7153,7 +7204,7 @@ impl SettingsWindow {
             }
             ServerConfigPart::WebLinks => {
                 if self.web_links_listed(server) {
-                    let command = self.web_links.reload_if_clean(server);
+                    let command = self.web_links.refresh(server);
                     self.commands.extend(command);
                 }
             }
@@ -7186,14 +7237,10 @@ impl SettingsWindow {
             .is_some_and(|(_, admin)| scope == WebLinkScope::Own || *admin)
     }
 
-    fn edit_web_links(
-        &mut self,
-        server: &str,
-        scope: WebLinkScope,
-        change: impl FnOnce(&mut Vec<WebLinkText>),
-    ) {
+    fn web_links_change(&mut self, server: &str, scope: WebLinkScope, change: WebLinkChange) {
         let editable = self.web_links_editable(server, scope);
-        self.web_links.edit(server, scope, editable, change);
+        let command = self.web_links.change(server, scope, editable, change);
+        self.commands.extend(command);
     }
 
     /// Asks for the lists of each Server listed and not asked yet, once the

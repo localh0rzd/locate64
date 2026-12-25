@@ -135,7 +135,7 @@ locate64 can link directly to the matching files and folders from search results
 For example, if a Database uses `/media` as its Published path and your file
 server exposes it at `https://files.example.net/media`, go to **Settings →
 Opening files → Web links**. Under **Links for everyone**, add the path prefix
-`/media` and web address `https://files.example.net/media`, then save.
+`/media` and web address `https://files.example.net/media`, then press **Add**.
 
 Users can now choose **Open in browser** or **Open web folder in browser** on
 matching results. The file service handles its own access permissions. See

@@ -3,12 +3,13 @@
 
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    Platform, SettingsCategory, SettingsWindow, SettingsWindowCommand as Cmd,
+    Platform, ServerConfigPart, SettingsCategory, SettingsWindow, SettingsWindowCommand as Cmd,
     SettingsWindowEvent as Ev, WebLinkField, WebLinkFieldError, WebLinkProblem, WebLinkScope,
     WebLinkText, WebLinksFailure,
 };
+use locate64_gui::settings_prompt::web_link_removal;
 use locate64_gui::settings_web_links_rows::{
-    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note, event, lines,
+    RowKeys, WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note, event, lines,
 };
 
 const SRV: &str = "http://srv.test";
@@ -100,7 +101,7 @@ fn choosing_the_category_shows_loading_then_the_lists() {
             WebLinkKind::Row,
             WebLinkKind::Heading,
             WebLinkKind::AddForm,
-            WebLinkKind::Tools,
+            WebLinkKind::Status,
             WebLinkKind::TestPath,
         ]
     );
@@ -138,13 +139,13 @@ fn a_user_sees_the_admins_list_read_only_and_edits_their_own() {
     let own_row = of_kind(&w, WebLinkKind::Row, 1);
     assert_eq!(own_row.0.scope, Some(WebLinkScope::Own));
     assert!(own_row.1.editable);
-    // an add form and Save only on the list that can be edited
+    // an add form only on the list that can be edited
     let forms: Vec<_> = shown(&w)
         .into_iter()
-        .filter(|(_, l)| matches!(l.kind, WebLinkKind::AddForm | WebLinkKind::Tools))
+        .filter(|(_, l)| l.kind == WebLinkKind::AddForm)
         .map(|(r, _)| r.scope)
         .collect();
-    assert_eq!(forms, [Some(WebLinkScope::Own), Some(WebLinkScope::Own)]);
+    assert_eq!(forms, [Some(WebLinkScope::Own)]);
 }
 
 #[test]
@@ -153,136 +154,139 @@ fn the_admin_edits_the_admins_list_too() {
     assert!(of_kind(&w, WebLinkKind::Row, 0).1.editable);
     let forms = shown(&w)
         .into_iter()
-        .filter(|(_, l)| l.kind == WebLinkKind::Tools)
+        .filter(|(_, l)| l.kind == WebLinkKind::AddForm)
         .count();
     assert_eq!(forms, 2);
 }
 
-#[test]
-fn typing_in_a_row_edits_it_in_the_model_and_an_unchanged_text_sends_nothing() {
-    let mut w = opened(false);
-    let row = of_kind(&w, WebLinkKind::Row, 1);
-    assert_eq!(
-        event(&row, WebLinkAct::PrefixEdited("/srv/me".into())),
-        None
-    );
-    assert_eq!(
-        event(&row, WebLinkAct::UrlEdited("https://me.example/".into())),
-        None
-    );
-    let edit = event(&row, WebLinkAct::UrlEdited("https://new.example/".into())).unwrap();
-    assert_eq!(
-        edit,
-        Ev::WebLinkEdited {
-            server: SRV.into(),
-            scope: WebLinkScope::Own,
-            index: 0,
-            prefix: "/srv/me".into(),
-            url: "https://new.example/".into(),
-        }
-    );
-    w.send(edit);
-    let row = of_kind(&w, WebLinkKind::Row, 1);
-    assert_eq!(row.1.url, "https://new.example/");
-    let edit = event(&row, WebLinkAct::PrefixEdited("/srv/other".into())).unwrap();
-    w.send(edit);
-    let row = of_kind(&w, WebLinkKind::Row, 1);
-    assert_eq!(
-        (row.1.prefix.as_str(), row.1.url.as_str()),
-        ("/srv/other", "https://new.example/")
-    );
+fn typed(prefix: &str, url: &str) -> WebLinkAct {
+    WebLinkAct::Typed {
+        prefix: prefix.into(),
+        url: url.into(),
+    }
+}
+
+fn commit(prefix: &str, url: &str) -> WebLinkAct {
+    WebLinkAct::Commit {
+        prefix: prefix.into(),
+        url: url.into(),
+    }
+}
+
+/// The row's URL is left with `url` in it.
+fn committed(w: &mut SettingsWindow, url: &str) {
+    let row = of_kind(w, WebLinkKind::Row, 1);
+    w.send(event(&row, commit("/srv/me", url)).unwrap());
+}
+
+fn stored(w: &mut SettingsWindow, result: Result<(), WebLinksFailure>) {
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope: WebLinkScope::Own,
+        result,
+    });
+}
+
+fn own_store(links: &[(&str, &str)]) -> Cmd {
+    Cmd::StoreOwnWebLinks {
+        server: SRV.into(),
+        storage: TokenStorage::File,
+        pin: None,
+        links: links.iter().map(|(p, u)| link(p, u)).collect(),
+    }
 }
 
 #[test]
-fn a_row_with_a_wrong_field_is_marked_and_blocks_save() {
+fn typing_in_a_row_reaches_the_model_and_leaving_it_stores_the_list() {
     let mut w = opened(false);
     let row = of_kind(&w, WebLinkKind::Row, 1);
-    w.send(event(&row, WebLinkAct::UrlEdited("ftp://x/".into())).unwrap());
+    assert_eq!(event(&row, typed("/srv/me", "https://me.example/")), None);
+    let edit = event(&row, typed("/srv/me", "https://new.example/")).unwrap();
+    w.send(edit);
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        of_kind(&w, WebLinkKind::Row, 1).1.url,
+        "https://new.example/"
+    );
+    committed(&mut w, "https://new.example/");
+    assert_eq!(
+        w.drain_commands(),
+        [own_store(&[("/srv/me", "https://new.example/")])]
+    );
+    assert!(of_kind(&w, WebLinkKind::Status, 0).1.saving);
+    stored(&mut w, Ok(()));
+    assert!(!of_kind(&w, WebLinkKind::Status, 0).1.saving);
+}
+
+#[test]
+fn a_row_with_a_wrong_field_is_marked_and_not_sent() {
+    let mut w = opened(false);
+    committed(&mut w, "ftp://x/");
     let row = of_kind(&w, WebLinkKind::Row, 1);
     assert!(!row.1.url_error.is_empty());
     assert!(row.1.prefix_error.is_empty());
-    assert!(!of_kind(&w, WebLinkKind::Tools, 0).1.can_save);
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]
-fn add_remove_and_save_make_the_matching_events_and_commands() {
+fn the_add_form_shows_what_the_model_holds_and_adds_it() {
     let mut w = opened(false);
     let form = of_kind(&w, WebLinkKind::AddForm, 0);
     // an empty form adds nothing
-    assert_eq!(
-        event(
-            &form,
-            WebLinkAct::Add {
-                prefix: String::new(),
-                url: String::new()
-            }
-        ),
-        None
-    );
-    w.send(
-        event(
-            &form,
-            WebLinkAct::Add {
-                prefix: "/docs".into(),
-                url: "https://docs.example/".into(),
-            },
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        shown(&w)
-            .iter()
-            .filter(|(_, l)| l.kind == WebLinkKind::Row)
-            .count(),
-        3
-    );
-    let remove = event(&of_kind(&w, WebLinkKind::Row, 1), WebLinkAct::Remove).unwrap();
-    w.send(remove);
-    let save_line = of_kind(&w, WebLinkKind::Tools, 0);
-    assert!(save_line.1.can_save);
-    w.send(event(&save_line, WebLinkAct::Save).unwrap());
+    let add = |prefix: &str, url: &str| WebLinkAct::Add {
+        prefix: prefix.into(),
+        url: url.into(),
+    };
+    assert_eq!(event(&form, add("", "")), None);
+    let typing = WebLinkAct::NewTyped {
+        prefix: "/docs".into(),
+        url: String::new(),
+    };
+    w.send(event(&form, typing).unwrap());
+    assert_eq!(of_kind(&w, WebLinkKind::AddForm, 0).1.prefix, "/docs");
+    w.send(event(&form, add("/docs", "https://docs.example/")).unwrap());
+    assert_eq!(of_kind(&w, WebLinkKind::AddForm, 0).1.prefix, "");
     assert_eq!(
         w.drain_commands(),
-        vec![Cmd::StoreOwnWebLinks {
-            server: SRV.into(),
-            storage: TokenStorage::File,
-            pin: None,
-            links: vec![link("/docs", "https://docs.example/")],
-        }]
+        [own_store(&[
+            ("/srv/me", "https://me.example/"),
+            ("/docs", "https://docs.example/")
+        ])]
     );
-    assert!(of_kind(&w, WebLinkKind::Tools, 0).1.saving);
+}
+
+#[test]
+fn remove_asks_and_the_answer_decides() {
+    let mut w = opened(false);
+    let remove = event(&of_kind(&w, WebLinkKind::Row, 1), WebLinkAct::Remove).unwrap();
+    w.send(remove);
+    assert!(w.drain_commands().is_empty());
+    let asked = web_link_removal(&w.view(), SRV, WebLinkScope::Own).cloned();
+    assert_eq!(
+        Some(asked.unwrap().id),
+        of_kind(&w, WebLinkKind::Row, 1).0.id
+    );
 }
 
 #[test]
 fn the_servers_field_errors_show_beside_their_row_and_a_failed_store_says_so() {
     let mut w = opened(false);
-    let save = of_kind(&w, WebLinkKind::Row, 1);
-    w.send(event(&save, WebLinkAct::UrlEdited("https://b.example/".into())).unwrap());
-    let tools = of_kind(&w, WebLinkKind::Tools, 0);
-    w.send(event(&tools, WebLinkAct::Save).unwrap());
+    committed(&mut w, "https://b.example/");
     w.drain_commands();
-    w.send(Ev::WebLinksStored {
-        server: SRV.into(),
-        scope: WebLinkScope::Own,
-        result: Err(WebLinksFailure::Rejected(vec![WebLinkFieldError {
+    stored(
+        &mut w,
+        Err(WebLinksFailure::Rejected(vec![WebLinkFieldError {
             index: 0,
             field: WebLinkField::Url,
             problem: WebLinkProblem::InvalidUrl,
         }])),
-    });
+    );
     assert!(!of_kind(&w, WebLinkKind::Row, 1).1.url_error.is_empty());
     let mut w = opened(false);
-    let row = of_kind(&w, WebLinkKind::Row, 1);
-    w.send(event(&row, WebLinkAct::UrlEdited("https://b.example/".into())).unwrap());
-    let tools = of_kind(&w, WebLinkKind::Tools, 0);
-    w.send(event(&tools, WebLinkAct::Save).unwrap());
+    committed(&mut w, "https://b.example/");
     w.drain_commands();
-    w.send(Ev::WebLinksStored {
-        server: SRV.into(),
-        scope: WebLinkScope::Own,
-        result: Err(WebLinksFailure::Failed),
-    });
-    assert!(!of_kind(&w, WebLinkKind::Tools, 0).1.note.is_empty());
+    stored(&mut w, Err(WebLinksFailure::Failed));
+    assert!(!of_kind(&w, WebLinkKind::Status, 0).1.note.is_empty());
 }
 
 #[test]
@@ -356,4 +360,92 @@ fn an_empty_page_says_what_web_links_are_for_and_what_is_missing() {
     // with lines, or on another page, there is no note
     assert_eq!(empty_note(&opened(false).view()), "");
     assert_eq!(empty_note(&window(false).view()), "");
+}
+
+/// The window updates its lines in place: a line that came and went with a
+/// store would hand the focused field of a later line to another row.
+#[test]
+fn a_store_on_its_way_moves_no_line() {
+    let mut w = opened(true);
+    let before = kinds(&w);
+    let row = of_kind(&w, WebLinkKind::Row, 0);
+    w.send(event(&row, commit("/srv", "https://other.example/")).unwrap());
+    assert_eq!(kinds(&w), before);
+    w.send(Ev::WebLinksStored {
+        server: SRV.into(),
+        scope: WebLinkScope::Admin,
+        result: Err(WebLinksFailure::Failed),
+    });
+    assert_eq!(kinds(&w), before);
+}
+
+#[test]
+fn a_lines_control_names_its_row_after_the_lists_were_read_anew() {
+    let mut w = opened(true);
+    let row = of_kind(&w, WebLinkKind::Row, 0);
+    // someone else put a link before it
+    w.send(Ev::ServerConfigChanged {
+        server: SRV.into(),
+        part: ServerConfigPart::WebLinks,
+        database: None,
+    });
+    w.send(Ev::WebLinksLoaded {
+        server: SRV.into(),
+        admin: vec![
+            link("/new", "https://new.example/"),
+            link("/srv", "https://files.example/"),
+        ],
+        own: vec![link("/srv/me", "https://me.example/")],
+    });
+    assert_eq!(of_kind(&w, WebLinkKind::Row, 1).0, row.0);
+    w.send(event(&row, commit("/srv", "https://mine.example/")).unwrap());
+    let rows: Vec<String> = shown(&w)
+        .into_iter()
+        .filter(|(_, l)| l.kind == WebLinkKind::Row)
+        .map(|(_, l)| l.url)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "https://new.example/",
+            "https://mine.example/",
+            "https://me.example/"
+        ]
+    );
+}
+
+#[test]
+fn a_rows_number_finds_its_line_wherever_the_row_moved() {
+    let mut w = opened(true);
+    let mut keys = RowKeys::default();
+    let before = shown(&w);
+    let row = of_kind(&w, WebLinkKind::Row, 0).0;
+    let key = keys.key(&row);
+    assert_eq!(keys.key(&row), key, "a row keeps its number");
+    assert_eq!(keys.row(&before, key).unwrap().0, row);
+    w.send(Ev::ServerConfigChanged {
+        server: SRV.into(),
+        part: ServerConfigPart::WebLinks,
+        database: None,
+    });
+    w.send(Ev::WebLinksLoaded {
+        server: SRV.into(),
+        admin: vec![
+            link("/new", "https://new.example/"),
+            link("/srv", "https://files.example/"),
+        ],
+        own: vec![link("/srv/me", "https://me.example/")],
+    });
+    let after = shown(&w);
+    assert_eq!(
+        keys.row(&after, key).unwrap().1.url,
+        "https://files.example/"
+    );
+    // the same id in the other list is another row
+    let own = after
+        .iter()
+        .find(|(r, l)| l.kind == WebLinkKind::Row && r.scope == Some(WebLinkScope::Own))
+        .unwrap();
+    assert_ne!(keys.key(&own.0), key);
+    assert!(keys.row(&after, -1).is_none());
 }

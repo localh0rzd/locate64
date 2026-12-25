@@ -20,7 +20,9 @@ use crate::settings_credentials_rows::{CredAct, CredKind, CredLine, CredRef, Cre
 use crate::settings_prefs_rows::{CLEAR_HISTORY_PROMPT, clear_confirmed_event};
 use crate::settings_sync_rows::DeletionPrompt;
 use crate::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UserRow};
-use locate64_core::settings_window::{SettingsWindowEvent as Ev, ViewState};
+use locate64_core::settings_window::{
+    SettingsWindowEvent as Ev, ViewState, WebLinkRemovalView, WebLinkScope,
+};
 
 /// What a prompt is about; the window maps it, with the [`Answer`], to the
 /// event or row action to run. Line numbers are indexes into the lists given
@@ -41,6 +43,8 @@ pub enum PromptKey {
     RootRemoval,
     /// Deleting a Synced index.
     SyncDeletion,
+    /// Removing a Web link (its Server and list).
+    WebLinkRemoval(String, WebLinkScope),
     /// Clearing the History.
     ClearHistory,
     /// Deleting a Server's Database (an admin line).
@@ -129,6 +133,22 @@ fn ask(key: PromptKey, title: &str, text: String, action: &str) -> Prompt {
     }
 }
 
+/// The removal asked about in a Server's list.
+pub fn web_link_removal<'a>(
+    view: &'a ViewState,
+    server: &str,
+    scope: WebLinkScope,
+) -> Option<&'a WebLinkRemovalView> {
+    let lists = view.web_links.as_ref()?;
+    let server = lists.servers.iter().find(|s| s.url == server)?;
+    match scope {
+        WebLinkScope::Admin => &server.admin,
+        WebLinkScope::Own => &server.own,
+    }
+    .removal
+    .as_ref()
+}
+
 /// The prompt to show now, if any. Several may be pending; the first of
 /// this order shows, the next once it is answered.
 // TODO(fluent)
@@ -201,6 +221,19 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
             p.text.clone(),
             "Delete Synced Index",
         ));
+    }
+    for server in view.web_links.iter().flat_map(|w| &w.servers) {
+        for scope in [WebLinkScope::Admin, WebLinkScope::Own] {
+            if let Some(removal) = web_link_removal(view, &server.url, scope) {
+                let confirm = message_text(&removal.confirm);
+                return Some(ask(
+                    PromptKey::WebLinkRemoval(server.url.clone(), scope),
+                    &confirm,
+                    message_text(&removal.question),
+                    &confirm,
+                ));
+            }
+        }
     }
     if view.history.clear_pending {
         return Some(ask(
@@ -370,6 +403,14 @@ pub fn outcome(key: &PromptKey, answer: Answer) -> Outcome {
         PromptKey::StopUpdate => Outcome::StopUpdate { stop: act },
         PromptKey::RootRemoval => Outcome::RootRemoval { remove: act },
         PromptKey::SyncDeletion => Outcome::SyncDeletion { delete: act },
+        PromptKey::WebLinkRemoval(server, scope) => {
+            let (server, scope) = (server.clone(), *scope);
+            Outcome::Event(if act {
+                Ev::WebLinkRemoveConfirmed { server, scope }
+            } else {
+                Ev::WebLinkRemoveCancelled { server, scope }
+            })
+        }
         PromptKey::ClearHistory => Outcome::Event(clear_confirmed_event(act)),
         PromptKey::AdminDelete(i) | PromptKey::AdminStop(i) => {
             Outcome::Admin(*i, if act { Act::Confirm } else { Act::Keep })

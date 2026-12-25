@@ -1031,6 +1031,11 @@ pub fn message_text(message: &Message) -> String {
         "settings-web-links-error-duplicate-prefix" => {
             "Another link already uses this path".into()
         }
+        "settings-web-links-remove" => "Remove web link".into(),
+        "settings-web-links-remove-question" => format!(
+            "Remove the web link for {}?",
+            arg_text(&message.args, "prefix")
+        ),
         "settings-web-links-error-store" => "The links could not be saved".into(),
         "settings-web-links-error-load" => "The links could not be loaded".into(),
         "ui-wizard-title-add" => "Add a folder".into(),
@@ -1082,9 +1087,6 @@ pub fn message_text(message: &Message) -> String {
         "settings-wizard-reason-web-links-loading" => "The web links are being loaded.".into(),
         "settings-wizard-reason-web-links-failed" => {
             "The web links could not be loaded.".into()
-        }
-        "settings-wizard-reason-web-links-unsaved" => {
-            "Save or discard your edits in Web links first.".into()
         }
         "settings-wizard-reason-web-links-saving" => {
             "The web links are being saved. Try again in a moment.".into()
@@ -1184,6 +1186,9 @@ pub fn message_text(message: &Message) -> String {
         "settings-pending-public-url" => format!("The Public URL of {}", arg_text(&message.args, "server")),
         "settings-pending-global-exclusion" => "A new Global exclusion".into(),
         "settings-pending-server-global-exclusion" => format!("A new Global exclusion on {}", arg_text(&message.args, "server")),
+        "settings-pending-web-link" => {
+            format!("A Web link on {}", arg_text(&message.args, "server"))
+        }
         "settings-pending-remap-rule" => format!("A Remap rule for {}", arg_text(&message.args, "server")),
         "settings-pending-database-form" => format!("The Database form for {}", arg_text(&message.args, "server")),
         "settings-pending-access-rule-form" => format!("The Access rule form for {}", arg_text(&message.args, "server")),

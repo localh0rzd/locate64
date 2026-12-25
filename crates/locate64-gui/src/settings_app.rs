@@ -48,6 +48,7 @@ use locate64_gui::settings_prefs_rows::{
 };
 use locate64_gui::settings_prompt::{
     Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
+    web_link_removal,
 };
 use locate64_gui::settings_remap_rows::{
     RemapAct, RemapKind, RemapLabels, RemapLine, RemapRef, event as remap_event,
@@ -66,7 +67,7 @@ use locate64_gui::settings_sync_rows::{
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
 use locate64_gui::settings_web_links_rows::{
-    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note as web_links_note,
+    RowKeys, WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note as web_links_note,
     event as web_link_event, lines as web_link_lines_of,
 };
 use locate64_gui::settings_wizard_page as wizard_page;
@@ -179,6 +180,7 @@ struct Open {
     remap_lines: Rc<VecModel<RemapLineData>>,
     /// What each line of the Web links section stands for.
     web_link_shown: Vec<(WebLinkRef, WebLinkLine)>,
+    web_link_keys: RowKeys,
     remap_shown: Vec<(RemapRef, RemapLine)>,
     categories: Rc<VecModel<CategoryRowData>>,
     /// The add-folder wizard's own window, owned by this one.
@@ -540,6 +542,7 @@ pub fn open(env: &Environment) {
             sync_prompt: None,
             web_link_lines,
             web_link_shown: Vec::new(),
+            web_link_keys: RowKeys::default(),
             remap_lines,
             remap_shown: Vec::new(),
             categories,
@@ -872,14 +875,38 @@ fn wire(ui: &SettingsWindow) {
         web_link_act(
             i,
             match act {
-                UiWebLinkAct::Remove => WebLinkAct::Remove,
-                UiWebLinkAct::Save => WebLinkAct::Save,
                 UiWebLinkAct::Retry => WebLinkAct::Retry,
             },
         )
     });
-    ui.on_web_link_prefix_edited(|i, text| web_link_act(i, WebLinkAct::PrefixEdited(text.into())));
-    ui.on_web_link_url_edited(|i, text| web_link_act(i, WebLinkAct::UrlEdited(text.into())));
+    ui.on_web_link_remove(|row| web_link_row_act(row, WebLinkAct::Remove));
+    ui.on_web_link_typed(|row, prefix, url| {
+        web_link_row_act(
+            row,
+            WebLinkAct::Typed {
+                prefix: prefix.into(),
+                url: url.into(),
+            },
+        )
+    });
+    ui.on_web_link_committed(|row, prefix, url| {
+        web_link_row_act(
+            row,
+            WebLinkAct::Commit {
+                prefix: prefix.into(),
+                url: url.into(),
+            },
+        )
+    });
+    ui.on_web_link_new_typed(|i, prefix, url| {
+        web_link_act(
+            i,
+            WebLinkAct::NewTyped {
+                prefix: prefix.into(),
+                url: url.into(),
+            },
+        )
+    });
     ui.on_web_link_test_edited(|i, text| web_link_act(i, WebLinkAct::TestEdited(text.into())));
     ui.on_web_link_added(|i, prefix, url| {
         web_link_act(
@@ -1470,11 +1497,24 @@ fn render(open: &mut Open, view: &model::ViewState) {
     } else {
         Vec::new()
     };
-    sync_rows(
+    // by identity: a field being typed in stays with its row when the lists are read anew
+    let old_keys: Vec<(WebLinkRef, WebLinkKind)> = open
+        .web_link_shown
+        .iter()
+        .map(|(r, l)| (r.clone(), l.kind))
+        .collect();
+    sync_keyed_rows(
         &open.web_link_lines,
+        &old_keys,
         web_link_shown
             .iter()
-            .map(|(_, l)| web_link_line_data(l))
+            .map(|(r, l)| {
+                let row_id = match l.kind {
+                    WebLinkKind::Row => open.web_link_keys.key(r),
+                    _ => -1,
+                };
+                ((r.clone(), l.kind), web_link_line_data(l, row_id))
+            })
             .collect(),
     );
     open.web_link_shown = web_link_shown;
@@ -1871,7 +1911,7 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
     )));
 }
 
-fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
+fn web_link_line_data(l: &WebLinkLine, row_id: i32) -> WebLinkLineData {
     WebLinkLineData {
         kind: match l.kind {
             WebLinkKind::Server => UiWebLinkKind::Server,
@@ -1880,7 +1920,7 @@ fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
             WebLinkKind::Heading => UiWebLinkKind::Heading,
             WebLinkKind::Row => UiWebLinkKind::Row,
             WebLinkKind::AddForm => UiWebLinkKind::AddForm,
-            WebLinkKind::Tools => UiWebLinkKind::Tools,
+            WebLinkKind::Status => UiWebLinkKind::Status,
             WebLinkKind::TestPath => UiWebLinkKind::TestPath,
             WebLinkKind::TestResult => UiWebLinkKind::TestResult,
         },
@@ -1893,8 +1933,8 @@ fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
         editable: l.editable,
         matched: l.matched,
         focus_url: l.focus_url,
-        can_save: l.can_save,
         saving: l.saving,
+        row_id,
     }
 }
 
@@ -1960,6 +2000,17 @@ fn remap_act(i: i32, act: RemapAct) {
 }
 
 /// Sends the model event the control of Web links line `i` stands for.
+/// A control of a row, which hands back the row's number.
+fn web_link_row_act(row: i32, act: WebLinkAct) {
+    let event = OPEN.with(|o| {
+        let o = o.borrow();
+        let open = o.as_ref()?;
+        let target = open.web_link_keys.row(&open.web_link_shown, row)?;
+        web_link_event(target, act)
+    });
+    dispatch(event);
+}
+
 fn web_link_act(i: i32, act: WebLinkAct) {
     let event = OPEN.with(|o| {
         let o = o.borrow();
@@ -2525,6 +2576,7 @@ fn give_back_the_keyboard(open: &mut Open, view: &model::ViewState) {
         "admin" => open.admin_shown.len(),
         "access" => open.access_shown.len(),
         "users" => open.users_shown.len(),
+        "weblinks" => open.web_link_shown.len(),
         "creds" => open.cred_shown.len(),
         _ => 1,
     };
@@ -2558,6 +2610,18 @@ impl PromptShell for ChoicePromptDialog {
 
 /// The "⋯" of a local Database or Root that asked: its line among the Settings lines.
 fn local_asker(open: &Open, key: &PromptKey, view: &model::ViewState) -> Option<RowFocus> {
+    if let PromptKey::WebLinkRemoval(server, scope) = key {
+        let line = open.web_link_shown.iter().position(|(r, l)| {
+            r.server == *server
+                && r.scope == Some(*scope)
+                && l.kind == WebLinkKind::Row
+                && web_link_removal(view, server, *scope).map(|a| a.id) == r.id
+        })?;
+        return Some(RowFocus {
+            list: "weblinks",
+            line,
+        });
+    }
     let row = match key {
         PromptKey::DatabaseRemoval => RowRef::DatabaseTools(view.pending_database_removal?),
         PromptKey::RootRemoval => open.pending_root.as_ref()?.0,

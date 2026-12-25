@@ -26,8 +26,8 @@
 //! edit, replaced) otherwise. When a Web link was given, `StoreAdminWebLinks`
 //! follows once the Server accepted the Database, with the Admin's list as
 //! the model has it plus the new row; the wizard asks for that list when it
-//! opens, and a link cannot be finished before the list is there (or while
-//! the list in the Web links category has unsaved edits). A 400
+//! opens, and a link cannot be finished before the list is there (or while a
+//! store of it is on its way). A 400
 //! `invalid_database` or 400 `invalid_web_links` returns to the step the
 //! field belongs to.
 
@@ -321,8 +321,6 @@ pub(super) enum LinksStatus {
     Loading,
     Failed,
     Loaded {
-        /// The list in the Web links category has unsaved edits.
-        dirty: bool,
         /// A store of the list is on its way.
         saving: bool,
         rows: Vec<WebLinkText>,
@@ -810,7 +808,6 @@ impl FolderWizard {
             LinksStatus::Loading => "settings-wizard-reason-web-links-loading",
             LinksStatus::Failed => "settings-wizard-reason-web-links-failed",
             LinksStatus::Loaded { saving: true, .. } => "settings-wizard-reason-web-links-saving",
-            LinksStatus::Loaded { dirty: true, .. } => "settings-wizard-reason-web-links-unsaved",
             LinksStatus::Loaded { .. } => return None,
         }))
     }
@@ -1269,8 +1266,7 @@ impl FolderWizard {
         self.error = Some(Message::plain(match &ctx.links {
             LinksStatus::Loading => "settings-wizard-reason-web-links-loading",
             LinksStatus::Failed => "settings-wizard-reason-web-links-failed",
-            LinksStatus::Loaded { saving: true, .. } => "settings-wizard-reason-web-links-saving",
-            LinksStatus::Loaded { .. } => "settings-wizard-reason-web-links-unsaved",
+            LinksStatus::Loaded { .. } => "settings-wizard-reason-web-links-saving",
         }));
     }
 

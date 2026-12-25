@@ -1,9 +1,9 @@
 //! The Web links section as flat lines (one list for every signed-in Server):
 //! the Admin's list (editable for the Admin, read-only for a User), the
-//! User's own list, "try a path" with the rule that matched, and Save. The
-//! window decides nothing: which lists are editable, which rows are wrong and
-//! why, whether Save can be used and what the test finds come from the
-//! model's view; a control becomes a model event.
+//! User's own list and "try a path" with the rule that matched. The window
+//! decides nothing: which lists are editable, which rows are wrong and why,
+//! what is being stored and what the test finds come from the model's view; a
+//! control becomes a model event.
 //!
 //! The model loads the lists only once its Web links category is the open
 //! one; the window lists its lines only on that category's page, and while the
@@ -30,15 +30,16 @@ pub enum WebLinkKind {
     Row = 4,
     /// A list's form for one more link.
     AddForm = 5,
-    /// A list's Save, and why the last store failed.
-    Tools = 6,
+    /// A list's "Saving…", or why the last store failed.
+    Status = 6,
     /// The "try a path" box.
     TestPath = 7,
     /// What "try a path" found.
     TestResult = 8,
 }
 
-/// What a line stands for.
+/// What a line stands for: with its kind, what the line is while others come
+/// and go around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebLinkRef {
     /// The Server's base URL.
@@ -46,7 +47,7 @@ pub struct WebLinkRef {
     /// The list; `None` on the Server's own lines.
     pub scope: Option<WebLinkScope>,
     /// The link, on a row's line.
-    pub index: Option<usize>,
+    pub id: Option<u64>,
 }
 
 /// The text and state of one line.
@@ -55,9 +56,9 @@ pub struct WebLinkLine {
     pub kind: WebLinkKind,
     /// A title, the "try a path" text or the address it found.
     pub text: String,
-    /// A row's prefix.
+    /// A row's prefix, or the add form's.
     pub prefix: String,
-    /// A row's URL.
+    /// A row's URL, or the add form's.
     pub url: String,
     /// What is wrong with the prefix.
     pub prefix_error: String,
@@ -73,8 +74,6 @@ pub struct WebLinkLine {
     /// The URL field takes the keyboard focus (the row "Add a web link for
     /// me…" added).
     pub focus_url: bool,
-    /// Save can be used.
-    pub can_save: bool,
     /// A store is in flight.
     pub saving: bool,
 }
@@ -82,16 +81,16 @@ pub struct WebLinkLine {
 /// What a control does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebLinkAct {
-    /// A row's prefix field was typed into.
-    PrefixEdited(String),
-    /// A row's URL field was typed into.
-    UrlEdited(String),
-    /// A row's delete button.
+    /// A row's field was typed into, with both texts.
+    Typed { prefix: String, url: String },
+    /// A row's field was left or Return pressed in it, with both texts.
+    Commit { prefix: String, url: String },
+    /// A row's Remove button.
     Remove,
+    /// A field of the add form was typed into, with both texts.
+    NewTyped { prefix: String, url: String },
     /// The add form's button, with its two fields.
     Add { prefix: String, url: String },
-    /// A list's Save.
-    Save,
     /// A Server's Retry.
     Retry,
     /// The "try a path" box was typed into.
@@ -110,7 +109,6 @@ fn line(kind: WebLinkKind, text: &str) -> WebLinkLine {
         editable: false,
         matched: false,
         focus_url: false,
-        can_save: false,
         saving: false,
     }
 }
@@ -130,10 +128,10 @@ fn list_lines(
     scope: WebLinkScope,
     list: &WebLinkListView,
 ) {
-    let at = |index: Option<usize>| WebLinkRef {
+    let at = |id: Option<u64>| WebLinkRef {
         server: server.url.clone(),
         scope: Some(scope),
-        index,
+        id,
     };
     out.push((
         at(None),
@@ -150,7 +148,7 @@ fn list_lines(
         .flatten();
     for (i, row) in list.rows.iter().enumerate() {
         out.push((
-            at(Some(i)),
+            at(Some(row.id)),
             WebLinkLine {
                 prefix: row.prefix.clone(),
                 url: row.url.clone(),
@@ -162,7 +160,7 @@ fn list_lines(
                 url_error: row.url_error.as_ref().map(message_text).unwrap_or_default(),
                 editable: list.editable,
                 matched: matched == Some(i),
-                focus_url: focused == Some(i),
+                focus_url: focused == Some(row.id),
                 ..line(WebLinkKind::Row, "")
             },
         ));
@@ -172,17 +170,19 @@ fn list_lines(
             at(None),
             WebLinkLine {
                 editable: true,
+                prefix: list.new.prefix.clone(),
+                url: list.new.url.clone(),
                 ..line(WebLinkKind::AddForm, "")
             },
         ));
+        // there even while it says nothing: a line that came and went would
+        // move the ones after it under the keyboard
         out.push((
             at(None),
             WebLinkLine {
-                editable: true,
-                can_save: list.can_save,
                 saving: list.saving,
                 note: list.error.as_ref().map(message_text).unwrap_or_default(),
-                ..line(WebLinkKind::Tools, "")
+                ..line(WebLinkKind::Status, "")
             },
         ));
     }
@@ -220,10 +220,10 @@ pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {
         return Vec::new();
     }
     for server in &web_links.servers {
-        let own = |scope, index| WebLinkRef {
+        let own = |scope, id| WebLinkRef {
             server: server.url.clone(),
             scope,
-            index,
+            id,
         };
         out.push((own(None, None), line(WebLinkKind::Server, &server.url)));
         if server.loading {
@@ -280,6 +280,33 @@ pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {
     out
 }
 
+/// The numbers rows go by in the window: a row's controls hand theirs back,
+/// so that it is the row they belong to and not the line they are on. An id is
+/// only unique within its list, so these are given out per Server, list and row.
+#[derive(Default)]
+pub struct RowKeys(Vec<WebLinkRef>);
+
+impl RowKeys {
+    pub fn key(&mut self, row: &WebLinkRef) -> i32 {
+        let at = self.0.iter().position(|r| r == row).unwrap_or_else(|| {
+            self.0.push(row.clone());
+            self.0.len() - 1
+        });
+        i32::try_from(at).unwrap_or(-1)
+    }
+
+    /// The line of the row numbered `key`, when it is shown.
+    pub fn row<'a>(
+        &self,
+        shown: &'a [(WebLinkRef, WebLinkLine)],
+        key: i32,
+    ) -> Option<&'a (WebLinkRef, WebLinkLine)> {
+        let row = self.0.get(usize::try_from(key).ok()?)?;
+        let is_row = |(r, l): &&(WebLinkRef, WebLinkLine)| r == row && l.kind == WebLinkKind::Row;
+        shown.iter().find(is_row)
+    }
+}
+
 /// The model event a control of `target` (with its current `shown` state)
 /// stands for. A field edit that leaves the text as it is sends nothing, so
 /// that a row the model has just rewritten does not echo.
@@ -291,25 +318,34 @@ pub fn event(target: &(WebLinkRef, WebLinkLine), act: WebLinkAct) -> Option<Ev> 
         WebLinkAct::TestEdited(path) => {
             (path != shown.text).then_some(Ev::WebLinkTestPathEdited { server, path })
         }
-        WebLinkAct::PrefixEdited(prefix) => (prefix != shown.prefix).then_some(Ev::WebLinkEdited {
+        WebLinkAct::Typed { prefix, url } => (prefix != shown.prefix || url != shown.url)
+            .then_some(Ev::WebLinkTyped {
+                server,
+                scope: r.scope?,
+                id: r.id?,
+                prefix,
+                url,
+            }),
+        // the model knows whether anything is to be sent
+        WebLinkAct::Commit { prefix, url } => Some(Ev::WebLinkEdited {
             server,
             scope: r.scope?,
-            index: r.index?,
+            id: r.id?,
             prefix,
-            url: shown.url.clone(),
-        }),
-        WebLinkAct::UrlEdited(url) => (url != shown.url).then_some(Ev::WebLinkEdited {
-            server,
-            scope: r.scope?,
-            index: r.index?,
-            prefix: shown.prefix.clone(),
             url,
         }),
         WebLinkAct::Remove => Some(Ev::WebLinkRemoved {
             server,
             scope: r.scope?,
-            index: r.index?,
+            id: r.id?,
         }),
+        WebLinkAct::NewTyped { prefix, url } => (prefix != shown.prefix || url != shown.url)
+            .then_some(Ev::WebLinkNewTyped {
+                server,
+                scope: r.scope?,
+                prefix,
+                url,
+            }),
         WebLinkAct::Add { prefix, url } => {
             (!prefix.is_empty() || !url.is_empty()).then_some(Ev::WebLinkAdded {
                 server,
@@ -318,9 +354,5 @@ pub fn event(target: &(WebLinkRef, WebLinkLine), act: WebLinkAct) -> Option<Ev> 
                 url,
             })
         }
-        WebLinkAct::Save => Some(Ev::WebLinksSaveRequested {
-            server,
-            scope: r.scope?,
-        }),
     }
 }

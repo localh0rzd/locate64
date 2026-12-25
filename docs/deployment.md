@@ -102,8 +102,10 @@ See the [seed table reference](environment.md#seed-file-tables) for all fields.
 
 Map Published paths to URLs served by a separate web file server, such as
 copyparty or nginx. In **Settings → Opening files → Web links**, Admins can add
-and save links for everyone; Users can add their own links. Use **Try a path**
-to check the resolved address. A matching Hit offers Open in browser and
+links for everyone; Users can add their own links. A link is saved when you
+press **Add**, and a changed one when you leave its field or press Enter. If
+someone else changed the same link in the meantime, the last save of a list
+wins. Use **Try a path** to check the resolved address. A matching Hit offers Open in browser and
 Open web folder in browser when available.
 
 Alternatively, configure the Admin's links with the seed file:

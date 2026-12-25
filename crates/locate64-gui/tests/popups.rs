@@ -2100,7 +2100,7 @@ mod settings_minimum {
                 W::Heading,
                 W::Row,
                 W::AddForm,
-                W::Tools,
+                W::Status,
                 W::TestPath,
                 W::TestResult,
             ]
@@ -2113,7 +2113,7 @@ mod settings_minimum {
                 url_error: text.clone(),
                 note: text.clone(),
                 editable: true,
-                can_save: true,
+                saving: true,
                 ..Default::default()
             })
             .to_vec(),
@@ -2339,14 +2339,14 @@ mod settings_minimum {
         use WebLinkKind as W;
         let ui = settings_window();
         ui.set_web_link_lines(model(
-            [W::Server, W::Heading, W::Row, W::AddForm, W::Tools]
+            [W::Server, W::Heading, W::Row, W::AddForm, W::Status]
                 .map(|kind| WebLinkLineData {
                     kind,
                     text: "Files".into(),
                     prefix: "/data".into(),
                     url: "https://files.example/".into(),
                     editable: true,
-                    can_save: true,
+                    saving: true,
                     ..Default::default()
                 })
                 .to_vec(),
@@ -2361,6 +2361,69 @@ mod settings_minimum {
             ui.get_page_content_width(),
             ui.get_page_width()
         );
+    }
+
+    /// A row's controls name their row, not the line it is on: lines move when
+    /// the lists are read anew.
+    #[test]
+    fn a_web_link_field_hands_back_its_rows_id_not_its_line() {
+        use WebLinkKind as W;
+        let ui = settings_window();
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let log = typed.clone();
+        ui.on_web_link_typed(move |row, _, _| log.borrow_mut().push(row));
+        ui.set_web_link_lines(model(vec![
+            WebLinkLineData {
+                kind: W::Heading,
+                ..Default::default()
+            },
+            WebLinkLineData {
+                kind: W::Row,
+                editable: true,
+                focus_url: true,
+                row_id: 42,
+                ..Default::default()
+            },
+        ]));
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            draw_last();
+        }
+        let text = SharedString::from("x");
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(*typed.borrow(), [42]);
+    }
+
+    /// Leaving a field of a Web link starts a store: saying so moves nothing (the focus rule).
+    #[test]
+    fn saying_that_the_web_links_are_saved_moves_nothing() {
+        use WebLinkKind as W;
+        let ui = settings_window();
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        let height = |saving: bool| {
+            ui.set_web_link_lines(model(
+                [W::Heading, W::AddForm, W::Status, W::TestPath]
+                    .into_iter()
+                    // enough rows that the page scrolls, so its height is its content's
+                    .chain([W::Row; 20])
+                    .map(|kind| WebLinkLineData {
+                        kind,
+                        editable: true,
+                        saving: saving && kind == W::Status,
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            slint::platform::update_timers_and_animations();
+            draw_last();
+            ui.get_page_content_height()
+        };
+        let idle = height(false);
+        assert!(idle > 1000.0, "the page scrolls: {idle}");
+        assert_eq!(height(true), idle);
     }
 
     /// At the minimum width the page still fits.

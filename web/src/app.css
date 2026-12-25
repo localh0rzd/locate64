@@ -353,6 +353,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .remap-rules input { min-width: 14em; }
 .remap-add, .web-links-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .web-links-list { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; width: 100%; }
+.web-links-status { margin: 0; min-height: 1.6em; }
 .remap-import { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .tokens li, .own-rules li { display: flex; gap: 12px; align-items: center; }
 .settings h3 { font-size: 15px; margin: 0; }

@@ -466,6 +466,8 @@ export interface WebLinkText {
   url: string;
 }
 export interface WebLinkRowView {
+  /** Names the row in its list; the row's events carry it. */
+  id: number;
   prefix: string;
   url: string;
   prefix_error: Message | null;
@@ -475,9 +477,11 @@ export interface WebLinkListView {
   /** The viewer may edit the list; otherwise it is read-only. */
   editable: boolean;
   rows: WebLinkRowView[];
-  dirty: boolean;
+  /** What the add form holds. */
+  new: WebLinkText;
+  /** The removal awaiting the user's confirmation: the question and the confirming button's text. */
+  removal: { id: number; question: Message; confirm: Message } | null;
   saving: boolean;
-  can_save: boolean;
   error: Message | null;
 }
 export interface WebLinksServerView {
@@ -489,7 +493,7 @@ export interface WebLinksServerView {
   test_path: string;
   /** What "try a path" found; `null` while the box is empty. */
   test: { url: string | null; matched: { scope: WebLinkScope; index: number } | null } | null;
-  /** The own row "Add a web link for me…" added, for the page to focus. */
+  /** The own row "Add a web link for me…" added (its id), for the page to focus. */
   focused_own_row: number | null;
 }
 /** What the Server's 400 `invalid_web_links` names (`links[i].prefix` or `.url`). */
