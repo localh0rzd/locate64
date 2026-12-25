@@ -62,7 +62,8 @@
     navigation.step(depth, joinFragments(searchPart, settingsPart), hashOwner, () => hashWriter.flush());
   }
   function windowChanged() {
-    if (leaving) return;
+    // on the way back to the dialog's entry the address is another entry's
+    if (leaving || navigation.returningToSettings) return;
     hashWriter.update(joinFragments(searchPart, settingsPart));
   }
 
@@ -100,6 +101,7 @@
   let settingsHost = $state.raw<SettingsHost | null>(null);
   const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
+  let settingsDialog = $state.raw<ReturnType<typeof Settings>>();
   // The signed-in User administers this Server (Tools has "Add a folder…").
   let admin = $state(false);
   let transformPresets = $state.raw<TransformPresetChoice[]>([]);
@@ -259,9 +261,11 @@
     } else if (!settings && onSettings) {
       // Closing takes back the entry pushed over the search window (marked in its state), so that Back does not open
       // Settings again; an entry without the mark (a page loaded at the route) has no search window before it: that one is pushed.
-      if (navigation.isSettingsOverSearch()) {
-        navigation.goBack();
-      } else navigation.pushPlain(new URL("", base).toString());
+      // Closed on the way back to the dialog's entry (a Save finished): `popped` goes on from there.
+      if (!navigation.returningToSettings) {
+        if (navigation.isSettingsOverSearch()) navigation.goBack();
+        else navigation.pushPlain(new URL("", base).toString());
+      }
       // History may have been cleared in the Settings dialog
       host?.send({ HistoryLoaded: own.history() });
     }
@@ -272,6 +276,7 @@
   }
 
   function teardown() {
+    navigation.endReturn();
     stopMetered?.();
     stopMetered = null;
     stopScreen?.();
@@ -473,7 +478,10 @@
     colorsChanged();
     settingsHost.start();
     // a page loaded on /settings opens on the category the hash names (not `SettingsOpened`, which would reset it)
-    if (onSettingsRoute) settingsHost.send({ WindowStateRestored: { state: restoring } });
+    if (onSettingsRoute) {
+      navigation.rememberSettingsEntry();
+      settingsHost.send({ WindowStateRestored: { state: restoring } });
+    }
     colors?.addEventListener?.("change", colorsChanged);
     stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
@@ -549,9 +557,36 @@
 
   onMount(() => {
     void boot();
+    /**
+     * Closing the dialog now would lose something, or it is asking already: the model's words, as for Esc. A resync takes the dialog
+     * off the page while its view stays: there is nobody to ask then.
+     */
+    const closingAsks = () => !!settingsDialog && !!settingsView && (settingsView.footer.button === "Save" || settingsView.footer.saving !== null || settingsView.close_question !== null);
+    /** On the way back to the dialog's entry, an entry was reached: another step, or there. */
+    const returnReached = () => {
+      // not there yet: Back jumped several entries, or was pressed again
+      if (routeOf(base, location) !== "settings") return navigation.returnToSettings();
+      navigation.endReturn();
+      // it may be another Settings entry than the one left
+      navigation.rememberSettingsEntry();
+      if (!onSettings) return navigation.leaveSettings();
+      windowChanged();
+      settingsDialog?.dismiss();
+    };
+    // a page back from the back/forward cache raises no `popstate` for a step that never landed
+    const pageShown = (e: PageTransitionEvent) => {
+      if (e.persisted && navigation.returningToSettings) returnReached();
+    };
     const popped = () => {
+      if (navigation.returningToSettings) return returnReached();
       const wentBack = navigation.takeOwnBack();
       const route = routeOf(base, location);
+      // Back or Forward out of a dialog with something pending: nothing changes, the app returns to its entry and asks there
+      if (!wentBack && onSettings && route !== "settings" && host !== null && hashOwner !== null && closingAsks()) {
+        hashWriter.cancel(); // what is pending belongs to the dialog's entry; it is written there
+        navigation.returnToSettings();
+        return;
+      }
       // the entry now shows the window as it is: it records the window's depth, and its address takes what the window shows
       const takeWindow = () => {
         if (view && hashOwner) navigation.adopt(view.navigation_depth, hashOwner);
@@ -579,6 +614,7 @@
         }
       }
       const entering = routeOf(base, location) === "settings";
+      if (entering) navigation.rememberSettingsEntry();
       if (entering && !onSettings) {
         // a dialog entered with Forward starts at the first category, as any open does
         settingsHost?.send({ SettingsOpened: { category: null } });
@@ -592,8 +628,10 @@
       onSettings = entering;
     };
     window.addEventListener("popstate", popped);
+    window.addEventListener("pageshow", pageShown);
     return () => {
       window.removeEventListener("popstate", popped);
+      window.removeEventListener("pageshow", pageShown);
       bootId++; // a boot still waiting must not open a window after the page is gone
       teardown();
       hashWriter.cancel();
@@ -657,6 +695,7 @@
   <Search {view} {host} {base} {admin} {local} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} noticeAction={continueSignOut && notice?.id === "local-data-not-deleted-access" ? { label: t("ui-continue-sign-out"), run: continueSignOut } : null} modal={onSettings && !!settingsView} onanother={signInKind === "cloudflare_access" ? signInAsAnother : null} />
   {#if onSettings && settingsView && settingsHost}
     <Settings
+      bind:this={settingsDialog}
       view={settingsView}
       {server}
       send={(e) => settingsHost?.send(e)}

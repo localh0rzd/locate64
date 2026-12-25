@@ -22,6 +22,9 @@ function fake(state: unknown = null) {
       back() {
         calls.push("back");
       },
+      forward() {
+        calls.push("forward");
+      },
     },
   };
   return { env, calls };
@@ -84,6 +87,32 @@ describe("stepping through the Navigation history", () => {
   it("knows the Settings dialog's entry although it never recorded a depth", () => {
     const { env } = fake({ settingsOverSearch: true });
     expect(new NavigationHistory(env).isSettingsOverSearch()).toBe(true);
+  });
+
+  it("returns forward to a Settings entry pushed over the search window, without stepping the window meanwhile", () => {
+    const { env, calls } = fake({ depth: 0, principal: alice, below: null });
+    const navigation = new NavigationHistory(env);
+    navigation.pushSettings("/settings");
+    env.history.state = { depth: 0, principal: alice, below: null }; // Back reached the search window's entry
+    navigation.returnToSettings();
+    expect(calls.at(-1)).toBe("forward");
+    expect(navigation.step(1, "q=a", alice, () => {})).toBe("same");
+    navigation.endReturn();
+    expect(navigation.returningToSettings).toBe(false);
+    navigation.leaveSettings();
+    expect(calls.at(-1)).toBe("back");
+    expect(navigation.takeOwnBack()).toBe(true);
+  });
+
+  it("returns back to a Settings entry that has no search window below it", () => {
+    const { env, calls } = fake({});
+    const navigation = new NavigationHistory(env);
+    navigation.rememberSettingsEntry();
+    navigation.returnToSettings();
+    expect(calls).toEqual(["back"]);
+    navigation.endReturn();
+    navigation.leaveSettings();
+    expect(calls).toEqual(["back", "forward"]);
   });
 
   it("adopt records the window's depth under its principal without touching the address", () => {

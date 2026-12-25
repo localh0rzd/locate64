@@ -43,7 +43,7 @@ Buttons have no consistent rule either. `primary: true` is set button by button 
   4. closes the window.
 
   If anything is invalid, refused or fails, the window stays open, the error shows where the problem is, and everything that did succeed stays saved. While waiting, the footer says "Saving, then closing…".
-- **Esc** and the title bar's **×** (on the web also a click on the backdrop):
+- **Esc** and the title bar's **×** (on the web also a click on the backdrop and the browser's Back or Forward):
   - with nothing pending they close the window;
   - with something pending they ask "Save your changes before closing?", list what is pending, and offer **Keep editing** / **Discard** / **Save**. Save does exactly what the footer's Save does; Discard drops the typed text and open forms and closes.
 - This replaces today's close, which silently commits valid typed text and silently drops forms and Web link rows.

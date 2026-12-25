@@ -362,6 +362,34 @@ describe.skipIf(!built)("Show all… in the Update history", () => {
     return { ...opened, list: within(history).getByRole("list", { name: "Updates of docs" }) };
   }
 
+  it("leaves the keys to the close question over it, and takes them again after Keep editing", async () => {
+    const { host, list } = await openHistory([{ ...record, error_list: true }]);
+    await fireEvent.click(within(list).getByRole("button", { name: "Show all…" }));
+    await settle();
+    const errors = () => screen.queryByRole("dialog", { name: "Errors of the last Update: docs" });
+    const close = within(errors()!).getByRole("button", { name: "Close" });
+    close.focus();
+    // as the browser's Back asks: something is pending and the window is asked to close
+    host.send({ HistoryLimitEdited: "77" });
+    host.send("CloseRequested");
+    await settle();
+    const question = () => screen.queryByRole("alertdialog");
+    const [keep, , save] = within(question()!).getAllByRole("button");
+    expect(document.activeElement).toBe(keep);
+    await fireEvent.keyDown(keep!, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+    await fireEvent.keyDown(save!, { key: "Escape" });
+    await settle();
+    expect(question()).toBeNull();
+    expect(document.activeElement).toBe(close);
+    await fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(errors()!.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(close);
+    await fireEvent.keyDown(close, { key: "Escape" });
+    await settle();
+    expect(errors()).toBeNull();
+  });
+
   it("is on the record whose Error list is stored, and no other", async () => {
     const { list } = await openHistory([{ ...record, error_list: true }, record]);
     const [marked, older] = [...list.children] as HTMLElement[];

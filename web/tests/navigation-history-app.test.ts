@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PHONE_QUERY } from "../src/lib/platform";
 import { Host } from "../src/lib/host";
+import { SettingsHost } from "../src/lib/settings-host";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
@@ -21,9 +22,18 @@ vi.mock("../src/lib/wasm", async () => {
 });
 
 class FakeEventSource {
+  static last: FakeEventSource | null = null;
   readyState = 1;
-  constructor(public url: string) {}
-  addEventListener() {}
+  private listeners = new Map<string, (event: { data: string }) => void>();
+  constructor(public url: string) {
+    FakeEventSource.last = this;
+  }
+  addEventListener(name: string, listener: (event: { data: string }) => void) {
+    this.listeners.set(name, listener);
+  }
+  emit(name: string) {
+    this.listeners.get(name)?.({ data: "{}" });
+  }
   close() {}
 }
 
@@ -59,7 +69,8 @@ const goBack = async () => {
 };
 
 describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation history", () => {
-  const server = (state: { user: object | null } = { user: { username: "u", is_admin: false } }) => {
+  /** `links` answers a store of the User's own Web links (it may hang). */
+  const server = (state: { user: object | null; held?: Promise<unknown> } = { user: { username: "u", is_admin: false } }, links: () => Promise<Response> = async () => new Response("{}", { status: 200 })) => {
     const searches: any[] = [];
     vi.stubGlobal("EventSource", FakeEventSource);
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -73,6 +84,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
         state.user = null;
         return new Response("{}", { status: 200 });
       }
+      if (path.endsWith("api/v1/user")) await state.held;
       if (path.endsWith("api/v1/user")) return state.user ? new Response(JSON.stringify(state.user), { status: 200 }) : new Response("{}", { status: 401 });
       if (path.endsWith("api/v1/databases")) return new Response(JSON.stringify([{ name: "media" }, { name: "docs" }]), { status: 200 });
       if (path.endsWith("api/v1/search")) {
@@ -80,6 +92,8 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
         const hits = [hit("media", "/pics/a.jpg"), hit("media", "/pics/b.jpg")];
         return new Response(JSON.stringify({ hits, total: hits.length, capped: false }), { status: 200 });
       }
+      if (path.endsWith("api/v1/web-links/own")) return links();
+      if (path.endsWith("api/v1/web-links")) return new Response(JSON.stringify({ admin: [], own: [] }), { status: 200 });
       return new Response("[]", { status: 200 });
     });
     return searches;
@@ -351,5 +365,369 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await goBack();
     await waitFor(() => expect(startPanel()).not.toBeNull());
     expect(location.pathname).toBe("/");
+  });
+
+  describe("Back and Forward from the Settings dialog with something pending (settings-save/14)", () => {
+    const settingsNav = () => screen.queryByRole("navigation", { name: "Settings categories" });
+    const dialog = () => document.querySelector<HTMLElement>(".settings-dialog");
+    const question = () => screen.queryByRole("alertdialog", { name: "Save your changes before closing?" });
+    const answer = (name: string) => fireEvent.click(within(question()!).getByRole("button", { name }));
+    const limit = () => screen.getByLabelText("Entries to keep") as HTMLInputElement;
+    const category = (name: string | RegExp) => fireEvent.click(within(settingsNav()!).getByRole("button", { name }));
+    const onSettings = () => waitFor(() => expect(location.pathname).toBe("/settings"));
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+
+    /** The search window on `jpg` with the Settings dialog over it: Start panel, search, Settings. */
+    const openOverSearch = async (name: string | RegExp = "General") => {
+      await open();
+      await type("jpg");
+      await hashIs("#q=jpg");
+      await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account…" }));
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      await category(name);
+    };
+    const typeLimit = async () => {
+      limit().focus();
+      await fireEvent.input(limit(), { target: { value: "77" } });
+    };
+    /** Back or Forward that is undone: the app is on the Settings entry again, with the question. */
+    const asked = async () => {
+      await waitFor(() => expect(question()).not.toBeNull());
+      expect(location.pathname).toBe("/settings");
+    };
+    const addLink = async () => {
+      const own = within(await screen.findByRole("group", { name: "Your own links, which win over the Admin's" }));
+      await fireEvent.input(own.getByLabelText("New path prefix"), { target: { value: "/media/docs" } });
+      await fireEvent.input(own.getByLabelText("New web address"), { target: { value: "https://mine.example/docs" } });
+    };
+    /** A Save under way: the footer's Save waits for a store the Server has not answered. */
+    const saveUnderWay = async () => {
+      let answerStore!: (status?: number) => void;
+      const stored = new Promise<Response>((r) => (answerStore = (status = 200) => r(new Response("{}", { status }))));
+      const searches = server(undefined, () => stored);
+      await openOverSearch("Opening files");
+      await addLink();
+      await fireEvent.click(within(screen.getByRole("contentinfo")).getByRole("button", { name: "Save" }));
+      await screen.findByText("Saving, then closing…");
+      return { searches, answerStore };
+    };
+    /** Holds the app's own step back to the dialog's entry until it is called. */
+    const holdTravel = (way: "back" | "forward") => {
+      const spy = vi.spyOn(history, way).mockImplementation(() => {});
+      return () => {
+        expect(spy).toHaveBeenCalled();
+        spy.mockRestore();
+        history[way]();
+      };
+    };
+    const userBack = async () => {
+      const arrived = popped();
+      history.go(-1);
+      await arrived;
+    };
+
+    it("keeps the dialog and what was typed, saves nothing and asks, without a new entry or any change behind it", async () => {
+      const searches = server();
+      await openOverSearch();
+      await typeLimit();
+      const shown = dialog();
+      const push = vi.spyOn(history, "pushState");
+      const send = vi.spyOn(Host.prototype, "send");
+      const length = history.length;
+      const searched = searches.length;
+      history.back();
+      await asked();
+      expect(dialog()).toBe(shown);
+      expect(limit().value).toBe("77");
+      expect(localStorage.getItem("locate64:/:preferences") ?? "").not.toContain("77");
+      expect(history.length).toBe(length);
+      expect(push).not.toHaveBeenCalled();
+      expect(searches.length).toBe(searched);
+      expect(send.mock.calls.some(([e]) => typeof e === "object" && e !== null && "WindowStateNavigated" in e)).toBe(false);
+      expect(queryField().value).toBe("jpg");
+    });
+
+    it("takes Back on the question for Keep editing, leaves the focus and the caret, and asks again at the next Back", async () => {
+      server();
+      await openOverSearch();
+      await typeLimit();
+      limit().setSelectionRange(1, 1);
+      const length = history.length;
+      history.back();
+      await asked();
+      history.back();
+      await waitFor(() => expect(question()).toBeNull());
+      await onSettings();
+      await waitFor(() => expect(document.activeElement).toBe(limit()));
+      expect(limit().selectionStart).toBe(1);
+      expect(limit().value).toBe("77");
+      history.back();
+      await asked();
+      expect(history.length).toBe(length);
+    });
+
+    it.each(["Discard", "Save"])("after %s shows the search window on its entry, and one more Back reaches the Start panel", async (choice) => {
+      server();
+      await openOverSearch();
+      await typeLimit();
+      const length = history.length;
+      history.back();
+      await asked();
+      await answer(choice);
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      await waitFor(() => expect(location.pathname).toBe("/"));
+      expect(queryField().value).toBe("jpg");
+      expect(history.length).toBe(length);
+      await goBack();
+      await waitFor(() => expect(startPanel()).not.toBeNull());
+      expect(location.pathname).toBe("/");
+      expect(history.length).toBe(length);
+    });
+
+    it("closes in one Back when nothing is pending", async () => {
+      server();
+      await openOverSearch();
+      const forward = vi.spyOn(history, "forward");
+      await goBack();
+      expect(settingsNav()).toBeNull();
+      expect(location.pathname).toBe("/");
+      expect(forward).not.toHaveBeenCalled();
+      expect(queryField().value).toBe("jpg");
+    });
+
+    it("comes back and asks once when Back jumped several entries", async () => {
+      const searches = server();
+      await openOverSearch();
+      await typeLimit();
+      const shown = dialog();
+      const length = history.length;
+      const searched = searches.length;
+      history.go(-2);
+      await asked();
+      await tick();
+      expect(question()).not.toBeNull();
+      expect(dialog()).toBe(shown);
+      expect(history.length).toBe(length);
+      expect(searches.length).toBe(searched);
+      expect(queryField().value).toBe("jpg");
+    });
+
+    it("comes back and asks once when Back is pressed again before the dialog's entry is reached", async () => {
+      server();
+      await openOverSearch();
+      await typeLimit();
+      const release = holdTravel("forward");
+      await userBack();
+      await userBack();
+      release();
+      await asked();
+      await tick();
+      expect(question()).not.toBeNull();
+      expect(limit().value).toBe("77");
+    });
+
+    it("asks at a Back while a Save is under way with something pending", async () => {
+      const { answerStore } = await saveUnderWay();
+      await category("General");
+      await typeLimit();
+      const length = history.length;
+      history.back();
+      await asked();
+      expect(limit().value).toBe("77");
+      expect(history.length).toBe(length);
+      answerStore();
+    });
+
+    it("leaves it to the model when only a store is on its way: CloseRequested, as for Esc, which closes onto the search window", async () => {
+      const { answerStore } = await saveUnderWay();
+      const send = vi.spyOn(SettingsHost.prototype, "send");
+      const length = history.length;
+      history.back();
+      await waitFor(() => expect(send).toHaveBeenCalledWith("CloseRequested"));
+      await waitFor(() => expect(location.pathname).toBe("/"));
+      expect(settingsNav()).toBeNull();
+      expect(history.length).toBe(length);
+      answerStore();
+    });
+
+    it("ends on the search window's entry when the Save finishes before the dialog's entry is reached again", async () => {
+      const { searches, answerStore } = await saveUnderWay();
+      const length = history.length;
+      const searched = searches.length;
+      const release = holdTravel("forward");
+      await userBack();
+      expect(settingsNav()).not.toBeNull();
+      answerStore();
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      release();
+      await tick();
+      expect(settingsNav()).toBeNull();
+      expect(location.pathname).toBe("/");
+      expect(history.state?.settingsOverSearch).not.toBe(true);
+      expect(history.length).toBe(length);
+      expect(searches.length).toBe(searched);
+      await goBack();
+      await waitFor(() => expect(startPanel()).not.toBeNull());
+    });
+
+    it("is not left travelling by a 401 that ends the session", async () => {
+      const { answerStore } = await saveUnderWay();
+      holdTravel("forward"); // the step back to the dialog's entry has not arrived when the session ends
+      await userBack();
+      answerStore(401);
+      await screen.findByLabelText("Password");
+      vi.mocked(history.forward).mockClear();
+      // signed out, a further Back is an ordinary one again
+      await userBack();
+      expect(history.forward).not.toHaveBeenCalled();
+      expect(location.hash).toBe("");
+      await fireEvent.input(screen.getByLabelText("Username"), { target: { value: "bob" } });
+      await fireEvent.input(screen.getByLabelText("Password"), { target: { value: "pw" } });
+      await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      await screen.findByRole("combobox", { name: /Search files/ });
+      const push = vi.spyOn(history, "pushState");
+      await type("png");
+      await waitFor(() => expect(push).toHaveBeenCalled());
+    });
+
+    /** The page comes back from the back/forward cache: no `popstate`, a `pageshow`. */
+    const pageShown = (persisted = true) => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted }));
+
+    it("takes the step again on a page back from the cache, when the return never landed", async () => {
+      server();
+      await openOverSearch();
+      await typeLimit();
+      holdTravel("forward");
+      await userBack();
+      pageShown(false);
+      expect(history.forward).toHaveBeenCalledTimes(1);
+      vi.mocked(history.forward).mockRestore();
+      pageShown();
+      await asked();
+      expect(limit().value).toBe("77");
+    });
+
+    it("asks on a page back from the cache that is on the dialog's entry already", async () => {
+      server();
+      await openOverSearch();
+      await typeLimit();
+      const release = holdTravel("forward");
+      await userBack();
+      // the return arrives where the page is not told: in the cache
+      window.addEventListener("popstate", (e) => e.stopImmediatePropagation(), { capture: true, once: true });
+      release();
+      await tick();
+      expect(question()).toBeNull();
+      pageShown();
+      await asked();
+    });
+
+    it("remembers the Settings entry it arrived on, also when that is another one", async () => {
+      // the dialog loaded at its own address, the search window above it, and above that a second entry for the dialog
+      history.replaceState({}, "", "/settings");
+      server();
+      await open();
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      const close = () => fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
+      await close();
+      await type("jpg");
+      await hashIs("#q=jpg");
+      await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account…" }));
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      await goBack();
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      const reopened = popped();
+      history.go(-1);
+      await reopened;
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      expect(history.state?.settingsOverSearch).not.toBe(true);
+      await category("General");
+      await typeLimit();
+      const release = holdTravel("back");
+      const left = popped();
+      history.go(1);
+      await left;
+      // Forward again before the step back: onto the other Settings entry
+      const onOther = popped();
+      history.go(1);
+      await onOther;
+      expect(history.state?.settingsOverSearch).toBe(true);
+      await answer("Keep editing");
+      vi.mocked(history.back).mockRestore();
+      const forward = vi.spyOn(history, "forward");
+      history.back();
+      await asked();
+      expect(forward).toHaveBeenCalled();
+      expect(history.state?.settingsOverSearch).toBe(true);
+    });
+
+    it("does not hold a Back while a resync has the dialog off the page", async () => {
+      const state = { user: { username: "u", is_admin: false } as object | null, held: undefined as Promise<unknown> | undefined };
+      server(state);
+      await openOverSearch();
+      await typeLimit();
+      state.held = new Promise(() => {});
+      FakeEventSource.last!.emit("resync");
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      const forward = vi.spyOn(history, "forward");
+      await goBack();
+      expect(forward).not.toHaveBeenCalled();
+      expect(location.pathname).toBe("/");
+    });
+
+    it("asks at a Forward away from Settings loaded at its own address, and adds no entry on Discard", async () => {
+      history.replaceState({}, "", "/settings");
+      server();
+      await open();
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      // closing pushes the search window, Back shows the dialog on its own entry again
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      await goBack();
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      await category("General");
+      await typeLimit();
+      const length = history.length;
+      const push = vi.spyOn(history, "pushState");
+      history.forward();
+      await asked();
+      expect(history.length).toBe(length);
+      expect(push).not.toHaveBeenCalled();
+      expect(limit().value).toBe("77");
+      await answer("Discard");
+      await waitFor(() => expect(location.pathname).toBe("/"));
+      expect(settingsNav()).toBeNull();
+      expect(history.length).toBe(length);
+    });
+
+    it("goes back to the search window when a Save finishes while returning to a dialog that has none below it", async () => {
+      history.replaceState({}, "", "/settings");
+      let answerStore!: () => void;
+      const stored = new Promise<Response>((r) => (answerStore = () => r(new Response("{}", { status: 200 }))));
+      server(undefined, () => stored);
+      await open();
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
+      await goBack();
+      await screen.findByRole("navigation", { name: "Settings categories" });
+      await category("Opening files");
+      await addLink();
+      await fireEvent.click(within(screen.getByRole("contentinfo")).getByRole("button", { name: "Save" }));
+      await screen.findByText("Saving, then closing…");
+      const length = history.length;
+      const release = holdTravel("back");
+      const arrived = popped();
+      history.go(1);
+      await arrived;
+      answerStore();
+      await waitFor(() => expect(settingsNav()).toBeNull());
+      release();
+      await tick();
+      expect(location.pathname).toBe("/");
+      expect(settingsNav()).toBeNull();
+      expect(history.length).toBe(length);
+    });
   });
 });

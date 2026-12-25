@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { trapTab } from "../../lib/dialog";
+  import { isInert, trapTab } from "../../lib/dialog";
   import { tick } from "svelte";
   import { copyText } from "../../lib/clipboard";
   import { formatDate } from "../../lib/format";
@@ -27,6 +27,8 @@
   // Keeps Tab inside the dialog; Escape closes it. Caught on the way down, also with the focus on the page: the
   // Settings dialog under this one listens on the window too, and must not see these keys.
   function keydown(e: KeyboardEvent) {
+    // behind the close question they are the question's
+    if (dialog && isInert(dialog)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { copyText } from "../../lib/clipboard";
-  import { closeOnBackdrop, trapTab } from "../../lib/dialog";
+  import { closeOnBackdrop, isInert, trapTab } from "../../lib/dialog";
   import { createErrorListModel, fetchErrorList, offsetAt, rowWindow, scrollTopAt, scrollTopOf, type ErrorRow } from "../../lib/error-list";
   import { page, t } from "../../lib/i18n.svelte";
   import type { ServerApi } from "../../lib/server-api";
@@ -181,6 +181,8 @@
 
   // Caught on the way down: the Settings dialog under this one listens on the window too, and must not see these keys.
   function keys(e: KeyboardEvent) {
+    // behind the close question they are the question's
+    if (dialog && isInert(dialog)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

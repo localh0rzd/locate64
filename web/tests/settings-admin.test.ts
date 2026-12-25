@@ -146,6 +146,32 @@ describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links",
     expect(back).not.toHaveBeenCalled();
   });
 
+  it("leaves the keys to the close question over the link dialog, and takes them again after Keep editing", async () => {
+    const { host } = await openSettings({ admin: true, category: "Server", route: server(CREDENTIALS) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
+    const link = await screen.findByRole("dialog", { name: /Sign-in link/ });
+    const close = within(link).getByRole("button", { name: "Close" });
+    await waitFor(() => expect(document.activeElement).toBe(close));
+    // as the browser's Back asks: something is pending and the window is asked to close
+    host.send({ HistoryLimitEdited: "77" });
+    host.send("CloseRequested");
+    await settle();
+    const question = () => screen.queryByRole("alertdialog");
+    const [keep, , save] = within(question()!).getAllByRole("button");
+    expect(document.activeElement).toBe(keep);
+    await fireEvent.keyDown(keep!, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+    await fireEvent.keyDown(save!, { key: "Escape" });
+    await settle();
+    expect(question()).toBeNull();
+    expect(document.activeElement).toBe(close);
+    // Close is the last: Tab wraps to the first
+    await fireEvent.keyDown(close, { key: "Tab" });
+    expect(document.activeElement).toBe(within(link).getByLabelText("Link"));
+    await fireEvent.keyDown(close, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign-in link/ })).toBeNull());
+  });
+
   it("shows no link and an error when the Server answers 403", async () => {
     await openSettings({ admin: true, category: "Server", route: server((r) => (r.path.endsWith("sign-in-link") ? { status: 403 } : undefined)) });
     await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));

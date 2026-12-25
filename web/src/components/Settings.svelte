@@ -112,6 +112,13 @@
   }
 
   const close = () => send("CloseRequested");
+
+  /** Esc, and the browser's Back: Keep editing while the close question is asked, else the window is asked to close. */
+  export function dismiss() {
+    if (view.close_question) answer("KeepEditing");
+    else close();
+  }
+
   const blocked = $derived(view.folder_wizard !== null || view.close_question !== null);
 
   // On the window: focus can be on the page (the button it was on went away) and the keys are still the dialog's.
@@ -120,8 +127,7 @@
       // a confirmation or the sign-in link takes its own Escape (it prevents the default)
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.target as Element | null)?.closest(".modal-backdrop")) return;
       e.preventDefault();
-      if (view.close_question) answer("KeepEditing");
-      else close();
+      dismiss();
       return;
     }
     if (e.key === "Tab" && dialog) trapTab(e, dialog);

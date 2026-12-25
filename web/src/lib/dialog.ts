@@ -14,6 +14,15 @@ function rendered(el: HTMLElement, within: HTMLElement): boolean {
   return true;
 }
 
+/**
+ * Whether another dialog is over the element's (`inert` on it or above): its keys are then not its own. The property, as jsdom does not
+ * reflect it as an attribute.
+ */
+export function isInert(el: HTMLElement): boolean {
+  for (let n: HTMLElement | null = el; n; n = n.parentElement) if (n.inert) return true;
+  return false;
+}
+
 /** Given a Tab keydown: wraps the focus at the dialog's ends, and brings it back in when it is outside. */
 export function trapTab(e: KeyboardEvent, dialog: HTMLElement): void {
   const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => !el.hasAttribute("disabled") && rendered(el, dialog));

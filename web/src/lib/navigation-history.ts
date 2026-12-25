@@ -50,6 +50,7 @@ export interface NavigationEnv {
     pushState(state: unknown, title: string, url: string | URL): void;
     replaceState(state: unknown, title: string, url: string | URL): void;
     back(): void;
+    forward(): void;
   };
 }
 
@@ -57,6 +58,9 @@ export type StepResult = "pushed" | "back" | "updated" | "same";
 
 export class NavigationHistory {
   private ownBack = false;
+  // The open Settings dialog's entry was pushed over the search window: it lies ahead of the entry Back reaches, else behind.
+  private overSearch = false;
+  private returning = false;
 
   constructor(private env: NavigationEnv) {}
 
@@ -67,7 +71,7 @@ export class NavigationHistory {
    */
   step(depth: number, fragment: string, who: Principal, beforeLeave: () => void): StepResult {
     // the entry gone back to is not reached yet: the views before its `popstate` still show the depth that is being left
-    if (this.ownBack) return "same";
+    if (this.ownBack || this.returning) return "same";
     const current = entryOf(this.env.history.state);
     if (current === null) {
       this.record(depth, who, null);
@@ -105,11 +109,43 @@ export class NavigationHistory {
     this.env.history.back();
   }
 
-  /** Whether the `popstate` that just arrived is the one of an own `back()`. */
+  /** Whether the `popstate` that just arrived is the one of an own `back()` (or `leaveSettings`). */
   takeOwnBack(): boolean {
     const own = this.ownBack;
     this.ownBack = false;
     return own;
+  }
+
+  /** The current entry is the open Settings dialog's: which way leads back to it is remembered. */
+  rememberSettingsEntry(): void {
+    this.overSearch = this.isSettingsOverSearch();
+  }
+
+  /**
+   * One step towards the open dialog's entry, which a Back or Forward left (a `popstate` cannot be refused). Never a push: Chrome's
+   * Back skips an entry added without a user gesture, and would leave the web app.
+   */
+  returnToSettings(): void {
+    this.returning = true;
+    if (this.overSearch) this.env.history.forward();
+    else this.env.history.back();
+  }
+
+  /** A step back to the dialog's entry is under way. */
+  get returningToSettings(): boolean {
+    return this.returning;
+  }
+
+  /** The dialog's entry is reached, or there is no window left to return to. */
+  endReturn(): void {
+    this.returning = false;
+  }
+
+  /** The dialog closed while its entry was being returned to: from there to the search window's again, as an own step (`takeOwnBack`). */
+  leaveSettings(): void {
+    this.ownBack = true;
+    if (this.overSearch) this.env.history.back();
+    else this.env.history.forward();
   }
 
   /** Whether the current entry shows `who` its Window state (see `entryRestorable`; `null`: signed out). */
@@ -129,6 +165,7 @@ export class NavigationHistory {
 
   /** The Settings dialog's entry: the search window's, marked, with `url` (the hash included). */
   pushSettings(url: string): void {
+    this.overSearch = true;
     this.env.history.pushState({ ...(asRecord(this.env.history.state) ?? {}), settingsOverSearch: true }, "", url);
   }
 
