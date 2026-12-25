@@ -1,7 +1,7 @@
 use crate::common;
 use locate64_core::settings_window::{
-    CloseAnswer, ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, FieldId,
-    MessageArg, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
+    CloseAnswer, ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, ExcludePreset,
+    FieldId, MessageArg, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
     SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_core::{Config, ConfigError, TokenStorage};
@@ -1888,4 +1888,237 @@ fn no_index_is_deleted_for_a_database_an_older_write_put_into_the_file_after_a_r
         !cmds.iter().any(|c| matches!(c, Cmd::DeleteIndex { .. })),
         "{cmds:?}"
     );
+}
+
+/// Gets the window to plan its last write on a text the file has moved on
+/// from: the watcher reports the file again after it has been forgotten as one
+/// of ours, and only then does the host run an earlier write planned on it
+/// (which holds what `before` did). `undo` takes that back, the last write
+/// fails, and the next save writes. Returns that write and the file.
+fn retry_of_a_failed_undo(
+    w: &mut SettingsWindow,
+    before: impl FnOnce(&mut SettingsWindow),
+    undo: impl FnOnce(&mut SettingsWindow),
+) -> (Vec<Cmd>, String) {
+    let file = format!("outside = 1\n{}", pdoc());
+    let reload = |w: &mut SettingsWindow| {
+        w.send(Ev::ConfigReloaded { text: file.clone() });
+        w.drain_commands()
+    };
+    before(w);
+    let first = write_id(&w.drain_commands());
+    // planned on the file's text: the host will run it, late
+    let cmds = reload(w);
+    let (second, landed) = (write_id(&cmds), config_text(&cmds));
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        w.send(Ev::GlobalExcludeAdded {
+            pattern: format!("**/p{i}"),
+        });
+        ids.push(write_id(&w.drain_commands()));
+    }
+    undo(w);
+    ids.push(write_id(&w.drain_commands()));
+    ids.push(write_id(&reload(w)));
+    let last = ids.pop().unwrap();
+    w.send(Ev::ConfigWriteRefused {
+        id: first,
+        current: file.clone(),
+    });
+    w.send(Ev::ConfigWritten { id: second });
+    for id in ids {
+        w.send(Ev::ConfigWriteRefused {
+            id,
+            current: landed.clone(),
+        });
+    }
+    w.send(Ev::ConfigWriteFailed { id: last });
+    w.drain_commands();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "**/next".into(),
+    });
+    let cmds = w.drain_commands();
+    let id = write_id(&cmds);
+    // the host refuses it: it was not planned on the file
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: landed.clone(),
+    });
+    (w.drain_commands(), landed)
+}
+
+#[test]
+fn a_removed_global_exclusion_is_not_lost_when_the_write_removing_it_fails() {
+    let mut w = window(DOC);
+    let (cmds, file) = retry_of_a_failed_undo(
+        &mut w,
+        |w| {
+            w.send(Ev::GlobalExcludeAdded {
+                pattern: "**/gx".into(),
+            })
+        },
+        |w| {
+            let at = w.view().global_exclusions.patterns;
+            let index = at.iter().position(|p| p == "**/gx").unwrap();
+            w.send(Ev::GlobalExcludeRemoved { index });
+        },
+    );
+    assert!(file.contains("**/gx"));
+    let text = config_text(&cmds);
+    assert!(!text.contains("**/gx"), "{text}");
+    assert!(text.contains("**/next"), "{text}");
+}
+
+#[test]
+fn a_sign_out_is_not_lost_when_the_write_carrying_it_fails() {
+    let mut w = window(DOC);
+    let (cmds, file) = retry_of_a_failed_undo(
+        &mut w,
+        |w| {
+            sign_in(w, "pw");
+            signed_in(w);
+        },
+        |w| {
+            let url = w.view().servers[0].url.clone();
+            w.send(Ev::SignOutRequested { url: url.clone() });
+            w.send(Ev::TokenRevoked {
+                url,
+                token_id: 7,
+                result: Ok(()),
+            });
+        },
+    );
+    assert!(file.contains("token_id"));
+    let text = config_text(&cmds);
+    assert!(!text.contains("token_id"), "{text}");
+}
+
+#[test]
+fn a_typed_glob_is_written_though_the_preset_added_the_same_one_meanwhile() {
+    let mut w = window(
+        "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\nexclude = [\"**/a\"]\n",
+    );
+    let root = w.view().databases[0].roots[0].id;
+    let field = FieldId::Exclude(root, 0);
+    w.send(Ev::FieldEdited {
+        field: field.clone(),
+        value: "**/.git".into(),
+    });
+    w.send(Ev::ExcludePresetAdded {
+        root,
+        preset: ExcludePreset::Git,
+    });
+    w.drain_commands();
+    w.send(Ev::FieldCommitted { field });
+    // both are what the user asked for
+    let text = config_text(&w.drain_commands());
+    assert!(
+        text.contains(r#"exclude = ["**/.git", "**/.git"]"#),
+        "{text}"
+    );
+}
+
+/// Fails the writes `edit` makes, one after the other has been made.
+fn fail_all_writes(w: &mut SettingsWindow, edit: impl FnOnce(&mut SettingsWindow)) {
+    edit(w);
+    let ids: Vec<u64> = w
+        .drain_commands()
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(!ids.is_empty());
+    for id in ids {
+        w.send(Ev::ConfigWriteFailed { id });
+    }
+}
+
+/// The host refuses the write just made: the file has `current`. Returns what
+/// is written instead.
+fn refused_with(w: &mut SettingsWindow, current: &str) -> String {
+    let id = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: current.into(),
+    });
+    config_text(&w.drain_commands())
+}
+
+fn patterns(text: &str) -> Vec<String> {
+    let doc: toml_edit::DocumentMut = text.parse().unwrap();
+    let list = doc["exclude"].as_array().unwrap();
+    list.iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+fn remove_global(w: &mut SettingsWindow, pattern: &str) {
+    let at = w.view().global_exclusions.patterns;
+    let index = at.iter().position(|p| p == pattern).unwrap();
+    w.send(Ev::GlobalExcludeRemoved { index });
+}
+
+fn add_global(w: &mut SettingsWindow, pattern: &str) {
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: pattern.into(),
+    });
+}
+
+#[test]
+fn a_limit_set_outside_stays_after_our_changes_of_it_failed_and_undid_each_other() {
+    let mut w = window("[history]\nlimit = 10\n");
+    fail_all_writes(&mut w, |w| {
+        for limit in ["20", "10"] {
+            w.send(Ev::HistoryLimitEdited(limit.into()));
+            w.send(Ev::HistoryLimitCommitted);
+        }
+    });
+    add_global(&mut w, "**/next");
+    let text = refused_with(&mut w, "[history]\nlimit = 30\n");
+    assert!(text.contains("limit = 30"), "{text}");
+}
+
+#[test]
+fn a_pattern_removed_outside_stays_removed_after_our_failed_removal_and_re_adding() {
+    let mut w = window("exclude = [\"**/a\", \"**/b\"]\n");
+    fail_all_writes(&mut w, |w| {
+        remove_global(w, "**/b");
+        add_global(w, "**/b");
+    });
+    add_global(&mut w, "**/next");
+    let text = refused_with(&mut w, "exclude = [\"**/a\"]\n");
+    assert_eq!(patterns(&text), ["**/a", "**/next"]);
+}
+
+#[test]
+fn an_order_set_outside_stays_after_a_failed_add_is_taken_back() {
+    let reordered = "exclude = [\"**/b\", \"**/a\"]\n";
+    for reported_late in [false, true] {
+        let mut w = window("exclude = [\"**/a\", \"**/b\"]\n");
+        fail_all_writes(&mut w, |w| add_global(w, "**/x"));
+        remove_global(&mut w, "**/x");
+        let text = if reported_late {
+            let id = write_id(&w.drain_commands());
+            w.send(Ev::ConfigReloaded {
+                text: reordered.into(),
+            });
+            let cmds = w.drain_commands();
+            w.send(Ev::ConfigWriteRefused {
+                id,
+                current: reordered.into(),
+            });
+            // nothing of ours differs from the file: there may be no write
+            cmds.iter()
+                .find_map(|c| match c {
+                    Cmd::WriteConfig { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| reordered.into())
+        } else {
+            refused_with(&mut w, reordered)
+        };
+        assert_eq!(patterns(&text), ["**/b", "**/a"], "late: {reported_late}");
+    }
 }

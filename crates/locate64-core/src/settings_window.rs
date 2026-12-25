@@ -2860,7 +2860,8 @@ pub struct SettingsWindow {
     refused_in_a_row: u32,
     /// What writes that ended without landing changed outside the Databases
     /// (a failed one, one given up on): it goes on top of the next text the
-    /// file is loaded from, until a write lands.
+    /// file is loaded from, until a write lands. The next write made carries
+    /// in its own changes what it still has of it and `told` lacks.
     unsaved: ConfigPatch,
     /// Index files of Databases whose removal landed, to delete once no write
     /// is in flight and no Database has the name.
@@ -6841,17 +6842,26 @@ impl SettingsWindow {
         if self.echoes.len() > ECHOES_KEPT {
             self.echoes.remove(0);
         }
+        // what is still owed and the file is not known to have is part of this
+        // write's changes: the text it is planned on may be older than the
+        // file and lack what was taken out, so that the difference alone
+        // would not take it out of the file
+        let owed = std::mem::take(&mut self.unsaved);
         let patch = match (
             self.disk.parse::<DocumentMut>(),
             text.parse::<DocumentMut>(),
         ) {
-            (Ok(base), Ok(new)) => ConfigPatch::between(&base, &new),
-            _ => ConfigPatch::default(),
+            (Ok(base), Ok(new)) => {
+                let mut patch = match self.told.parse() {
+                    Ok(told) => owed.still_owed(&new, &told),
+                    Err(_) => ConfigPatch::default(),
+                };
+                patch.append(ConfigPatch::between(&base, &new));
+                patch
+            }
+            _ => owed,
         };
         let base = std::mem::replace(&mut self.disk, text.clone());
-        // what this text holds is not owed any more: the text has it all (if
-        // it fails, its own patch is owed in its place)
-        self.unsaved = ConfigPatch::default();
         self.pending_writes.push(PendingWrite {
             id,
             disk_before: base.clone(),

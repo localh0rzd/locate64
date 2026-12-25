@@ -121,6 +121,27 @@ impl ConfigPatch {
         ConfigPatch(changes)
     }
 
+    /// The changes of this patch that `planned` (a text about to be written)
+    /// still has and `told` (what the file was last reported to hold) lacks:
+    /// what it removed is not in the one and is in the other, what it set or
+    /// added the other way round. A later change took back what `planned`
+    /// does not have. What `told` has already must not be applied to a yet
+    /// newer text, where it would undo what someone else did meanwhile.
+    ///
+    /// A list change keeps only those elements. Its `empty_ok` is taken from
+    /// `planned`, so that applying it there never drops or makes the array,
+    /// and its `target` is cleared unless applying it to `planned` leaves the
+    /// order as it is: an order that a later change replaced is not put back.
+    /// A list change left with no element is dropped unless it was a move.
+    pub(super) fn still_owed(&self, planned: &DocumentMut, told: &DocumentMut) -> ConfigPatch {
+        ConfigPatch(
+            self.0
+                .iter()
+                .filter_map(|change| still_owed(planned, told, change))
+                .collect(),
+        )
+    }
+
     /// Whether the patch changes nothing.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
@@ -132,6 +153,62 @@ impl ConfigPatch {
         for change in &self.0 {
             apply_change(doc.as_table_mut(), change);
         }
+    }
+}
+
+/// Whether applying `change` to `doc` leaves it as it is.
+fn changes_nothing(doc: &DocumentMut, change: &Change) -> bool {
+    let mut after = doc.clone();
+    apply_change(after.as_table_mut(), change);
+    after.to_string() == doc.to_string()
+}
+
+/// The elements of the list at `path`, `None` if there is no list.
+fn list_at(doc: &DocumentMut, path: &[String]) -> Option<Vec<Element>> {
+    let mut item = doc.as_item();
+    for key in path {
+        item = item.get(key.as_str())?;
+    }
+    Some(elements_of(item))
+}
+
+/// The part of `change` that is still owed (see [`ConfigPatch::still_owed`]).
+fn still_owed(planned: &DocumentMut, told: &DocumentMut, change: &Change) -> Option<Change> {
+    match change {
+        Change::Within(entry, inner) => {
+            // without the entry the change is not applied at all
+            table_at_existing(planned.clone().as_table_mut(), entry)?;
+            table_at_existing(told.clone().as_table_mut(), entry)?;
+            let inner = still_owed(planned, told, inner)?;
+            Some(Change::Within(entry.clone(), Box::new(inner)))
+        }
+        // element by element: one that was taken back does not take the rest
+        Change::Elements(list) => {
+            let in_planned = list_at(planned, &list.path);
+            let empty_ok = in_planned.as_ref().is_some_and(Vec::is_empty);
+            let in_planned = in_planned.unwrap_or_default();
+            let in_told = list_at(told, &list.path).unwrap_or_default();
+            let has = |list: &[Element], e: &Element| list.iter().any(|h| h.key == e.key);
+            let a_move = list.removed.is_empty() && list.added.is_empty();
+            let mut list = list.clone();
+            list.removed
+                .retain(|e| !has(&in_planned, e) && has(&in_told, e));
+            list.added
+                .retain(|e| has(&in_planned, e) && !has(&in_told, e));
+            let empty = list.removed.is_empty() && list.added.is_empty();
+            if empty && !a_move {
+                return None;
+            }
+            list.empty_ok = empty_ok;
+            if !changes_nothing(planned, &Change::Elements(list.clone())) {
+                list.target.clear();
+            }
+            let change = Change::Elements(list);
+            (changes_nothing(planned, &change) && !(empty && changes_nothing(told, &change)))
+                .then_some(change)
+        }
+        other => (changes_nothing(planned, other) && !changes_nothing(told, other))
+            .then(|| other.clone()),
     }
 }
 
@@ -1145,5 +1222,19 @@ mod tests {
                 assert!(!got.list.contains(e), "removed {e:?} is back\n{why}\n{d}");
             }
         }
+    }
+
+    #[test]
+    fn a_list_change_is_owed_only_for_what_the_file_lacks_of_it() {
+        let owed = |before: &str, after: &str, told: &str| {
+            patch(before, after).still_owed(&doc(after), &doc(told))
+        };
+        let (ab, ba) = ("x = [\"a\", \"b\"]\n", "x = [\"b\", \"a\"]\n");
+        // added, and the file has it: nothing is left, not even the order
+        assert!(owed("x = [\"a\"]\n", ab, ab).is_empty());
+        assert!(!owed("x = [\"a\"]\n", ab, "x = [\"a\"]\n").is_empty());
+        // a move is owed until the file has the new order
+        assert!(!owed(ab, ba, ab).is_empty());
+        assert!(owed(ab, ba, ba).is_empty());
     }
 }

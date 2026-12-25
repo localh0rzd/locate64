@@ -12,11 +12,18 @@ Tried for the first one, and not good enough: reloading the remembered text afte
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each seed reduced to a named test that fails first
-- [ ] A sweep of seeds 1 to 20000 has no failure
+- [x] Each seed reduced to a named test that fails first
+- [x] A sweep of seeds 1 to 20000 has no failure
 
 ## Comments
 
 - 2026-12-24: filed by the orchestrator while working on settings-save/01 to 03.
+
+## Comments
+
+- 2026-12-25, orchestrator: landed after two review rounds; seeds 1–20004 are clean.
+  - 16565 and 16522 had one cause: after a failed write planned on an older text, the retry forgot the changes still owed (`unsaved`), so a removed token or pattern came back when the retry was refused. The retry now carries an owed change if the new text has it and the text the host last reported lacks it (`ConfigPatch::still_owed`).
+  - 17111 was a wrong check in the random test: the User typed `**/.git` and also added it with the preset. The check now exempts only that.
+  - Left for 08: three rare cases found in review, and the list order.

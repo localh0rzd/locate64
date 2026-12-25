@@ -81,12 +81,16 @@ fn globs_of(doc: &Doc) -> Vec<String> {
         .collect()
 }
 
-fn has_duplicate_globs(doc: &Doc) -> bool {
-    doc.values().any(|(_, roots)| {
-        roots
-            .iter()
-            .any(|r| r.2.iter().collect::<BTreeSet<_>>().len() != r.2.len())
-    })
+/// The globs some Root has more than once, with its Scan path.
+fn duplicate_globs(doc: &Doc) -> BTreeSet<(&String, &String)> {
+    doc.values()
+        .flat_map(|(_, roots)| roots)
+        .flat_map(|r| {
+            let mut seen = BTreeSet::new();
+            let again = r.2.iter().filter(move |g| !seen.insert(*g));
+            again.map(move |g| (&r.0, g))
+        })
+        .collect()
 }
 
 enum Answer {
@@ -129,6 +133,11 @@ struct Model {
     typing: Vec<FieldId>,
     /// Globs the user removed or replaced (or whose Root or Database went).
     removed_globs: BTreeSet<String>,
+    /// Root and glob the preset added while a field of that Root held the
+    /// same glob uncommitted: the Root has it twice by the user's own doing.
+    doubled_globs: BTreeSet<(RootRowId, String)>,
+    /// The Scan paths each Root has been shown with.
+    scan_paths: BTreeMap<RootRowId, BTreeSet<String>>,
     /// Databases the user removed.
     removed_databases: BTreeSet<String>,
     /// How many Roots may have gone: the ones the user or the file removed.
@@ -236,6 +245,8 @@ impl Model {
             fresh,
             typing: Vec::new(),
             removed_globs: BTreeSet::new(),
+            doubled_globs: BTreeSet::new(),
+            scan_paths: BTreeMap::new(),
             removed_databases: BTreeSet::new(),
             root_budget: 0,
             typed_text: BTreeMap::new(),
@@ -319,6 +330,10 @@ impl Model {
         // a second close request stops waiting for the writes
         self.escaping = matches!(ev, Ev::CloseRequested) && self.w.view().footer.saving.is_some();
         self.w.send(ev);
+        for root in self.w.view().databases.iter().flat_map(|d| &d.roots) {
+            let shown = self.scan_paths.entry(root.id).or_default();
+            shown.insert(root.scan_path.clone());
+        }
         if std::env::var("MODEL_VIEW").is_ok() {
             let v = self.w.view();
             let shown: Vec<String> = v
@@ -538,8 +553,15 @@ impl Model {
                 "the outside edit {line:?} was lost by a write"
             );
         }
-        if !has_duplicate_globs(&before) {
-            assert!(!has_duplicate_globs(&new), "a glob was written twice");
+        if duplicate_globs(&before).is_empty() {
+            assert!(
+                duplicate_globs(&new)
+                    .iter()
+                    .all(|(scan, glob)| self.doubled_globs.iter().any(|(root, own)| {
+                        own == *glob && self.scan_paths[root].contains(*scan)
+                    })),
+                "a glob was written twice"
+            );
         }
         // nothing the user did not remove is lost
         let mut after = globs_of(&new);
@@ -892,10 +914,29 @@ impl Model {
             }
             17 => {
                 if let Some(rv) = rv {
+                    let glob = "**/.git";
+                    let typed = self.typed_text.iter().any(|(f, t)| {
+                        matches!(f, FieldId::Exclude(root, _) if *root == rv.id) && t == glob
+                    });
+                    let count = |m: &Model| {
+                        let view = m.w.view();
+                        let mut roots = view.databases.iter().flat_map(|d| &d.roots);
+                        roots
+                            .find(|r| r.id == rv.id)
+                            .map_or(0, |r| r.exclude.iter().filter(|g| g.glob == glob).count())
+                    };
+                    let before = count(self);
+                    // recorded first: the write is checked as it is made
+                    if typed {
+                        self.doubled_globs.insert((rv.id, glob.into()));
+                    }
                     self.send(Ev::ExcludePresetAdded {
                         root: rv.id,
                         preset: ExcludePreset::Git,
                     });
+                    if typed && count(self) == before {
+                        self.doubled_globs.remove(&(rv.id, glob.to_string()));
+                    }
                 }
             }
             18 => {
