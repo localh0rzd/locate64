@@ -24,7 +24,7 @@ Buttons have no consistent rule either. `primary: true` is set button by button 
 
 - Every change is saved when it is made: a check box or choice when it changes, a text field on Return or when focus leaves it. This was already the rule and now has no exceptions:
   - **Web links**: each row is sent when it is committed (the list is sent whole, as today). A new row that is not valid yet shows its error under the field and is not sent. Removing a row asks first, like every removal. There is no Save button and no draft, so the folder wizard no longer refuses to finish a web link while "Web links has unsaved edits".
-  - **Schedule**: the time or hour count is set on Return or when focus leaves it. Changing the mode (every day at / every N hours) alone sets nothing until the text is committed. "Remove the timer" stays in the ⋯ menu.
+  - **Schedule**: the time or hour count is set on Return or when focus leaves it. Changing the mode (every day at / every N hours) sets nothing by itself, but it is pending like typed text: the field gets a text that fits the mode (the timer's, else 03:00 / 6), and the footer reads Save. "Remove the timer" stays in the ⋯ menu.
   - **Public URL** and **per-mount thumbnail limits**: committed like every other field. Their Set / Set limit buttons go.
 - Creating something keeps its own confirm button, because it creates rather than saves a setting: the inline Server Database and Access rule forms (Save / Add rule), Add User, Reset password, Add Server and the folder wizard (Next / Finish).
 - Each committed field (or check box, or row) shows a short **✓ Saved** next to it that fades after about 2 s. A write to a Server shows **Saving…** until the Server answers. An error appears under the field as today.
@@ -34,8 +34,8 @@ Buttons have no consistent rule either. `primary: true` is set button by button 
 - The window gets a footer with one button at the right.
 - It reads **Close** (neutral) while nothing is **pending**. Pending means either:
   - a text field holds typed text that is not committed: still being typed, invalid, or refused by the Server; or
-  - an inline form (Server Database, Access rule) or a new Web link row has something typed in it.
-  An open but empty form is not pending.
+  - an inline form (Server Database, Access rule) or a new Web link row has something typed or chosen in it.
+  An open form left as it opened is not pending.
 - It reads **Save** (accent) while something is pending. Save:
   1. commits every pending field;
   2. submits every open form that has content (empty ones are closed);

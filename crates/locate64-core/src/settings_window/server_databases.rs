@@ -448,7 +448,8 @@ pub struct ServerDatabaseForm {
 }
 
 impl ServerDatabaseForm {
-    /// Something was typed in: text in a new form, any change in an edit.
+    /// Something was typed in or chosen: anything a new form does not open
+    /// with, any change in an edit.
     fn has_content(&self, listed: Option<&ServerDatabaseSpec>) -> bool {
         if self.replaces {
             return listed != Some(&self.spec);
@@ -456,11 +457,14 @@ impl ServerDatabaseForm {
         let typed = |s: &str| !s.trim().is_empty();
         typed(&self.spec.name)
             || self.spec.schedule.as_deref().is_some_and(typed)
-            || self
-                .spec
-                .roots
-                .iter()
-                .any(|r| typed(&r.scan_path) || typed(&r.published_path) || !r.exclude.is_empty())
+            || self.spec.transform.is_some()
+            || !self.spec.one_filesystem
+            || self.spec.roots.iter().any(|r| {
+                typed(&r.scan_path)
+                    || typed(&r.published_path)
+                    || !r.exclude.is_empty()
+                    || !r.global_exclude
+            })
     }
 }
 

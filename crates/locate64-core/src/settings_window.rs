@@ -775,8 +775,9 @@ pub enum SettingsWindowEvent {
         /// The mode chosen and the field's text.
         request: ScheduleRequest,
     },
-    /// The schedule's mode was chosen. Alone it sets nothing; typed text is
-    /// now read in that mode.
+    /// The schedule's mode was chosen. It sets nothing yet, but is pending
+    /// until it is committed: the field holds the text if it fits the mode,
+    /// else one that does (`ScheduleView::typed`).
     ScheduleModeChosen {
         /// The mode chosen and the field's text.
         request: ScheduleRequest,

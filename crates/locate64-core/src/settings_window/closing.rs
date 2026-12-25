@@ -10,6 +10,7 @@ use super::{
     PublicUrlAction, RemapChange, RootRowId, SettingsWindow, SettingsWindowCommand,
     SettingsWindowEvent, WebLinkScope,
 };
+use crate::TransformPreset;
 use crate::message::{Message, MessageArg};
 
 /// What the footer's button reads.
@@ -853,8 +854,8 @@ impl SettingsWindow {
 }
 
 /// Whether the row holds something the config does not: a refused or unwritten
-/// edit. A Root added and not filled in (and a Database added and not named or
-/// given a folder) is an empty form, not pending.
+/// edit. A Root added and not filled in (and a Database added and left as it
+/// was added) is an empty form, not pending.
 fn row_unwritten(d: &DatabaseDraft) -> bool {
     let mut now = d.edited();
     let mut kept = d.roots.iter();
@@ -864,6 +865,7 @@ fn row_unwritten(d: &DatabaseDraft) -> bool {
                 || !r.state.scan_path.trim().is_empty()
                 || r.state.published_edited
                 || !r.state.exclude.is_empty()
+                || !r.state.global_exclude
         })
     });
     match &d.applied {
@@ -872,6 +874,8 @@ fn row_unwritten(d: &DatabaseDraft) -> bool {
             !now.roots.is_empty()
                 || !is_default_name(&now.settings.name)
                 || !now.settings.transform_id.is_empty()
+                || now.settings.transform != TransformPreset::None
+                || !now.settings.one_filesystem
         }
     }
 }

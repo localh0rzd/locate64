@@ -132,6 +132,21 @@ describe.skipIf(!built)("the inline Access rule form is pending work", () => {
     expect(back).toHaveBeenCalledOnce();
   });
 
+  it.each([["Effect", "Deny"], ["Permission", "Content"]])("is pending once its %s is chosen, and empty again after the rule was added", async (label, value) => {
+    const { requests } = await chooseAlice();
+    const choice = () => screen.getByLabelText(label) as HTMLSelectElement;
+    const first = choice().value;
+    expect(footerButton().textContent).toBe("Close");
+    await fireEvent.change(choice(), { target: { value } });
+    await settle();
+    expect(footerButton().textContent).toBe("Save");
+    await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    await settle();
+    expect(requests.filter((r) => r.method === "POST" && r.path === "api/v1/users/alice/rules")).toHaveLength(1);
+    expect(choice().value).toBe(first);
+    expect(footerButton().textContent).toBe("Close");
+  });
+
   it("is emptied by the model when its rule was added while another answer keeps the window open", async () => {
     await chooseAlice();
     await fireEvent.input(subtree(), { target: { value: "/srv/docs/a" } });

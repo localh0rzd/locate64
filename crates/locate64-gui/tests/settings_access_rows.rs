@@ -3,8 +3,9 @@
 
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminCall,
-    AdminFailure, AdminOutcome, DatabasePreview, ListedRule, ListedUser, ManagedBy, Platform,
-    PreviewAccess, PreviewAllow, RuleSpec, SettingsWindow, SettingsWindowEvent as Ev,
+    AdminFailure, AdminOutcome, DatabasePreview, FooterButton, ListedRule, ListedUser, ManagedBy,
+    Platform, PreviewAccess, PreviewAllow, RuleSpec, SettingsWindow, SettingsWindowCommand,
+    SettingsWindowEvent as Ev,
 };
 use locate64_gui::settings_access_rows::{
     AccessAct, AccessKind, AccessLine, AccessRef, AccessRow, AccessUi,
@@ -686,4 +687,51 @@ fn a_deny_has_no_permission_to_choose() {
     act(&mut ui, &w, AccessRow::FormEffect, AccessAct::Chosen(1));
     let lines = ui.lines(&w.view());
     assert!(!find(&lines, AccessRow::FormPermission).enabled);
+}
+
+/// Sends the form's reports, as the host does after every control.
+fn report(ui: &mut AccessUi, w: &mut SettingsWindow) {
+    for ev in ui.form_reports(&w.view()) {
+        w.send(ev);
+    }
+    ui.settle_forms(&w.view());
+}
+
+#[test]
+fn a_choice_alone_makes_a_new_rule_pending_and_an_added_rule_leaves_nothing() {
+    let choices = [
+        (AccessRow::FormEffect, 1),
+        (AccessRow::FormPermission, 1),
+        (AccessRow::FormDatabase, 1),
+    ];
+    for (row, choice) in choices {
+        let mut w = window(Some("ann"));
+        let mut ui = AccessUi::default();
+        ui.lines(&w.view());
+        report(&mut ui, &mut w);
+        assert_eq!(w.view().footer.button, FooterButton::Close);
+        act(&mut ui, &w, row.clone(), AccessAct::Chosen(choice));
+        report(&mut ui, &mut w);
+        assert_eq!(w.view().footer.button, FooterButton::Save, "{row:?}");
+
+        let add = act(&mut ui, &w, AccessRow::FormTools, AccessAct::Submit).unwrap();
+        w.send(add);
+        let call = w
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                SettingsWindowCommand::AdminRequest { action, .. } => Some(action.call()),
+                _ => None,
+            })
+            .expect("the rule is added");
+        let added = Ev::AdminResponded {
+            server: SRV.into(),
+            call,
+            result: Ok(AdminOutcome::Done),
+        };
+        ui.observe(&added);
+        w.send(added);
+        report(&mut ui, &mut w);
+        assert_eq!(w.view().footer.button, FooterButton::Close, "{row:?}");
+    }
 }

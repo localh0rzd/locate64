@@ -3425,6 +3425,36 @@ fn the_field_shows_the_typed_text_when_it_is_drawn_again() {
 }
 
 #[test]
+fn a_mode_chosen_brings_a_text_that_fits_it_into_the_field() {
+    let mut w = schedule_window(true);
+    w.send(Ev::ScheduleStatusRequested);
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(Some(ScheduleStatus {
+            schedule: Some(ScheduleSetting::Daily { hour: 4, minute: 0 }),
+            timer: None,
+            last_run: None,
+            next_run: None,
+            last_result: None,
+        })),
+    });
+    let mut prefilled = None;
+    fields(&w.view(), &mut prefilled);
+    // what the chooser sends: its mode, with the text the field still has
+    for (mode, had, brings) in [
+        (ScheduleMode::EveryHours, "04:00", "6"),
+        (ScheduleMode::Daily, "6", "04:00"),
+    ] {
+        w.send(Ev::ScheduleModeChosen {
+            request: request(mode, had),
+        });
+        assert_eq!(
+            fields(&w.view(), &mut prefilled),
+            Some((mode, brings.into()))
+        );
+    }
+}
+
+#[test]
 fn a_committed_text_is_not_replaced_by_the_schedule_it_replaces() {
     let mut w = schedule_window(true);
     let daily = |hour| ScheduleStatus {

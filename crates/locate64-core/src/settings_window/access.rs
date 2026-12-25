@@ -778,13 +778,21 @@ impl AccessState {
         }
     }
 
-    /// Something was typed in: a Subtree in a new form, any change in an edit.
+    /// Something was typed in or chosen: anything a new form does not open
+    /// with, any change in an edit.
     pub(super) fn form_has_content(&self) -> bool {
         let Some(form) = self.form.as_ref().map(|f| &f.form) else {
             return false;
         };
         let Some(id) = form.id else {
-            return form.rule_path().is_some();
+            // it opens with the filter's Database, or the first
+            let opened_with = self.databases.first();
+            let other_database = opened_with.is_some_and(|d| *d != form.database)
+                && self.database.as_ref() != Some(&form.database);
+            return form.rule_path().is_some()
+                || form.effect != AccessEffect::Allow
+                || form.permission != AccessPermission::Metadata
+                || other_database;
         };
         self.rules.iter().find(|r| r.id == id).is_none_or(|r| {
             let same_path = r.rule.path == form.rule_path()

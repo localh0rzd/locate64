@@ -52,8 +52,12 @@
     send({ AccessRuleFormEdited: { server, form: { id: editing, database: formDatabase, path, effect: ruleEffect, permission } } });
   }
 
+  /** The choices too: left as they were they would be something to save. */
   function clearForm() {
+    database = null;
     path = "";
+    ruleEffect = "Allow";
+    permission = "Metadata";
     editing = null;
   }
 
@@ -74,9 +78,6 @@
   $effect(() => {
     if (current !== formWho) {
       formWho = current;
-      database = null;
-      ruleEffect = "Allow";
-      permission = "Metadata";
       clearForm();
     }
     if (editing !== null && !access.rules.some((r) => r.id === editing)) {

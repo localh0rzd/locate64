@@ -7,8 +7,9 @@
 //! Which control sends what: the time or hour field sends
 //! `ScheduleTextEdited` on every keystroke and `ScheduleSetRequested` with
 //! `Daily` or `EveryHours` when it is committed (Return or focus lost); the
-//! mode chooser sends `ScheduleModeChosen`, which alone sets nothing; "Remove
-//! the timer" sends `ScheduleSetRequested { request: Off }`, enabled by
+//! mode chooser sends `ScheduleModeChosen`, which sets nothing yet but is
+//! pending like typed text, with a text that fits the mode; "Remove the
+//! timer" sends `ScheduleSetRequested { request: Off }`, enabled by
 //! [`ScheduleView::remove_enabled`]; opening the section sends
 //! `ScheduleStatusRequested`.
 //!
@@ -40,6 +41,10 @@ pub enum ScheduleSetting {
 
 /// The intervals `--every` and the model accept.
 pub const EVERY_HOURS_CHOICES: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 24];
+
+/// What a mode proposes when there is no text for it.
+const DEFAULT_TIME: &str = "03:00";
+const DEFAULT_HOURS: &str = "6";
 
 /// Why a schedule text was not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,12 +265,17 @@ impl ScheduleSection {
         self.pending != Pending::Nothing
     }
 
-    /// Whether `request` differs from what the timer has, or is about to have.
-    fn differs(&self, request: &ScheduleRequest) -> bool {
-        let target = match self.field.on_the_way() {
+    /// What the timer has, or is about to have; `None` when not known.
+    fn target(&self) -> Option<Option<ScheduleSetting>> {
+        match self.field.on_the_way() {
             Some(r) => setting_of(r).ok(),
             None => self.installed,
-        };
+        }
+    }
+
+    /// Whether `request` differs from what the timer has, or is about to have.
+    fn differs(&self, request: &ScheduleRequest) -> bool {
+        let target = self.target();
         // an emptied field with no timer asks for what there is
         if blank(request) && target == Some(None) {
             return false;
@@ -307,12 +317,47 @@ impl ScheduleSection {
         }
     }
 
-    /// The mode was chosen: typed text now means that mode, and what was said
-    /// about the old one goes.
+    /// The mode was chosen: the field now holds a text of that mode, to be
+    /// committed, and what was said about the old one goes.
     pub(super) fn mode_chosen(&mut self, request: ScheduleRequest) {
+        if !self.backend || request == ScheduleRequest::Off {
+            return;
+        }
         self.error = None;
-        if self.field.typed().is_some_and(|t| *t != request) {
-            self.field.edit(request);
+        // the mode it had: nothing was changed
+        if self.field.typed() == Some(&request) {
+            return;
+        }
+        let request = if setting_of(&request).is_ok() {
+            request
+        } else {
+            self.proposed(&request)
+        };
+        self.field.edit(request);
+    }
+
+    /// The text to go on with in the mode of `chosen`, whose own does not fit
+    /// it: that of the timer, or a usual one. With no timer the first mode is
+    /// as empty as it was shown at first.
+    fn proposed(&self, chosen: &ScheduleRequest) -> ScheduleRequest {
+        let target = self.target();
+        match chosen {
+            ScheduleRequest::Daily { .. } => ScheduleRequest::Daily {
+                time: match target {
+                    Some(Some(ScheduleSetting::Daily { hour, minute })) => {
+                        format!("{hour:02}:{minute:02}")
+                    }
+                    Some(None) => String::new(),
+                    _ => DEFAULT_TIME.into(),
+                },
+            },
+            ScheduleRequest::EveryHours { .. } => ScheduleRequest::EveryHours {
+                hours: match target {
+                    Some(Some(ScheduleSetting::EveryHours(n))) => n.to_string(),
+                    _ => DEFAULT_HOURS.into(),
+                },
+            },
+            ScheduleRequest::Off => ScheduleRequest::Off,
         }
     }
 

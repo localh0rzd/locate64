@@ -781,7 +781,7 @@ fn a_refused_transform_id_on_a_new_database_is_not_dropped_unasked() {
         database,
         choice: TransformPreset::Custom,
     });
-    assert_eq!(button(&w), FooterButton::Close);
+    assert_eq!(button(&w), FooterButton::Save);
     w.send(Ev::FieldEdited {
         field: FieldId::TransformId(database),
         value: "no such id".into(),
@@ -2253,4 +2253,141 @@ fn a_theme_that_could_not_be_written_to_an_unreadable_file_is_listed_and_discard
     });
     assert_eq!(w.view().appearance.theme, Theme::System);
     assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+// ---- choices without any text ----
+
+#[test]
+fn a_choice_in_a_new_server_database_form_is_pending() {
+    let mut w = admin_window();
+    let report = |w: &mut SettingsWindow, change: fn(&mut ServerDatabaseSpec)| {
+        let mut spec = spec("");
+        change(&mut spec);
+        w.send(Ev::ServerDatabaseFormEdited {
+            server: SRV.into(),
+            form: Some(ServerDatabaseForm {
+                replaces: false,
+                spec,
+            }),
+        });
+        button(w)
+    };
+    assert_eq!(report(&mut w, |_| ()), FooterButton::Close);
+    let choices: [fn(&mut ServerDatabaseSpec); 3] = [
+        |s| s.transform = Some("accent-folding".into()),
+        |s| s.one_filesystem = false,
+        |s| s.roots[0].global_exclude = false,
+    ];
+    for change in choices {
+        assert_eq!(report(&mut w, change), FooterButton::Save);
+    }
+    assert_eq!(report(&mut w, |_| ()), FooterButton::Close);
+}
+
+/// A rule for a whole Database needs no Subtree: its choices are all there is.
+#[test]
+fn a_choice_in_a_new_access_rule_is_pending() {
+    let mut w = admin_window();
+    respond(
+        &mut w,
+        AdminCall::Access(AccessAction::ListDatabases),
+        Ok(AdminOutcome::Databases(vec![
+            "notes".into(),
+            "films".into(),
+        ])),
+    );
+    let report = |w: &mut SettingsWindow, change: fn(&mut AccessRuleForm)| {
+        let mut form = AccessRuleForm {
+            id: None,
+            database: "notes".into(),
+            path: String::new(),
+            effect: AccessEffect::Allow,
+            permission: AccessPermission::Metadata,
+        };
+        change(&mut form);
+        w.send(Ev::AccessRuleFormEdited {
+            server: SRV.into(),
+            form: Some(form),
+        });
+        button(w)
+    };
+    assert_eq!(report(&mut w, |_| ()), FooterButton::Close);
+    let choices: [fn(&mut AccessRuleForm); 3] = [
+        |f| f.effect = AccessEffect::Deny,
+        |f| f.permission = AccessPermission::Content,
+        |f| f.database = "films".into(),
+    ];
+    for change in choices {
+        assert_eq!(report(&mut w, change), FooterButton::Save);
+    }
+    // the Database the filter shows is the form's own default
+    w.send(Ev::AccessDatabaseSelected {
+        server: SRV.into(),
+        database: Some("films".into()),
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn a_choice_on_a_new_database_is_not_dropped_unasked() {
+    for transform in [true, false] {
+        let mut w = window();
+        w.send(Ev::AddDatabase);
+        assert_eq!(button(&w), FooterButton::Close);
+        let database = w.view().databases[1].id;
+        w.send(if transform {
+            Ev::TransformChosen {
+                database,
+                choice: TransformPreset::AccentFolding,
+            }
+        } else {
+            Ev::OneFilesystemSet {
+                database,
+                value: false,
+            }
+        });
+        w.drain_commands();
+        assert_eq!(button(&w), FooterButton::Save);
+        // Save cannot write it without a folder: it says so and stays open
+        w.send(Ev::FooterPressed);
+        assert!(w.drain_commands().is_empty());
+        assert!(w.view().databases[1].error.is_some());
+        w.send(Ev::CloseRequested);
+        assert!(w.view().close_question.is_some());
+        answer(&mut w, CloseAnswer::Discard);
+        assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    }
+}
+
+/// Every choice on a Database the file has is written at once or (a custom
+/// Transform without its ID) pending: never neither.
+#[test]
+fn no_choice_on_a_database_is_lost_silently() {
+    type Choice = fn(DatabaseRowId, RootRowId) -> Ev;
+    let choices: [Choice; 4] = [
+        |database, _| Ev::TransformChosen {
+            database,
+            choice: TransformPreset::AccentFolding,
+        },
+        |database, _| Ev::TransformChosen {
+            database,
+            choice: TransformPreset::Custom,
+        },
+        |database, _| Ev::OneFilesystemSet {
+            database,
+            value: false,
+        },
+        |_, root| Ev::RootGlobalExcludeSet { root, value: false },
+    ];
+    for choice in choices {
+        let mut w = window();
+        let d = w.view().databases.remove(0);
+        let event = choice(d.id, d.roots[0].id);
+        w.send(event.clone());
+        let written = w
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { .. }));
+        assert!(written || button(&w) == FooterButton::Save, "{event:?}");
+    }
 }

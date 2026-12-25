@@ -214,7 +214,7 @@ impl Default for Form {
 
 impl Form {
     /// The form as the model holds it, while there is something in it to save:
-    /// a Subtree of a new rule, a change of an edited one.
+    /// anything a new rule does not start with, a change of an edited one.
     fn typed(&self, access: &AccessView) -> Option<AccessRuleForm> {
         let form = AccessRuleForm {
             id: self.editing,
@@ -230,9 +230,24 @@ impl Form {
                     || r.effect != form.effect
                     || r.permission != form.permission
             }
-            None => !form.path.trim().is_empty(),
+            None => {
+                let new = Form::default();
+                !form.path.trim().is_empty()
+                    || form.effect != new.effect
+                    || form.permission != new.permission
+                    || new.database(access) != Some(form.database.as_str())
+            }
         };
         changed.then_some(form)
+    }
+
+    /// Empties the form, for the same User: its choices too, which would be
+    /// something to save otherwise.
+    fn clear(&mut self) {
+        *self = Form {
+            user: self.user.take(),
+            ..Form::default()
+        };
     }
 
     /// The Database the form is about: its own choice if the Server still has
@@ -307,8 +322,7 @@ impl AccessUi {
             // the answer may be for a User the window has left since
             && form.user.as_deref() == Some(user.as_str())
         {
-            form.path.clear();
-            form.editing = None;
+            form.clear();
         }
     }
 
@@ -341,8 +355,7 @@ impl AccessUi {
         self.reported.retain(|server, _| {
             let held = server_of(view, server).is_some_and(|s| s.access.form.is_some());
             if !held && let Some(form) = forms.get_mut(server) {
-                form.path.clear();
-                form.editing = None;
+                form.clear();
             }
             held
         });
@@ -653,10 +666,7 @@ impl AccessUi {
                 })
             }
             (AccessRow::FormTools, AccessAct::CancelEdit) => {
-                *form = Form {
-                    user: form.user.take(),
-                    ..Form::default()
-                };
+                form.clear();
                 None
             }
             (AccessRow::Rule(id), AccessAct::Edit) => {

@@ -446,20 +446,6 @@ fn an_invalid_time_shows_its_error_installs_nothing_and_is_pending() {
 }
 
 #[test]
-fn changing_the_mode_alone_does_nothing() {
-    let mut w = installed();
-    w.send(Ev::ScheduleModeChosen {
-        request: ScheduleRequest::EveryHours {
-            hours: "03:00".into(),
-        },
-    });
-    w.send(every("03:00")); // the blur
-    assert!(w.drain_commands().is_empty());
-    assert_eq!(w.view().schedule.error, None);
-    assert_eq!(w.view().footer.button, FooterButton::Close);
-}
-
-#[test]
 fn a_mode_change_moves_the_typed_text_to_the_new_mode() {
     let mut w = installed();
     w.send(typed_daily("6"));
@@ -726,4 +712,103 @@ fn the_timer_can_be_removed_as_soon_as_its_first_install_succeeded() {
         result: Ok(Some(status())),
     });
     assert_eq!(w.drain_commands(), vec![Cmd::RemoveSchedule]);
+}
+
+// ---- the mode is a choice of its own ----
+
+fn window_with_timer(installed: Option<ScheduleSetting>) -> SettingsWindow {
+    let mut w = window();
+    w.send(Ev::ScheduleStatusRequested);
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(installed.map(|schedule| ScheduleStatus {
+            schedule: Some(schedule),
+            ..status()
+        })),
+    });
+    w.drain_commands();
+    w
+}
+
+/// As a host does: the mode chosen, with the text the field has at that time.
+fn choose_every(w: &mut SettingsWindow, text: &str) {
+    w.send(Ev::ScheduleModeChosen {
+        request: ScheduleRequest::EveryHours { hours: text.into() },
+    });
+}
+
+fn choose_daily(w: &mut SettingsWindow, text: &str) {
+    w.send(Ev::ScheduleModeChosen {
+        request: ScheduleRequest::Daily { time: text.into() },
+    });
+}
+
+fn shown_every(hours: &str) -> Option<ScheduleRequest> {
+    Some(ScheduleRequest::EveryHours {
+        hours: hours.into(),
+    })
+}
+
+fn shown_daily(time: &str) -> Option<ScheduleRequest> {
+    Some(ScheduleRequest::Daily { time: time.into() })
+}
+
+#[test]
+fn a_mode_chosen_alone_is_pending_and_the_footer_sets_it() {
+    for (timer, text) in [
+        (Some(ScheduleSetting::Daily { hour: 3, minute: 0 }), "03:00"),
+        (None, ""),
+    ] {
+        let mut w = window_with_timer(timer);
+        choose_every(&mut w, text);
+        assert!(w.drain_commands().is_empty(), "nothing is set unasked");
+        assert_eq!(w.view().footer.button, FooterButton::Save);
+        assert_eq!(w.view().schedule.typed, shown_every("6"));
+        w.send(Ev::FooterPressed);
+        assert_eq!(
+            w.drain_commands(),
+            vec![Cmd::InstallSchedule {
+                schedule: ScheduleSetting::EveryHours(6)
+            }]
+        );
+        w.send(Ev::ScheduleChanged { result: Ok(()) });
+        assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    }
+}
+
+#[test]
+fn closing_after_a_mode_change_asks() {
+    let mut w = window_with_timer(Some(ScheduleSetting::EveryHours(4)));
+    choose_daily(&mut w, "4");
+    assert_eq!(w.view().schedule.typed, shown_daily("03:00"));
+    w.send(Ev::CloseRequested);
+    assert_eq!(
+        w.view().close_question.unwrap().pending[0].id,
+        "settings-pending-schedule"
+    );
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn choosing_the_old_mode_again_leaves_nothing_to_save() {
+    let mut w = window_with_timer(Some(ScheduleSetting::EveryHours(4)));
+    choose_daily(&mut w, "4");
+    choose_every(&mut w, "03:00");
+    assert_eq!(w.view().schedule.typed, shown_every("4"));
+    assert_eq!(w.view().footer.button, FooterButton::Close);
+
+    let mut w = window_with_timer(None);
+    choose_every(&mut w, "");
+    choose_daily(&mut w, "6");
+    assert_eq!(w.view().schedule.typed, shown_daily(""));
+    assert_eq!(w.view().footer.button, FooterButton::Close);
+}
+
+#[test]
+fn choosing_the_mode_that_is_shown_keeps_the_text() {
+    let mut w = window_with_timer(Some(ScheduleSetting::Daily { hour: 3, minute: 0 }));
+    choose_daily(&mut w, "03:00");
+    assert_eq!(w.view().footer.button, FooterButton::Close);
+    w.send(typed_daily("04:"));
+    choose_daily(&mut w, "04:");
+    assert_eq!(w.view().schedule.typed, shown_daily("04:"));
 }
