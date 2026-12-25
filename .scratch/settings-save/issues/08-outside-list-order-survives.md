@@ -8,6 +8,11 @@ An edited element must keep its place (an edit is a removal and an addition at t
 
 Found while working on 07; older than settings-save.
 
+Three rare cases in the same code, found in the review of 07 (`push_write`, `ConfigPatch::still_owed`):
+- While the file is unreadable (invalid TOML), a change still owed is forgotten. Compare with the last text that parsed instead.
+- A single value set outside can be overwritten when an older write is refused with it and the newer ones then fail: carry a `Set` only if the reported text holds a value our own owed changes had set.
+- An owed removal of a table's last key can leave the empty `[table]` header: keep `RemoveIfEmpty` whenever the planned text lacks the table.
+
 **Blocked by:** 07
 
 **Status:** ready-for-agent
@@ -17,4 +22,5 @@ Found while working on 07; older than settings-save.
   - an edited rule keeps its place;
   - a move by the User still wins
 - [ ] The random model (`tests/settings_window_model.rs`) reorders the Global exclusions outside and checks that no write undoes it (seeds 56, 105, 108, 167, 213 and 245 failed when this was tried)
+- [ ] A named test for each of the three rare cases
 - [ ] A sweep of seeds 1–20000 is clean
