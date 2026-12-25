@@ -54,7 +54,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 # Keep in sync with the same step in .github/workflows/release.yml (web job).
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)" \
  && cargo install --locked wasm-bindgen-cli --version "$version"
 COPY web/package.json web/package-lock.json web/.npmrc ./web/
@@ -63,7 +63,7 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY crates ./crates
 COPY scripts/build-wasm.sh ./scripts/build-wasm.sh
 COPY web ./web
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target \
     cd web && npm run build
 
@@ -89,7 +89,7 @@ ARG TARGETARCH
 # The commit shown by `locate64 --version` (crates/locate64-cli/build.rs). The
 # build context has no .git, so pass it in; empty or absent behaves as before.
 ARG LOCATE64_COMMIT
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target \
     case "$TARGETARCH" in \
       amd64) triple=x86_64-unknown-linux-musl ;; \
@@ -110,7 +110,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The static musl locate64 (x86_64), with its own target cache.
 FROM build-base AS build-musl
 ARG LOCATE64_COMMIT
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=locate64-target-musl,target=/src/target \
     cargo zigbuild --release --locked -p locate64-cli --target x86_64-unknown-linux-musl \
  && install -D target/x86_64-unknown-linux-musl/release/locate64 /out/locate64
@@ -123,7 +123,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The window icon, which ui/*.slint embeds at compile time.
 COPY packaging/linux/locate64.svg ./packaging/linux/locate64.svg
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=locate64-target-gnu,target=/src/target \
     cargo build --release --locked -p locate64-gui \
  && install -D target/release/locate64-gui /out/locate64-gui
@@ -205,7 +205,7 @@ COPY --from=web /src/web/dist ./web/dist
 # build.rs embeds the icon; ui/*.slint embeds the SVG icon.
 COPY packaging/icons ./packaging/icons
 COPY packaging/linux/locate64.svg ./packaging/linux/locate64.svg
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=locate64-target-msvc,target=/src/target \
     cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p locate64-cli -p locate64-gui \
  && install -D target/x86_64-pc-windows-msvc/release/locate64.exe /out/locate64.exe \
