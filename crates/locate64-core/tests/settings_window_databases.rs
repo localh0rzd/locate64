@@ -3943,7 +3943,7 @@ fn a_renamed_database_edited_by_hand_to_equal_the_new_one_under_its_old_name_sta
     edit(&mut w, FieldId::DatabaseName(new), "media");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(new),
-        path: path.into(),
+        path,
     });
     let added: toml_edit::DocumentMut = one_write(&mut w).2.parse().unwrap();
     let mut by_hand: toml_edit::DocumentMut = portable_roots(DOC).parse().unwrap();
