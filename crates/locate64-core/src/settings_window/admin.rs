@@ -874,6 +874,22 @@ impl AdminSection {
             .map(|(url, _)| url.clone())
     }
 
+    /// The (Server, Database) pairs whose edited suggested Remap rules are
+    /// pending.
+    pub(super) fn pending_remap_suggestions(&self) -> impl Iterator<Item = (String, String)> {
+        self.servers.iter().flat_map(|(url, s)| {
+            s.databases
+                .pending_remaps()
+                .map(move |name| (url.clone(), name.clone()))
+        })
+    }
+
+    pub(super) fn remap_suggestions_pending(&self, server: &str, database: &str) -> bool {
+        self.servers
+            .get(server)
+            .is_some_and(|s| s.databases.remap_pending(database))
+    }
+
     /// Closes the inline forms with nothing in them.
     pub(super) fn drop_empty_forms(&mut self) {
         for s in self.servers.values_mut() {
@@ -883,12 +899,14 @@ impl AdminSection {
             if !s.access.form_has_content() {
                 s.access.drop_form();
             }
+            s.databases.drop_empty_remaps();
         }
     }
 
     pub(super) fn drop_forms(&mut self) {
         for s in self.servers.values_mut() {
             s.databases.drop_form();
+            s.databases.drop_remaps();
             s.access.drop_form();
         }
     }
@@ -956,6 +974,8 @@ impl AdminSection {
         if let Some(state) = self.servers.get_mut(server) {
             state.guest_access.forget_open_calls();
             state.public_url.forget_open_calls();
+            state.databases.calls_lost();
+            state.access.calls_lost();
         }
     }
 

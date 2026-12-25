@@ -104,13 +104,12 @@
           </InlineConfirm>
         {/if}
 
-        <RemapSuggestions {server} database={name} saved={db.remap_suggestions} {send} />
+        <RemapSuggestions {server} database={name} saved={db.remap_suggestions} draft={db.remap_draft} error={db.remap_error} problems={db.remap_problems} refusal={db.remap_refused} {send} />
       </li>
     {:else}
       {#if !databases.loading}<li class="muted">{t("ui-admin-db-none")}</li>{/if}
     {/each}
   </ul>
-  {#each databases.remap_errors as problem, i (i)}<p class="query-error" role="alert">{problem.field === "" ? problem.problem : `${problem.field}: ${problem.problem}`}</p>{/each}
   <div class="button-row">
     <button type="button" disabled={form !== null} onclick={() => (form = "")}>{t("ui-admin-db-new")}</button>
     <button type="button" onclick={() => send({ ServerDatabasesRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>

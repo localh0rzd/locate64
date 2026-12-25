@@ -177,3 +177,194 @@ describe.skipIf(!built)("the inline Access rule form is pending work", () => {
     expect(footerButton().textContent).toBe("Save");
   });
 });
+
+const withRules = (name: string) => ({ ...DATABASES[0]!, name, remap_suggestions: [{ from: `/srv/${name}`, to: `/mnt/${name}` }] });
+
+/** A Server with two Databases that have suggested Remap rules; a change of one is answered with `put`. */
+function suggestions(put: () => ReturnType<Route> = () => ({ status: 204 })): Route {
+  const listed = [withRules("docs"), withRules("media")];
+  return (r: Request) => {
+    const of = /^api\/v1\/admin\/databases\/(\w+)\/remap-suggestions$/.exec(r.path)?.[1];
+    if (of && r.method === "PUT") return put();
+    if (r.path === "api/v1/admin/databases") return json(listed);
+    return server()(r);
+  };
+}
+
+describe.skipIf(!built)("the suggested Remap rules editor is pending work", () => {
+  const editor = (name = "docs") => screen.getByRole("list", { name: `Suggested Remap rules of ${name}` }).closest("details")!;
+  const target = (name = "docs") => within(editor(name)).getByLabelText("Suggested target") as HTMLInputElement;
+  const retype = async (value: string, name = "docs") => {
+    await fireEvent.input(target(name), { target: { value } });
+    await settle();
+  };
+  const open = (route = suggestions()) => openSettings({ admin: true, category: "IndexedFolders", route });
+  const puts = (requests: Request[]) => requests.filter((r) => r.method === "PUT" && r.path.endsWith("remap-suggestions"));
+
+  it("is pending once something is typed, and not once it is the stored rules again", async () => {
+    await open();
+    expect(footerButton().textContent).toBe("Close");
+    await retype("/media/docs");
+    expect(footerButton().textContent).toBe("Save");
+    await retype("/mnt/docs");
+    expect(footerButton().textContent).toBe("Close");
+  });
+
+  it("is not pending with a rule added and not typed in, which stays", async () => {
+    await open();
+    await fireEvent.click(within(editor()).getByRole("button", { name: "Add rule" }));
+    await settle();
+    expect(footerButton().textContent).toBe("Close");
+    expect(within(editor()).getAllByLabelText("Suggested target")).toHaveLength(2);
+    await fireEvent.click(within(editor()).getAllByRole("button", { name: "Remove" })[0]!);
+    await settle();
+    expect(footerButton().textContent).toBe("Save");
+  });
+
+  it("is kept, for each Database, while another category is open", async () => {
+    await open();
+    await retype("/a");
+    await retype("/b", "media");
+    await nav("General");
+    await settle();
+    await nav("Indexed folders");
+    await settle();
+    expect([target().value, target("media").value]).toEqual(["/a", "/b"]);
+    expect(editor().open).toBe(true);
+  });
+
+  it("is sent once by the footer's Save, and the window closes", async () => {
+    const { requests, back } = await open();
+    await retype("/media/docs");
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(puts(requests).map((r) => r.body)).toEqual([{ rules: [{ from: "/srv/docs", to: "/media/docs" }] }]);
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("stays with its error when the Server refuses the footer's Save", async () => {
+    const { back } = await open(suggestions(() => json({ code: "invalid_database", args: { errors: [{ field: "rules[0].to", problem: "not a path" }] } }, 400)));
+    await retype("nowhere");
+    await fireEvent.click(footerButton());
+    await settle();
+    // named by the rule, not by a row
+    expect(screen.getByText("/srv/docs: not a path")).toBeTruthy();
+    expect(target().value).toBe("nowhere");
+    expect(back).not.toHaveBeenCalled();
+    expect(footerButton().textContent).toBe("Save");
+  });
+
+  it("is named by the close question, and dropped by Discard", async () => {
+    const { requests, back } = await open();
+    await retype("/media/docs");
+    await fireEvent.keyDown(target(), { key: "Escape" });
+    await settle();
+    const question = screen.getByRole("alertdialog");
+    expect(question.textContent).toContain("The suggested Remap rules of docs on");
+    await fireEvent.click(within(question).getByRole("button", { name: "Discard" }));
+    await settle();
+    expect(back).toHaveBeenCalledOnce();
+    expect(target().value).toBe("/mnt/docs");
+    expect(puts(requests)).toHaveLength(0);
+  });
+});
+
+describe.skipIf(!built)("the suggested Remap rules editor: typing, refusals and other Admins", () => {
+  const editor = (name = "docs") => screen.getByRole("list", { name: `Suggested Remap rules of ${name}` }).closest("details")!;
+  const field = (label: string, name = "docs") => within(editor(name)).getAllByLabelText(label) as HTMLInputElement[];
+  const retype = async (label: string, value: string, name = "docs", row = 0) => {
+    await fireEvent.input(field(label, name)[row]!, { target: { value } });
+    await settle();
+  };
+  const open = (route = suggestions()) => openSettings({ admin: true, category: "IndexedFolders", route });
+  const puts = (requests: Request[]) => requests.filter((r) => r.method === "PUT" && r.path.endsWith("remap-suggestions"));
+
+  it("is pending with only the Published path typed in", async () => {
+    await open();
+    await retype("Published path", "/elsewhere");
+    expect(footerButton().textContent).toBe("Save");
+  });
+
+  it("keeps an added rule while another category is open", async () => {
+    await open();
+    await fireEvent.click(within(editor()).getByRole("button", { name: "Add rule" }));
+    await settle();
+    await nav("General");
+    await settle();
+    await nav("Indexed folders");
+    await settle();
+    expect(field("Suggested target").map((f) => f.value)).toEqual(["/mnt/docs", ""]);
+  });
+
+  it("sends both Databases edited, and closes", async () => {
+    const { requests, back } = await open();
+    await retype("Suggested target", "/a");
+    await retype("Suggested target", "/b", "media");
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(puts(requests).map((r) => [r.path.split("/")[4], r.body.rules[0].to])).toEqual([["docs", "/a"], ["media", "/b"]]);
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("shows why one Database was refused in its own editor, though the other was saved", async () => {
+    const { requests, back } = await open();
+    await retype("Suggested target", "");
+    await retype("Suggested target", "/b", "media");
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(puts(requests)).toHaveLength(1);
+    expect(back).not.toHaveBeenCalled();
+    const alert = within(editor()).getByRole("alert");
+    expect(alert.textContent).toContain("needs both a prefix and a target");
+    const list = within(editor()).getByRole("list", { name: "Suggested Remap rules of docs" });
+    expect(list.getAttribute("aria-describedby")).toBe(alert.id);
+    // said once, not at every field
+    expect(editor().querySelectorAll("input[aria-describedby]")).toHaveLength(0);
+    expect(within(editor("media")).queryByRole("alert")).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("opens a hand-closed editor again when its rules are refused again", async () => {
+    await open();
+    await retype("Suggested target", "");
+    await fireEvent.click(footerButton());
+    await settle();
+    editor().open = false;
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(editor().open).toBe(true);
+  });
+
+  it("keeps the field being typed in where it is when a new list arrives", async () => {
+    const rule = (from: string) => ({ from, to: `${from}-there` });
+    const docs = (...rules: { from: string; to: string }[]) => [{ ...withRules("docs"), remap_suggestions: rules }];
+    let listed = docs(rule("/one"), rule("/two"));
+    const route: Route = (r) => (r.path === "api/v1/admin/databases" ? json(listed) : suggestions()(r));
+    await open(route);
+    await retype("Suggested target", "/mine", "docs", 1);
+    const typing = field("Suggested target")[1]!;
+    typing.focus();
+    // the other Admin added one at the top and removed the one above
+    listed = docs(rule("/new"), rule("/two"));
+    await fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await settle();
+    expect(document.activeElement).toBe(typing);
+    expect(typing.value).toBe("/mine");
+    expect(field("Published path").map((f) => f.value)).toEqual(["/two", "/new"]);
+  });
+
+  it("shows what another Admin added under an edit, and sends both", async () => {
+    let listed = [withRules("docs")];
+    const theirs = { from: "/srv/other", to: "/mnt/other" };
+    const route: Route = (r) => (r.path === "api/v1/admin/databases" ? json(listed) : suggestions()(r));
+    const { requests } = await open(route);
+    await retype("Suggested target", "/mine");
+    listed = [{ ...withRules("docs"), remap_suggestions: [...withRules("docs").remap_suggestions, theirs] }];
+    await fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await settle();
+    expect(field("Suggested target").map((f) => f.value)).toEqual(["/mine", "/mnt/other"]);
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(puts(requests).map((r) => r.body)).toEqual([{ rules: [{ from: "/srv/docs", to: "/mine" }, theirs] }]);
+  });
+});

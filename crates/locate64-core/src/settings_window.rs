@@ -1634,6 +1634,17 @@ pub enum SettingsWindowEvent {
         /// All the rules.
         rules: Vec<ServerRemapSuggestion>,
     },
+    /// The editor of a Server Database's suggested Remap rules changed (on
+    /// every change): what it holds, or `None` to drop it (cancelled). Rules
+    /// that are the stored ones are dropped too.
+    ServerRemapSuggestionsEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+        /// All the rules.
+        rules: Option<Vec<ServerRemapSuggestion>>,
+    },
     /// The host's answer to `AdminRequest`.
     AdminResponded {
         /// The Server's base URL.
@@ -3878,6 +3889,15 @@ impl SettingsWindow {
                     .databases(&server)
                     .and_then(|d| d.set_remap(&database, rules));
                 self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerRemapSuggestionsEdited {
+                server,
+                database,
+                rules,
+            } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.remap_edited(&database, rules);
+                }
             }
             SettingsWindowEvent::AdminResponded {
                 server,

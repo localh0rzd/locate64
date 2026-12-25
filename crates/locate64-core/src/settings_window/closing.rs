@@ -111,6 +111,8 @@ enum PendingWork {
     /// Rows or the add form of one of a Server's Web link lists.
     WebLinks(String, WebLinkScope),
     ServerDatabaseForm(String),
+    /// The edited suggested Remap rules of a Server's Database.
+    ServerRemapSuggestions(String, String),
     AccessRuleForm(String),
     /// A change of the config file that could not be written.
     Unwritten,
@@ -178,6 +180,11 @@ impl SettingsWindow {
         );
         pending.extend(
             self.admin
+                .pending_remap_suggestions()
+                .map(|(server, name)| PendingWork::ServerRemapSuggestions(server, name)),
+        );
+        pending.extend(
+            self.admin
                 .pending_access_forms()
                 .map(PendingWork::AccessRuleForm),
         );
@@ -220,6 +227,13 @@ impl SettingsWindow {
             PendingWork::ServerDatabaseForm(server) => {
                 with("settings-pending-database-form", "server", server)
             }
+            PendingWork::ServerRemapSuggestions(server, name) => Message {
+                id: "settings-pending-remap-suggestions",
+                args: vec![
+                    ("database", MessageArg::Text(name.clone())),
+                    ("server", MessageArg::Text(server.clone())),
+                ],
+            },
             PendingWork::AccessRuleForm(server) => {
                 with("settings-pending-access-rule-form", "server", server)
             }
@@ -400,6 +414,9 @@ impl SettingsWindow {
                 self.commands.extend(command);
             }
             PendingWork::ServerDatabaseForm(server) => self.submit_database_form(&server),
+            PendingWork::ServerRemapSuggestions(server, name) => {
+                self.submit_remap_suggestions(&server, &name)
+            }
             PendingWork::AccessRuleForm(server) => self.submit_access_form(&server),
             // the save that follows tries the write again
             PendingWork::Unwritten => {}
@@ -476,6 +493,17 @@ impl SettingsWindow {
     fn submit_database_form(&mut self, server: &str) {
         if let Some(d) = self.admin.databases(server) {
             let (send, wait) = d.submit_form();
+            self.send_and_await(
+                server,
+                send.map(AdminAction::Databases),
+                wait.map(AdminAction::Databases),
+            );
+        }
+    }
+
+    fn submit_remap_suggestions(&mut self, server: &str, database: &str) {
+        if let Some(d) = self.admin.databases(server) {
+            let (send, wait) = d.submit_remap(database);
             self.send_and_await(
                 server,
                 send.map(AdminAction::Databases),
@@ -659,6 +687,11 @@ impl SettingsWindow {
             PendingWork::ServerDatabaseForm(server) => {
                 if let Some(d) = self.admin.databases(&server) {
                     d.drop_form();
+                }
+            }
+            PendingWork::ServerRemapSuggestions(server, name) => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.drop_remap(&name);
                 }
             }
             PendingWork::AccessRuleForm(server) => {

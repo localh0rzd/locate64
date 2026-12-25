@@ -2,14 +2,15 @@
 //! and the close question (spec `settings-save`, ADR-0019).
 
 use crate::common;
-use locate64_core::TransformPreset;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessRuleForm, AdminAction, AdminCall,
     AdminFailure, AdminOutcome, AdminServerView, CloseAnswer, DatabaseRowId, FieldId, FooterButton,
     MessageArg, Platform, RootRowId, ServerDatabase, ServerDatabaseAction as Db,
-    ServerDatabaseForm, ServerDatabaseSpec, ServerFieldProblem, ServerGlobalExclusions,
-    ServerRootSpec, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    ServerDatabaseForm, ServerDatabaseSpec, ServerDatabaseView, ServerFieldProblem,
+    ServerGlobalExclusions, ServerRemapSuggestion, ServerRootSpec, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
+use locate64_core::{Fingerprint, TransformPreset};
 
 const DOC: &str = "[history]\nlimit = 50\n\n[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\n";
 
@@ -208,8 +209,13 @@ const SRV: &str = "http://srv.test";
 /// A window that administers a Server, its Database `notes` listed and the
 /// User ann's rules selected.
 fn admin_window() -> SettingsWindow {
+    admin_window_with("")
+}
+
+/// The same, with more lines in the Server's table.
+fn admin_window_with(server: &str) -> SettingsWindow {
     let doc = format!(
-        "[history]\nlimit = 50\n[servers.\"{SRV}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n"
+        "[history]\nlimit = 50\n[servers.\"{SRV}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n{server}"
     );
     let mut w = SettingsWindow::new(
         &doc,
@@ -918,4 +924,807 @@ fn typing_a_rule_back_takes_the_reason_of_its_refused_edit_along() {
     type_rule(&mut w, 0, "/pub", "/mnt/pub");
     assert_eq!(w.view().remap.servers[0].error, None);
     assert_eq!(w.view().remap.servers[0].error_row, None);
+}
+
+// The suggested Remap rules editor of a Server Database.
+
+fn suggestion(from: &str, to: &str) -> ServerRemapSuggestion {
+    ServerRemapSuggestion {
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+/// The Server lists `notes` and `films`, each with one suggested Remap rule.
+fn list_remap(w: &mut SettingsWindow, names: &[&str]) {
+    let databases = names
+        .iter()
+        .map(|name| ServerDatabase {
+            spec: spec(name),
+            managed_by: None,
+            schedule_managed_by: None,
+            remap_suggestions: vec![suggestion("/srv", "/mnt")],
+        })
+        .collect();
+    respond(
+        w,
+        AdminCall::Databases(Db::List),
+        Ok(AdminOutcome::ServerDatabases(databases)),
+    );
+}
+
+fn suggestion_window() -> SettingsWindow {
+    let mut w = admin_window();
+    list_remap(&mut w, &["notes", "films"]);
+    w.drain_commands();
+    w
+}
+
+fn edit_remap(w: &mut SettingsWindow, database: &str, rules: &[(&str, &str)]) {
+    w.send(Ev::ServerRemapSuggestionsEdited {
+        server: SRV.into(),
+        database: database.into(),
+        rules: Some(rules.iter().map(|(f, t)| suggestion(f, t)).collect()),
+    });
+}
+
+fn draft(w: &SettingsWindow, database: &str) -> Option<Vec<ServerRemapSuggestion>> {
+    server(w)
+        .databases
+        .databases
+        .into_iter()
+        .find(|d| d.spec.name == database)?
+        .remap_draft
+}
+
+#[test]
+fn edited_suggested_remap_rules_are_pending_and_listed_in_the_close_question() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "/media")]);
+    assert_eq!(button(&w), FooterButton::Save);
+    assert_eq!(draft(&w, "notes"), Some(vec![suggestion("/srv", "/media")]));
+    w.send(Ev::CloseRequested);
+    let lines = w.view().close_question.unwrap().pending;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].id, "settings-pending-remap-suggestions");
+    assert_eq!(
+        lines[0].args,
+        [
+            ("database", MessageArg::Text("notes".into())),
+            ("server", MessageArg::Text(SRV.into())),
+        ]
+    );
+}
+
+#[test]
+fn the_stored_suggested_rules_or_a_cancel_are_not_pending() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "/media")]);
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt")]);
+    assert_eq!(button(&w), FooterButton::Close);
+    assert_eq!(draft(&w, "notes"), None);
+    edit_remap(&mut w, "notes", &[("/srv", "/media")]);
+    w.send(Ev::ServerRemapSuggestionsEdited {
+        server: SRV.into(),
+        database: "notes".into(),
+        rules: None,
+    });
+    assert_eq!(button(&w), FooterButton::Close);
+    // a rule added and not typed in is an empty form
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt"), ("", " ")]);
+    assert_eq!(button(&w), FooterButton::Close);
+    assert!(draft(&w, "notes").is_some(), "the editor keeps its row");
+    w.send(Ev::FooterPressed);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+}
+
+fn set_remap(database: &str, rules: &[(&str, &str)]) -> Db {
+    Db::SetRemapSuggestions {
+        name: database.into(),
+        rules: rules.iter().map(|(f, t)| suggestion(f, t)).collect(),
+    }
+}
+
+fn save_button(w: &mut SettingsWindow, database: &str, rules: &[(&str, &str)]) {
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: database.into(),
+        rules: rules.iter().map(|(f, t)| suggestion(f, t)).collect(),
+    });
+}
+
+const EDITED: &[(&str, &str)] = &[("/srv", "/media")];
+
+/// The footer's Save pressed with the rules of `notes` edited.
+fn submitted() -> SettingsWindow {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    w.send(Ev::FooterPressed);
+    assert_eq!(
+        calls(&w.drain_commands()),
+        [AdminAction::Databases(set_remap("notes", EDITED))]
+    );
+    w
+}
+
+fn answer_set(w: &mut SettingsWindow, result: Result<AdminOutcome, AdminFailure>) {
+    respond(w, AdminCall::Databases(set_remap("notes", EDITED)), result);
+}
+
+fn stored(w: &SettingsWindow, database: &str) -> Vec<ServerRemapSuggestion> {
+    server(w)
+        .databases
+        .databases
+        .into_iter()
+        .find(|d| d.spec.name == database)
+        .unwrap()
+        .remap_suggestions
+}
+
+#[test]
+fn the_footer_sends_the_suggested_rules_once_and_closes_after_the_answer() {
+    let mut w = submitted();
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(draft(&w, "notes"), None);
+    assert_eq!(stored(&w, "notes"), [suggestion("/srv", "/media")]);
+}
+
+#[test]
+fn the_editors_own_save_pressed_twice_is_sent_once_and_the_footer_waits_for_it() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    save_button(&mut w, "notes", EDITED);
+    save_button(&mut w, "notes", EDITED);
+    assert_eq!(calls(&w.drain_commands()).len(), 1);
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
+
+#[test]
+fn a_refusal_keeps_the_edited_rules_the_error_and_the_window() {
+    let problem = ServerFieldProblem {
+        field: "rules[0].to".into(),
+        problem: "no".into(),
+    };
+    let mut w = submitted();
+    answer_set(&mut w, Ok(AdminOutcome::Rejected(vec![problem])));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(db(&w, "notes").remap_problems, [of_rule("/srv")]);
+    assert_eq!(draft(&w, "notes"), Some(vec![suggestion("/srv", "/media")]));
+    assert_eq!(button(&w), FooterButton::Save);
+    // and it can be sent again
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn a_suggested_rule_without_a_target_is_not_sent() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "")]);
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(refusal(&w, "notes"), Some("settings-databases-error-remap"));
+    assert_eq!(button(&w), FooterButton::Save);
+}
+
+#[test]
+fn discard_drops_the_edited_rules() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    edit_remap(&mut w, "films", &[]);
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.view().close_question.unwrap().pending.len(), 2);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(draft(&w, "notes"), None);
+    assert_eq!(draft(&w, "films"), None);
+}
+
+#[test]
+fn a_server_that_goes_away_keeps_the_window_open_with_the_edited_rules() {
+    let mut w = submitted();
+    answer_set(&mut w, Err(AdminFailure::Unreachable));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert!(draft(&w, "notes").is_some());
+    assert_eq!(button(&w), FooterButton::Save);
+    // signed out: the edited rules went with the Server's state
+    let mut w = submitted();
+    answer_set(&mut w, Err(AdminFailure::NotSignedIn));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn rules_typed_back_while_others_are_on_their_way_are_still_pending() {
+    let mut w = submitted();
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt")]);
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(draft(&w, "notes"), Some(vec![suggestion("/srv", "/mnt")]));
+    assert_eq!(button(&w), FooterButton::Save);
+    // refused instead, what is typed is what is stored
+    let mut w = submitted();
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt")]);
+    answer_set(&mut w, Err(AdminFailure::Unreachable));
+    assert_eq!(draft(&w, "notes"), None);
+}
+
+#[test]
+fn a_database_that_is_gone_takes_its_edited_rules_along() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    list_remap(&mut w, &["films"]);
+    assert_eq!(button(&w), FooterButton::Close);
+    list_remap(&mut w, &["notes", "films"]);
+    assert_eq!(draft(&w, "notes"), None);
+}
+
+#[test]
+fn edited_rules_stay_when_the_stored_ones_change_underneath() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    // a rule added and not typed in stays with what the rules are now
+    edit_remap(&mut w, "films", &[("/srv", "/mnt"), ("", "")]);
+    let changed = ["notes", "films"].map(|name| ServerDatabase {
+        spec: spec(name),
+        managed_by: None,
+        schedule_managed_by: None,
+        remap_suggestions: vec![suggestion("/other", "/o")],
+    });
+    respond(
+        &mut w,
+        AdminCall::Databases(Db::List),
+        Ok(AdminOutcome::ServerDatabases(changed.into())),
+    );
+    // theirs took the place of the rule the user changed: both stay
+    let merged = [("/srv", "/media"), ("/other", "/o")];
+    assert_eq!(
+        draft(&w, "notes"),
+        Some(merged.map(|(f, t)| suggestion(f, t)).into())
+    );
+    assert_eq!(
+        draft(&w, "films"),
+        Some(vec![suggestion("/other", "/o"), suggestion("", "")])
+    );
+    edit_remap(&mut w, "notes", &[("/other", "/o")]);
+    assert_eq!(button(&w), FooterButton::Close);
+}
+
+#[test]
+fn a_changed_certificate_lets_the_edited_rules_be_sent_again() {
+    let pin = |byte: &str| Fingerprint::parse(&byte.repeat(32)).unwrap();
+    let mut w = admin_window_with(&format!("tls_fingerprint = \"{}\"\n", pin("aa")));
+    list_remap(&mut w, &["notes"]);
+    edit_remap(&mut w, "notes", EDITED);
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    w.send(Ev::CertificateChanged {
+        url: SRV.into(),
+        pinned: pin("aa"),
+        presented: pin("bb"),
+    });
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(button(&w), FooterButton::Save);
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn the_saved_mark_of_suggested_rules_goes_when_they_are_edited_again() {
+    let mut w = suggestion_window();
+    let id = format!("server-remap\n{SRV}\nnotes");
+    edit_remap(&mut w, "notes", EDITED);
+    save_button(&mut w, "notes", EDITED);
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    assert!(w.view().marks.contains_key(&id));
+    edit_remap(&mut w, "notes", &[("/srv", "/other")]);
+    assert!(!w.view().marks.contains_key(&id));
+}
+
+#[test]
+fn suggested_rules_sent_before_the_window_was_closed_can_be_sent_again() {
+    let mut w = suggestion_window();
+    save_button(&mut w, "notes", EDITED);
+    w.send(Ev::SettingsClosed);
+    w.drain_commands();
+    save_button(&mut w, "notes", EDITED);
+    assert_eq!(calls(&w.drain_commands()).len(), 1);
+}
+
+fn db(w: &SettingsWindow, name: &str) -> ServerDatabaseView {
+    server(w)
+        .databases
+        .databases
+        .into_iter()
+        .find(|d| d.spec.name == name)
+        .unwrap()
+}
+
+fn refusal(w: &SettingsWindow, name: &str) -> Option<&'static str> {
+    db(w, name).remap_error.map(|m| m.id)
+}
+
+#[test]
+fn a_refused_database_keeps_its_reason_while_the_others_are_saved() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "")]);
+    edit_remap(&mut w, "films", EDITED);
+    w.send(Ev::FooterPressed);
+    let films = set_remap("films", EDITED);
+    assert_eq!(
+        calls(&w.drain_commands()),
+        [AdminAction::Databases(films.clone())]
+    );
+    respond(&mut w, AdminCall::Databases(films), Ok(AdminOutcome::Done));
+    list_remap(&mut w, &["notes", "films"]);
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(refusal(&w, "notes"), Some("settings-databases-error-remap"));
+    assert_eq!(refusal(&w, "films"), None);
+}
+
+#[test]
+fn the_servers_refusals_are_kept_per_database() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", EDITED);
+    edit_remap(&mut w, "films", EDITED);
+    w.send(Ev::FooterPressed);
+    let problem = ServerFieldProblem {
+        field: "rules[0].to".into(),
+        problem: "no".into(),
+    };
+    answer_set(&mut w, Ok(AdminOutcome::Rejected(vec![problem])));
+    respond(
+        &mut w,
+        AdminCall::Databases(set_remap("films", EDITED)),
+        Err(AdminFailure::Unreachable),
+    );
+    list_remap(&mut w, &["notes", "films"]);
+    assert_eq!(db(&w, "notes").remap_problems, [of_rule("/srv")]);
+    assert_eq!(
+        refusal(&w, "films"),
+        Some("settings-admin-error-unreachable")
+    );
+    // a new attempt at one Database clears only its own
+    save_button(&mut w, "films", EDITED);
+    assert_eq!(refusal(&w, "films"), None);
+    assert_eq!(db(&w, "notes").remap_problems.len(), 1);
+}
+
+#[test]
+fn a_refused_database_form_keeps_its_reason_when_suggested_rules_are_saved_too() {
+    let mut w = suggestion_window();
+    database_form(&mut w, "films2");
+    edit_remap(&mut w, "notes", EDITED);
+    w.send(Ev::FooterPressed);
+    let sent = calls(&w.drain_commands());
+    let [AdminAction::Databases(create), AdminAction::Databases(_)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    respond(
+        &mut w,
+        AdminCall::Databases(create.clone()),
+        Err(AdminFailure::Unreachable),
+    );
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    list_remap(&mut w, &["notes", "films"]);
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    let error = |w: &SettingsWindow| server(w).databases.error.map(|m| m.id);
+    assert_eq!(error(&w), Some("settings-admin-error-unreachable"));
+    // and goes with the form
+    w.send(Ev::ServerDatabaseFormEdited {
+        server: SRV.into(),
+        form: None,
+    });
+    assert_eq!(error(&w), None);
+}
+
+#[test]
+fn a_refusal_goes_with_the_text_it_is_about() {
+    let refused = || {
+        let mut w = suggestion_window();
+        edit_remap(&mut w, "notes", &[("/srv", "")]);
+        w.send(Ev::FooterPressed);
+        assert!(refusal(&w, "notes").is_some());
+        w
+    };
+    // the stored rule typed back
+    let mut w = refused();
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt")]);
+    assert_eq!(refusal(&w, "notes"), None);
+    let mut w = refused();
+    edit_remap(&mut w, "notes", &[("/srv", "/mnt"), ("", "")]);
+    assert_eq!(refusal(&w, "notes"), None);
+    // discarded
+    let mut w = refused();
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(refusal(&w, "notes"), None);
+    // the Database went
+    let mut w = refused();
+    list_remap(&mut w, &["films"]);
+    list_remap(&mut w, &["notes", "films"]);
+    assert_eq!(refusal(&w, "notes"), None);
+}
+
+#[test]
+fn fully_blank_rules_are_not_sent() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "/media"), (" ", "")]);
+    w.send(Ev::FooterPressed);
+    assert_eq!(
+        calls(&w.drain_commands()),
+        [AdminAction::Databases(set_remap("notes", EDITED))]
+    );
+    answer_set(&mut w, Ok(AdminOutcome::Done));
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(draft(&w, "notes"), None);
+}
+
+/// The Server lists `notes` with these suggested Remap rules.
+fn list_notes(w: &mut SettingsWindow, rules: &[(&str, &str)]) {
+    respond(
+        w,
+        AdminCall::Databases(Db::List),
+        Ok(AdminOutcome::ServerDatabases(vec![ServerDatabase {
+            spec: spec("notes"),
+            managed_by: None,
+            schedule_managed_by: None,
+            remap_suggestions: rules.iter().map(|(f, t)| suggestion(f, t)).collect(),
+        }])),
+    );
+}
+
+#[test]
+fn another_admins_changes_to_other_rows_survive_the_users_edit() {
+    // (stored when typed, typed, stored now, what is sent)
+    type Rules = &'static [(&'static str, &'static str)];
+    let cases: &[(Rules, Rules, Rules, Rules)] = &[
+        // another rule added
+        (
+            &[("/a", "/1")],
+            &[("/a", "/2")],
+            &[("/a", "/1"), ("/b", "/3")],
+            &[("/a", "/2"), ("/b", "/3")],
+        ),
+        // another rule changed and one removed
+        (
+            &[("/a", "/1"), ("/b", "/1"), ("/c", "/1")],
+            &[("/a", "/2"), ("/b", "/1"), ("/c", "/1")],
+            &[("/a", "/1"), ("/b", "/9")],
+            &[("/a", "/2"), ("/b", "/9")],
+        ),
+        // the same rule changed on both sides
+        (
+            &[("/a", "/1")],
+            &[("/a", "/2")],
+            &[("/a", "/3")],
+            &[("/a", "/2")],
+        ),
+        // the user removed one, another was added
+        (
+            &[("/a", "/1"), ("/b", "/1")],
+            &[("/b", "/1")],
+            &[("/a", "/1"), ("/b", "/1"), ("/c", "/1")],
+            &[("/b", "/1"), ("/c", "/1")],
+        ),
+        // the user added one, and theirs took the place of the edited one
+        (
+            &[("/a", "/1")],
+            &[("/a", "/2"), ("/new", "/n")],
+            &[("/other", "/o")],
+            &[("/a", "/2"), ("/new", "/n"), ("/other", "/o")],
+        ),
+    ];
+    for (base, typed, now, sent) in cases {
+        let mut w = admin_window();
+        list_notes(&mut w, base);
+        edit_remap(&mut w, "notes", typed);
+        list_notes(&mut w, now);
+        w.drain_commands();
+        let merged: Vec<_> = sent.iter().map(|(f, t)| suggestion(f, t)).collect();
+        assert_eq!(draft(&w, "notes"), Some(merged), "{typed:?} on {now:?}");
+        w.send(Ev::FooterPressed);
+        assert_eq!(
+            calls(&w.drain_commands()),
+            [AdminAction::Databases(set_remap("notes", sent))]
+        );
+    }
+}
+
+#[test]
+fn a_list_that_shows_the_rules_on_their_way_does_not_double_them() {
+    let mut w = admin_window();
+    list_notes(&mut w, &[]);
+    edit_remap(&mut w, "notes", &[("/a", "/1")]);
+    save_button(&mut w, "notes", &[("/a", "/1")]);
+    edit_remap(&mut w, "notes", &[("/a", "/12")]);
+    list_notes(&mut w, &[("/a", "/1")]);
+    assert_eq!(draft(&w, "notes"), Some(vec![suggestion("/a", "/12")]));
+    // answered before any list, the same
+    let mut w = admin_window();
+    list_notes(&mut w, &[]);
+    edit_remap(&mut w, "notes", &[("/a", "/1")]);
+    save_button(&mut w, "notes", &[("/a", "/1")]);
+    edit_remap(&mut w, "notes", &[("/a", "/12")]);
+    respond(
+        &mut w,
+        AdminCall::Databases(set_remap("notes", &[("/a", "/1")])),
+        Ok(AdminOutcome::Done),
+    );
+    list_notes(&mut w, &[("/a", "/1")]);
+    assert_eq!(draft(&w, "notes"), Some(vec![suggestion("/a", "/12")]));
+}
+
+/// The window pins the Server, which then shows another certificate.
+fn after_certificate_change(typed: impl Fn(&mut SettingsWindow)) {
+    let pin = |byte: &str| Fingerprint::parse(&byte.repeat(32)).unwrap();
+    let mut w = admin_window_with(&format!("tls_fingerprint = \"{}\"\n", pin("aa")));
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    respond(
+        &mut w,
+        AdminCall::Databases(Db::GetExclude),
+        Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+            patterns: vec![],
+            managed_by: None,
+        })),
+    );
+    w.drain_commands();
+    typed(&mut w);
+    w.send(Ev::FooterPressed);
+    let first = calls(&w.drain_commands());
+    assert_eq!(first.len(), 1, "{first:?}");
+    w.send(Ev::CertificateChanged {
+        url: SRV.into(),
+        pinned: pin("aa"),
+        presented: pin("bb"),
+    });
+    w.drain_commands();
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()), first, "sent again");
+}
+
+#[test]
+fn a_changed_certificate_lets_an_inline_form_or_pattern_be_sent_again() {
+    after_certificate_change(|w| database_form(w, "films"));
+    after_certificate_change(|w| rule_form(w, "/a"));
+    after_certificate_change(|w| {
+        w.send(Ev::ServerGlobalExcludeTextEdited {
+            server: SRV.into(),
+            text: "*.iso".into(),
+        })
+    });
+}
+
+/// A Server's problem as the editor shows it: named by its rule, not by a row.
+fn of_rule(prefix: &str) -> ServerFieldProblem {
+    ServerFieldProblem {
+        field: prefix.into(),
+        problem: "no".into(),
+    }
+}
+
+#[test]
+fn a_servers_problem_names_its_rule_whatever_the_rows_are_now() {
+    let mut w = admin_window();
+    list_notes(&mut w, &[("/a", "/1")]);
+    // a blank row above the refused one, which is not sent
+    edit_remap(&mut w, "notes", &[("", ""), ("/a", "/2"), ("/b", "nope")]);
+    save_button(&mut w, "notes", &[("", ""), ("/a", "/2"), ("/b", "nope")]);
+    respond(
+        &mut w,
+        AdminCall::Databases(set_remap("notes", &[("/a", "/2"), ("/b", "nope")])),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "rules[1].to".into(),
+            problem: "no".into(),
+        }])),
+    );
+    assert_eq!(db(&w, "notes").remap_problems, [of_rule("/b")]);
+    list_notes(&mut w, &[("/c", "/3")]);
+    assert_eq!(db(&w, "notes").remap_problems, [of_rule("/b")]);
+}
+
+/// What the editor of `notes` shows after the Server's rules went from `base`
+/// to `theirs` while it held `mine`.
+fn shown(
+    base: &[(&str, &str)],
+    mine: &[(&str, &str)],
+    theirs: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut w = admin_window();
+    list_notes(&mut w, base);
+    edit_remap(&mut w, "notes", mine);
+    list_notes(&mut w, theirs);
+    pairs(&editor(&w))
+}
+
+fn editor(w: &SettingsWindow) -> Vec<ServerRemapSuggestion> {
+    let notes = db(w, "notes");
+    notes.remap_draft.unwrap_or(notes.remap_suggestions)
+}
+
+fn pairs(rules: &[ServerRemapSuggestion]) -> Vec<(String, String)> {
+    rules
+        .iter()
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect()
+}
+
+fn owned(rules: &[(&str, &str)]) -> Vec<(String, String)> {
+    rules
+        .iter()
+        .map(|(f, t)| (f.to_string(), t.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_merge_never_has_one_prefix_twice() {
+    assert_eq!(
+        shown(&[], &[("/x", "1")], &[("/x", "2")]),
+        owned(&[("/x", "1")])
+    );
+    assert_eq!(
+        shown(&[("/a", "1")], &[("/b", "1")], &[("/a", "1"), ("/b", "1")]),
+        owned(&[("/b", "1")])
+    );
+    assert_eq!(
+        shown(&[], &[("/a", "/12")], &[("/a", "/1")]),
+        owned(&[("/a", "/12")])
+    );
+    assert_eq!(
+        shown(&[], &[("/x", "")], &[("/x", "2")]),
+        owned(&[("/x", "")])
+    );
+}
+
+/// The rules of one side: each prefix at most once, in any order.
+fn random_rules(
+    next: &mut impl FnMut(usize) -> usize,
+    target: impl Fn(&str, usize) -> String,
+) -> Vec<(String, String)> {
+    let mut rules = Vec::new();
+    for prefix in ["/a", "/b", "/c", "/d"] {
+        if next(5) < 3 {
+            let at = next(rules.len() + 1);
+            rules.insert(at, (prefix.to_string(), target(prefix, next(3))));
+        }
+    }
+    rules
+}
+
+#[test]
+fn merged_suggested_rules_hold_what_each_side_changed() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    for run in 0..3000 {
+        // targets of their own per prefix, or shared ones, so that rules are
+        // told apart by their target too
+        let own = run % 2 == 0;
+        let target = |prefix: &str, v: usize| {
+            if own {
+                format!("{prefix}-{v}")
+            } else {
+                format!("/t{v}")
+            }
+        };
+        let [base, mine, theirs] = [(); 3].map(|()| random_rules(&mut next, target));
+        let borrow = |r: &[(String, String)]| -> Vec<(&'static str, String)> {
+            r.iter()
+                .map(|(f, t)| {
+                    (
+                        ["/a", "/b", "/c", "/d"]
+                            .into_iter()
+                            .find(|p| p == f)
+                            .unwrap(),
+                        t.clone(),
+                    )
+                })
+                .collect()
+        };
+        let [b, m, t] = [&base, &mine, &theirs].map(|r| borrow(r));
+        fn strs<'a>(r: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+            r.iter().map(|(f, t)| (*f, t.as_str())).collect()
+        }
+        let out = shown(&strs(&b), &strs(&m), &strs(&t));
+        let case = format!("run {run}: base {base:?} mine {mine:?} theirs {theirs:?} -> {out:?}");
+        let value = |r: &[(String, String)], p: &str| {
+            r.iter().find(|(f, _)| f == p).map(|(_, t)| t.clone())
+        };
+        for p in ["/a", "/b", "/c", "/d"] {
+            assert!(out.iter().filter(|(f, _)| f == p).count() <= 1, "{case}");
+            if own {
+                let side = if value(&mine, p) == value(&base, p) {
+                    &theirs
+                } else {
+                    &mine
+                };
+                assert_eq!(value(&out, p), value(side, p), "{p}, {case}");
+            }
+        }
+        if mine == base {
+            assert_eq!(out, theirs, "{case}");
+        }
+        // the same list again changes nothing
+        let out: Vec<(&str, &str)> = out.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
+        let mut w = admin_window();
+        list_notes(&mut w, &strs(&b));
+        edit_remap(&mut w, "notes", &strs(&m));
+        list_notes(&mut w, &strs(&t));
+        list_notes(&mut w, &strs(&t));
+        assert_eq!(pairs(&editor(&w)), owned(&out), "{case}");
+    }
+}
+
+#[test]
+fn a_new_list_leaves_the_editors_rows_where_they_are() {
+    assert_eq!(
+        shown(
+            &[("/a", "1"), ("/b", "2")],
+            &[("/a", "1"), ("/b", "20")],
+            &[("/n", "9"), ("/a", "1"), ("/b", "2")]
+        ),
+        owned(&[("/a", "1"), ("/b", "20"), ("/n", "9")])
+    );
+}
+
+#[test]
+fn a_second_refusal_is_told_from_the_first() {
+    let mut w = suggestion_window();
+    edit_remap(&mut w, "notes", &[("/srv", "")]);
+    w.send(Ev::FooterPressed);
+    let first = db(&w, "notes").remap_refused;
+    assert!(first > 0);
+    list_remap(&mut w, &["notes", "films"]);
+    assert_eq!(db(&w, "notes").remap_refused, first);
+    w.send(Ev::FooterPressed);
+    assert!(db(&w, "notes").remap_refused > first);
+}
+
+#[test]
+fn deleting_another_database_keeps_the_forms_reason() {
+    let mut w = suggestion_window();
+    database_form(&mut w, "films2");
+    w.send(Ev::FooterPressed);
+    let sent = calls(&w.drain_commands());
+    let [AdminAction::Databases(create)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    respond(
+        &mut w,
+        AdminCall::Databases(create.clone()),
+        Ok(AdminOutcome::Rejected(vec![of_rule("name")])),
+    );
+    let error = |w: &SettingsWindow| server(w).databases.field_errors;
+    assert_eq!(error(&w).len(), 1);
+    let delete = |w: &mut SettingsWindow| {
+        w.send(Ev::ServerDatabaseDeleteRequested {
+            server: SRV.into(),
+            name: "films".into(),
+        });
+        w.send(Ev::ServerDatabaseDeleteConfirmed { server: SRV.into() });
+    };
+    delete(&mut w);
+    assert_eq!(error(&w).len(), 1);
+    // a reason told before sending
+    database_form(&mut w, " ");
+    w.send(Ev::ServerDatabaseCreated {
+        server: SRV.into(),
+        spec: spec(""),
+    });
+    let reason = |w: &SettingsWindow| server(w).databases.error.map(|m| m.id);
+    assert_eq!(reason(&w), Some("settings-databases-error-name"));
+    delete(&mut w);
+    assert_eq!(reason(&w), Some("settings-databases-error-name"));
 }

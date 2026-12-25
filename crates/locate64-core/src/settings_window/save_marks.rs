@@ -718,9 +718,13 @@ impl SettingsWindow {
                 self.admin.is_admin_of(server)
                     && !self.admin.pending_exclusions().any(|u| u == *server)
             }
-            SavedKey::GuestAccess { server }
-            | SavedKey::UserDisabled { server, .. }
-            | SavedKey::ServerRemap { server, .. } => self.admin.is_admin_of(server),
+            SavedKey::GuestAccess { server } | SavedKey::UserDisabled { server, .. } => {
+                self.admin.is_admin_of(server)
+            }
+            SavedKey::ServerRemap { server, database } => {
+                self.admin.is_admin_of(server)
+                    && !self.admin.remap_suggestions_pending(server, database)
+            }
             SavedKey::WebLinks { .. } => false,
             _ => now.get(key).is_some_and(|v| {
                 !v.typed && Some(&v.edited) == s.value.as_ref() && v.written == s.value

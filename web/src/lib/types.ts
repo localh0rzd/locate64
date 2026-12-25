@@ -794,6 +794,13 @@ export interface ServerDatabaseView {
     error_list: boolean;
   }[];
   remap_suggestions: ServerRemapSuggestion[];
+  /** An unsaved edit of those, as the model holds it. */
+  remap_draft: ServerRemapSuggestion[] | null;
+  /** Why that was not saved, and what the Server found wrong with it. */
+  remap_error: Message | null;
+  remap_problems: ServerFieldProblem[];
+  /** Grows with each refusal; 0 when there is none. */
+  remap_refused: number;
 }
 
 export interface ServerDatabaseForm {
@@ -815,7 +822,6 @@ export interface ServerDatabasesView {
   loading: boolean;
   error: Message | null;
   field_errors: ServerFieldProblem[];
-  remap_errors: ServerFieldProblem[];
   pending_delete: string | null;
   saved: number;
 }

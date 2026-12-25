@@ -620,7 +620,11 @@ fn an_empty_remap_target_or_prefix_is_refused_before_any_call() {
         }],
     });
     assert!(requests(&w.drain_commands()).is_empty());
-    assert_eq!(view(&w).error.unwrap().id, "settings-databases-error-remap");
+    let notes = db_view(&w, "notes");
+    assert_eq!(
+        notes.remap_error.unwrap().id,
+        "settings-databases-error-remap"
+    );
 }
 
 #[test]
@@ -878,6 +882,11 @@ fn remap_errors_are_kept_apart_from_definition_errors() {
         Action::Replace(spec("notes")),
         Ok(AdminOutcome::Rejected(vec![problem("schedule")])),
     );
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: "notes".into(),
+        rules: vec![],
+    });
     respond(
         &mut w,
         Action::SetRemapSuggestions {
@@ -887,14 +896,17 @@ fn remap_errors_are_kept_apart_from_definition_errors() {
         Ok(AdminOutcome::Rejected(vec![problem("rules[0].from")])),
     );
     assert_eq!(view(&w).field_errors, vec![problem("schedule")]);
-    assert_eq!(view(&w).remap_errors, vec![problem("rules[0].from")]);
+    assert_eq!(
+        db_view(&w, "notes").remap_problems,
+        vec![problem("rules[0].from")]
+    );
     // a new remap attempt clears only its own
     w.send(Ev::ServerRemapSuggestionsSet {
         server: SRV.into(),
         database: "notes".into(),
         rules: vec![],
     });
-    assert!(view(&w).remap_errors.is_empty());
+    assert!(db_view(&w, "notes").remap_problems.is_empty());
     assert_eq!(view(&w).field_errors, vec![problem("schedule")]);
 }
 

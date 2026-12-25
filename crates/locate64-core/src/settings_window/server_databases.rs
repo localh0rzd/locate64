@@ -48,12 +48,13 @@
 use super::closing::FormDraft;
 use super::exclusions::{self, GlobalExclusionsView};
 use super::managed::ManagedBy;
+use super::web_links::prefix_key;
 use super::{AdminFailure, AdminOutcome};
 use crate::message::Message;
 use crate::update_control::{
     ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome, UpdateRowView,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 impl ManagedBy {
@@ -418,6 +419,19 @@ pub struct ServerDatabaseView {
     pub history: Vec<ServerUpdateRecordView>,
     /// The suggested Remap rules.
     pub remap_suggestions: Vec<ServerRemapSuggestion>,
+    /// What the editor of those holds (`ServerRemapSuggestionsEdited`), until
+    /// it is saved, discarded or the stored rules again: the host's editor
+    /// shows it instead of `remap_suggestions`. It has what others changed in
+    /// the stored rules meanwhile.
+    pub remap_draft: Option<Vec<ServerRemapSuggestion>>,
+    /// Why those were not saved (`settings-databases-error-remap`,
+    /// `settings-admin-error-*`), shown in their editor.
+    pub remap_error: Option<Message>,
+    /// What the Server found wrong with them, shown in their editor.
+    pub remap_problems: Vec<ServerFieldProblem>,
+    /// Which refusal that is: it grows with each one (0 when there is none),
+    /// so that the same reason told again can be shown again.
+    pub remap_refused: u64,
 }
 
 /// The inline Database form as its host holds it (`ServerDatabaseFormEdited`):
@@ -461,15 +475,11 @@ pub struct ServerDatabasesView {
     /// The Databases are being listed.
     pub loading: bool,
     /// Why the last call failed or was refused (`settings-admin-error-*`,
-    /// `settings-databases-managed-*`, `settings-databases-error-name`,
-    /// `settings-databases-error-remap`).
+    /// `settings-databases-managed-*`, `settings-databases-error-name`).
     pub error: Option<Message>,
     /// What the Server found wrong with the submitted definition (the
     /// Database form).
     pub field_errors: Vec<ServerFieldProblem>,
-    /// What the Server found wrong with the submitted suggested Remap rules
-    /// (the Remap suggestions form).
-    pub remap_errors: Vec<ServerFieldProblem>,
     /// The Database whose deletion awaits the Admin's confirmation.
     pub pending_delete: Option<String>,
     /// How many creates and replaces the Server has accepted so far: the
@@ -478,6 +488,132 @@ pub struct ServerDatabasesView {
     /// The inline form the window holds: the host closes its form when this
     /// goes.
     pub form: Option<ServerDatabaseForm>,
+}
+
+/// Suggested Remap rules as edited.
+struct RemapDraft {
+    /// The stored rules `rules` is an edit of.
+    base: Vec<ServerRemapSuggestion>,
+    rules: Vec<ServerRemapSuggestion>,
+    error: Option<Message>,
+    problems: Vec<ServerFieldProblem>,
+    refused: u64,
+}
+
+impl RemapDraft {
+    fn new(base: Vec<ServerRemapSuggestion>) -> RemapDraft {
+        RemapDraft {
+            rules: base.clone(),
+            base,
+            error: None,
+            problems: Vec::new(),
+            refused: 0,
+        }
+    }
+
+    fn clear_refusal(&mut self) {
+        self.error = None;
+        self.problems.clear();
+        self.refused = 0;
+    }
+}
+
+/// A rule added and not typed in: it is not sent and nothing is pending for it.
+fn blank(rule: &ServerRemapSuggestion) -> bool {
+    rule.from.trim().is_empty() && rule.to.trim().is_empty()
+}
+
+fn filled(rules: &[ServerRemapSuggestion]) -> Vec<ServerRemapSuggestion> {
+    rules.iter().filter(|r| !blank(r)).cloned().collect()
+}
+
+/// For each rule of `base`, the rule of `other` that is it: the same, else one
+/// with its prefix, else one with its target.
+fn matches(base: &[ServerRemapSuggestion], other: &[ServerRemapSuggestion]) -> Vec<Option<usize>> {
+    type Same = fn(&ServerRemapSuggestion, &ServerRemapSuggestion) -> bool;
+    let passes: [Same; 3] = [
+        |a, b| a == b,
+        |a, b| !a.from.is_empty() && a.from == b.from,
+        |a, b| !a.to.is_empty() && a.to == b.to,
+    ];
+    let mut found = vec![None; base.len()];
+    let mut used = vec![false; other.len()];
+    for same in passes {
+        for (i, rule) in base.iter().enumerate() {
+            if found[i].is_some() {
+                continue;
+            }
+            if let Some(j) = (0..other.len()).find(|&j| !used[j] && same(rule, &other[j])) {
+                found[i] = Some(j);
+                used[j] = true;
+            }
+        }
+    }
+    found
+}
+
+/// `mine`, an edit of `base`, on top of `theirs`: what someone else did to
+/// other rules stays, a rule changed on both sides is the user's. The rows
+/// stay in the editor's order and the others' new ones follow, so that
+/// nothing being typed moves. A prefix is remapped once: a rule the user
+/// changed or added takes the place of another with its prefix.
+fn merged(
+    base: &[ServerRemapSuggestion],
+    mine: &[ServerRemapSuggestion],
+    theirs: &[ServerRemapSuggestion],
+) -> Vec<ServerRemapSuggestion> {
+    if theirs == base {
+        return mine.to_vec();
+    }
+    // nothing of the user's but rows not typed in: theirs, then those
+    if filled(mine) == base {
+        let blanks = mine.iter().filter(|r| blank(r));
+        return theirs.iter().chain(blanks).cloned().collect();
+    }
+    let in_mine = matches(base, mine);
+    let in_theirs = matches(base, theirs);
+    // (whether the user changed or added it, the rule)
+    let mut out: Vec<(bool, &ServerRemapSuggestion)> = Vec::new();
+    for (j, rule) in mine.iter().enumerate() {
+        match in_mine.iter().position(|m| *m == Some(j)) {
+            Some(i) if *rule == base[i] => {
+                // unchanged here: as it is there, or gone
+                out.extend(in_theirs[i].map(|t| (false, &theirs[t])));
+            }
+            _ => out.push((true, rule)),
+        }
+    }
+    let new_there = (0..theirs.len()).filter(|t| !in_theirs.contains(&Some(*t)));
+    out.extend(new_there.map(|t| (false, &theirs[t])));
+    let key = |r: &ServerRemapSuggestion| {
+        prefix_key(&r.from).unwrap_or_else(|| r.from.trim().to_string())
+    };
+    let taken: BTreeSet<String> = out
+        .iter()
+        .filter(|(own, r)| *own && !r.from.trim().is_empty())
+        .map(|(_, r)| key(r))
+        .collect();
+    out.into_iter()
+        .filter(|(own, r)| *own || !taken.contains(&key(r)))
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
+/// A problem the Server found with `rules[i]` of the list sent, named by that
+/// rule's prefix: the editor's rows may be others (a blank one above, a merge).
+fn of_its_rule(
+    mut problem: ServerFieldProblem,
+    sent: &[ServerRemapSuggestion],
+) -> ServerFieldProblem {
+    let rule = problem
+        .field
+        .strip_prefix("rules[")
+        .and_then(|rest| rest.split_once(']'))
+        .and_then(|(i, _)| sent.get(i.parse::<usize>().ok()?));
+    if let Some(rule) = rule {
+        problem.field = rule.from.clone();
+    }
+    problem
 }
 
 struct DatabaseCache {
@@ -523,10 +659,17 @@ pub(super) struct DatabasesState {
     listed: bool,
     error: Option<Message>,
     field_errors: Vec<ServerFieldProblem>,
-    remap_errors: Vec<ServerFieldProblem>,
     pending_delete: Option<String>,
     saved: u64,
     form: Option<FormDraft<ServerDatabaseForm, ServerDatabaseAction>>,
+    /// Why the form was refused; unlike `error` it stays while the form does.
+    form_error: Option<Message>,
+    /// The suggested Remap rules as edited, by Database.
+    remap_drafts: BTreeMap<String, RemapDraft>,
+    /// How many suggested Remap rules were refused so far.
+    remap_refusals: u64,
+    /// The suggested Remap rules last sent and not answered, by Database.
+    remap_sent: BTreeMap<String, Vec<ServerRemapSuggestion>>,
     /// The latest event clock seen (a poll or a detail).
     clock: Option<SystemTime>,
 }
@@ -575,6 +718,7 @@ impl DatabasesState {
                 .filter_map(|e| {
                     let listed = e.listed.as_ref()?;
                     let state = e.status.as_ref().map(|s| s.state);
+                    let draft = self.remap_drafts.get(&listed.spec.name);
                     Some(ServerDatabaseView {
                         spec: listed.spec.clone(),
                         managed_by: listed.managed_by,
@@ -592,13 +736,16 @@ impl DatabasesState {
                         update_details: e.control.details(),
                         history: e.history.iter().map(record_view).collect(),
                         remap_suggestions: listed.remap_suggestions.clone(),
+                        remap_draft: draft.map(|d| d.rules.clone()),
+                        remap_error: draft.and_then(|d| d.error.clone()),
+                        remap_problems: draft.map(|d| d.problems.clone()).unwrap_or_default(),
+                        remap_refused: draft.map_or(0, |d| d.refused),
                     })
                 })
                 .collect(),
             loading: self.loading,
-            error: self.error.clone(),
+            error: self.error.clone().or_else(|| self.form_error.clone()),
             field_errors: self.field_errors.clone(),
-            remap_errors: self.remap_errors.clone(),
             pending_delete: self.pending_delete.clone(),
             saved: self.saved,
             form: self.form.as_ref().map(|f| f.form.clone()),
@@ -610,6 +757,9 @@ impl DatabasesState {
         // the same form reported again: the call it was sent with still stands
         if form.is_some() && self.form.as_ref().map(|f| &f.form) == form.as_ref() {
             return;
+        }
+        if form.is_none() {
+            self.form_error = None;
         }
         self.form = form.map(FormDraft::new);
     }
@@ -636,7 +786,7 @@ impl DatabasesState {
     /// the one whose answer a close waits for. A refused form stays.
     pub(super) fn submit_form(&mut self) -> (Option<Action>, Option<Action>) {
         if !self.form_has_content() {
-            self.form = None;
+            self.drop_form();
         }
         let Some(f) = &self.form else {
             return (None, None);
@@ -658,6 +808,181 @@ impl DatabasesState {
 
     pub(super) fn drop_form(&mut self) {
         self.form = None;
+        self.form_error = None;
+    }
+
+    /// Why a definition was not sent: the form's reason, else the section's.
+    fn refuse_definition(&mut self, reason: Message) {
+        if self.form.is_some() {
+            self.form_error = Some(reason);
+        } else {
+            self.error = Some(reason);
+        }
+    }
+
+    fn stored_remap(&self, name: &str) -> Option<&Vec<ServerRemapSuggestion>> {
+        let listed = self.databases.get(name)?.listed.as_ref()?;
+        Some(&listed.remap_suggestions)
+    }
+
+    /// The editor of a Database's suggested Remap rules changed; `None` when
+    /// what it holds is to be dropped.
+    pub(super) fn remap_edited(&mut self, name: &str, rules: Option<Vec<ServerRemapSuggestion>>) {
+        let Some(stored) = self.stored_remap(name).cloned() else {
+            return;
+        };
+        match rules {
+            // the stored rules again: kept while others are on their way
+            Some(rules) if rules != stored || self.remap_sent.contains_key(name) => {
+                let draft = self
+                    .remap_drafts
+                    .entry(name.to_string())
+                    .or_insert_with(|| RemapDraft::new(stored.clone()));
+                // nothing is left that the refusal was about
+                if filled(&rules) == stored {
+                    draft.clear_refusal();
+                }
+                draft.rules = rules;
+            }
+            _ => self.drop_remap(name),
+        }
+    }
+
+    /// Whether the edited rules of the Database are pending: they differ from
+    /// the stored ones, or from those on their way.
+    pub(super) fn remap_pending(&self, name: &str) -> bool {
+        let Some(draft) = self.remap_drafts.get(name) else {
+            return false;
+        };
+        let rules = filled(&draft.rules);
+        self.stored_remap(name).is_some_and(|s| rules != *s)
+            || self.remap_sent.get(name).is_some_and(|s| rules != *s)
+    }
+
+    /// The Databases whose edited suggested Remap rules are pending.
+    pub(super) fn pending_remaps(&self) -> impl Iterator<Item = &String> {
+        self.order.iter().filter(|name| self.remap_pending(name))
+    }
+
+    /// Sends a Database's edited suggested Remap rules: the call to send, and
+    /// the one whose answer a close waits for. Refused ones stay.
+    pub(super) fn submit_remap(&mut self, name: &str) -> (Option<Action>, Option<Action>) {
+        let Some(rules) = self.remap_drafts.get(name).map(|d| filled(&d.rules)) else {
+            return (None, None);
+        };
+        if self.remap_sent.get(name) == Some(&rules) {
+            let name = name.to_string();
+            return (None, Some(Action::SetRemapSuggestions { name, rules }));
+        }
+        let action = self.set_remap(name, rules);
+        (action.clone(), action)
+    }
+
+    pub(super) fn drop_remap(&mut self, name: &str) {
+        self.remap_drafts.remove(name);
+    }
+
+    /// Closes the editors of suggested Remap rules with nothing pending.
+    pub(super) fn drop_empty_remaps(&mut self) {
+        let empty: Vec<String> = self
+            .remap_drafts
+            .keys()
+            .filter(|name| !self.remap_pending(name))
+            .cloned()
+            .collect();
+        for name in empty {
+            self.drop_remap(&name);
+        }
+    }
+
+    /// The window closes: its host may drop the answers still out.
+    pub(super) fn drop_remaps(&mut self) {
+        self.remap_drafts.clear();
+        self.remap_sent.clear();
+    }
+
+    /// The stored rules may have changed: the edits are put on top of them,
+    /// and those that leave the stored rules, with nothing on its way, go.
+    fn settle_remaps(&mut self) {
+        let mut drafts = std::mem::take(&mut self.remap_drafts);
+        drafts.retain(|name, draft| {
+            let Some(stored) = self.stored_remap(name) else {
+                return false;
+            };
+            let sent = self.remap_sent.get(name);
+            let changed = draft.base != *stored;
+            // those on their way are the user's own: nothing to put together
+            if sent != Some(stored) {
+                draft.rules = merged(&draft.base, &draft.rules, stored);
+            }
+            draft.base = stored.clone();
+            // a reason stays while what was refused is there
+            let refused = draft.error.is_some() || !draft.problems.is_empty();
+            sent.is_some() || draft.rules != *stored || refused && !changed
+        });
+        self.remap_drafts = drafts;
+    }
+
+    /// The Server answered a change of suggested Remap rules.
+    fn remap_responded(
+        &mut self,
+        name: &str,
+        rules: &[ServerRemapSuggestion],
+        result: Result<AdminOutcome, AdminFailure>,
+    ) -> Vec<Action> {
+        if self.remap_sent.get(name).is_some_and(|s| s == rules) {
+            self.remap_sent.remove(name);
+        }
+        let done = matches!(result, Ok(AdminOutcome::Done));
+        if done {
+            // the Server has them now, before the list says so; what was
+            // typed since was typed on top of them
+            if let Some(entry) = self.databases.get_mut(name)
+                && let Some(listed) = &mut entry.listed
+            {
+                listed.remap_suggestions = rules.to_vec();
+            }
+            if let Some(draft) = self.remap_drafts.get_mut(name) {
+                draft.base = rules.to_vec();
+                if filled(&draft.rules) == *rules && !self.remap_sent.contains_key(name) {
+                    self.drop_remap(name);
+                }
+            }
+            self.error = None;
+        } else if let Some(entry) = self.databases.get(name)
+            && let Some(listed) = &entry.listed
+            && let Some(draft) = self.remap_drafts.get_mut(name)
+            // not about the stored rules, typed back meanwhile
+            && (draft.rules != listed.remap_suggestions || draft.rules == rules)
+        {
+            self.remap_refusals += 1;
+            draft.refused = self.remap_refusals;
+            match result {
+                Ok(AdminOutcome::Rejected(problems)) if !problems.is_empty() => {
+                    draft.problems = problems
+                        .into_iter()
+                        .map(|p| of_its_rule(p, rules))
+                        .collect();
+                }
+                other => draft.error = Some(super::admin::problem(other)),
+            }
+        }
+        self.settle_remaps();
+        if done {
+            vec![Action::List, Action::Status]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The calls that were open get no answer.
+    pub(super) fn calls_lost(&mut self) {
+        if let Some(f) = &mut self.form {
+            f.sent = None;
+        }
+        self.exclude_saving = None;
+        self.remap_sent.clear();
+        self.settle_remaps();
     }
 
     /// Something is typed in the add field of the Global exclusions.
@@ -746,7 +1071,7 @@ impl DatabasesState {
     pub(super) fn create(&mut self, mut spec: ServerDatabaseSpec) -> Option<Action> {
         spec.name = spec.name.trim().to_string();
         if spec.name.is_empty() {
-            self.error = Some(Message::plain("settings-databases-error-name"));
+            self.refuse_definition(Message::plain("settings-databases-error-name"));
             return None;
         }
         self.begin();
@@ -775,7 +1100,7 @@ impl DatabasesState {
                     .map(ManagedBy::database_reason)
             });
             if let Some(reason) = reason {
-                self.error = Some(reason);
+                self.refuse_definition(reason);
                 return None;
             }
         }
@@ -796,12 +1121,8 @@ impl DatabasesState {
 
     fn begin(&mut self) {
         self.error = None;
+        self.form_error = None;
         self.field_errors.clear();
-    }
-
-    fn begin_remap(&mut self) {
-        self.error = None;
-        self.remap_errors.clear();
     }
 
     pub(super) fn delete_requested(&mut self, name: &str) {
@@ -816,7 +1137,8 @@ impl DatabasesState {
         if !confirmed || !self.deletable(&name) {
             return None;
         }
-        self.begin();
+        // an open form's reason is not about this
+        self.error = None;
         Some(Action::Delete { name })
     }
 
@@ -998,19 +1320,36 @@ impl DatabasesState {
         }
     }
 
+    /// Sends the rules without the ones not typed in. Each needs both fields.
     pub(super) fn set_remap(
         &mut self,
         name: &str,
         rules: Vec<ServerRemapSuggestion>,
     ) -> Option<Action> {
+        let stored = self.stored_remap(name)?.clone();
+        let draft = self
+            .remap_drafts
+            .entry(name.to_string())
+            .or_insert_with(|| RemapDraft {
+                rules: rules.clone(),
+                ..RemapDraft::new(stored)
+            });
+        let rules = filled(&rules);
+        draft.clear_refusal();
         if rules
             .iter()
             .any(|r| r.from.trim().is_empty() || r.to.trim().is_empty())
         {
-            self.error = Some(Message::plain("settings-databases-error-remap"));
+            draft.error = Some(Message::plain("settings-databases-error-remap"));
+            self.remap_refusals += 1;
+            draft.refused = self.remap_refusals;
             return None;
         }
-        self.begin_remap();
+        // pressed twice: they are on their way
+        if self.remap_sent.get(name) == Some(&rules) {
+            return None;
+        }
+        self.remap_sent.insert(name.to_string(), rules.clone());
         Some(Action::SetRemapSuggestions {
             name: name.to_string(),
             rules,
@@ -1027,14 +1366,19 @@ impl DatabasesState {
         if matches!(action, Action::List) {
             self.loading = false;
         }
-        if let Some(f) = &mut self.form
-            && f.sent.as_ref() == Some(action)
-        {
+        let of_form = self
+            .form
+            .as_ref()
+            .is_some_and(|f| f.sent.as_ref() == Some(action));
+        if of_form && let Some(f) = &mut self.form {
             if matches!(result, Ok(AdminOutcome::Done)) && !by_wizard {
-                self.form = None;
+                self.drop_form();
             } else {
                 f.sent = None;
             }
+        }
+        if let Action::SetRemapSuggestions { name, rules } = action {
+            return self.remap_responded(name, rules, result);
         }
         match result {
             Ok(AdminOutcome::ServerDatabases(list)) => {
@@ -1046,6 +1390,7 @@ impl DatabasesState {
                     entry.listed = Some(d.clone());
                     self.databases.insert(d.spec.name, entry);
                 }
+                self.settle_remaps();
                 self.error = None;
                 Vec::new()
             }
@@ -1148,11 +1493,7 @@ impl DatabasesState {
                 if by_wizard {
                     return Vec::new();
                 }
-                if matches!(action, Action::SetRemapSuggestions { .. }) {
-                    self.remap_errors = problems;
-                } else {
-                    self.field_errors = problems;
-                }
+                self.field_errors = problems;
                 self.error = None;
                 Vec::new()
             }
@@ -1165,6 +1506,7 @@ impl DatabasesState {
                 if let Action::Delete { name } = action {
                     self.databases.remove(name);
                     self.order.retain(|n| n != name);
+                    self.drop_remap(name);
                 }
                 vec![Action::List, Action::Status]
             }
@@ -1186,7 +1528,13 @@ impl DatabasesState {
                 if by_wizard {
                     return Vec::new();
                 }
-                self.error = Some(super::admin::problem(other));
+                let reason = super::admin::problem(other);
+                if of_form {
+                    self.form_error = Some(reason);
+                    self.error = None;
+                } else {
+                    self.error = Some(reason);
+                }
                 if running {
                     vec![Action::Status]
                 } else {

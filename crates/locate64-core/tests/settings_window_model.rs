@@ -21,8 +21,9 @@ use locate64_core::settings_window::{
     AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
     CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, PickTarget, Platform,
     RootRowId, SaveMark, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
-    ServerConfigPart, ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsCategory,
-    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme, WebLinkField,
+    ServerConfigPart, ServerDatabase, ServerDatabaseAction, ServerDatabaseForm, ServerDatabaseSpec,
+    ServerRemapSuggestion, ServerRootSpec, SettingsCategory, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme, WebLinkField,
     WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
     history_limit_from_text, language_from_text, theme_from_text, thumbnail_settings_from_text,
 };
@@ -550,6 +551,137 @@ impl Model {
                     })
             });
             assert!(!conflict, "Close over a conflict");
+            let filled = |rules: &[ServerRemapSuggestion]| {
+                rules
+                    .iter()
+                    .filter(|r| !r.from.is_empty() || !r.to.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let typed = v
+                .admin
+                .iter()
+                .flat_map(|a| &a.servers)
+                .flat_map(|s| &s.databases.databases)
+                .any(|d| {
+                    d.remap_draft
+                        .as_ref()
+                        .is_some_and(|r| filled(r) != filled(&d.remap_suggestions))
+                });
+            assert!(!typed, "Close over typed suggested Remap rules");
+        }
+    }
+
+    /// Suggested Remap rules over a few prefixes and targets, so that typed
+    /// and stored ones often meet.
+    fn suggestions(&mut self) -> Vec<ServerRemapSuggestion> {
+        let mut rules = Vec::new();
+        for from in ["/a", "/b", "/c"] {
+            if self.rng.chance(40) {
+                let to = ["/1", "/2", "/3", ""][self.rng.below(4)];
+                rules.push(ServerRemapSuggestion {
+                    from: from.into(),
+                    to: to.into(),
+                });
+            }
+        }
+        if self.rng.chance(15) {
+            rules.push(ServerRemapSuggestion {
+                from: String::new(),
+                to: String::new(),
+            });
+        }
+        rules
+    }
+
+    /// The suggested Remap rules the window shows: stored, and in the editor.
+    fn shown_suggestions(
+        &mut self,
+        database: &str,
+    ) -> Option<(
+        Vec<ServerRemapSuggestion>,
+        Option<Vec<ServerRemapSuggestion>>,
+    )> {
+        let admin = self.w.view().admin?;
+        let server = admin.servers.into_iter().find(|s| s.server == SERVER)?;
+        let mut databases = server.databases.databases.into_iter();
+        let found = databases.find(|d| d.spec.name == database)?;
+        Some((found.remap_suggestions, found.remap_draft))
+    }
+
+    /// The Server lists its Databases with other rules, or fewer of them.
+    /// Another Admin's new rule is in the editor afterwards, unless the user's
+    /// own rule has its prefix.
+    fn list_suggestions(&mut self) {
+        // often with an edit in the editor, which the list arrives under
+        for name in ["notes", "films"] {
+            if self.rng.chance(50)
+                && let Some((stored, draft)) = self.shown_suggestions(name)
+            {
+                let mut rules = draft.unwrap_or(stored);
+                match self.rng.below(3) {
+                    0 if !rules.is_empty() => {
+                        rules.remove(self.rng.below(rules.len()));
+                    }
+                    1 if !rules.is_empty() => {
+                        let i = self.rng.below(rules.len());
+                        rules[i].to = self.fresh("/mine");
+                    }
+                    _ => rules.push(ServerRemapSuggestion {
+                        from: self.fresh("/mine"),
+                        to: "/1".into(),
+                    }),
+                }
+                self.send(Ev::ServerRemapSuggestionsEdited {
+                    server: SERVER.into(),
+                    database: name.into(),
+                    rules: Some(rules),
+                });
+            }
+        }
+        let mut listed = Vec::new();
+        let mut added = Vec::new();
+        for name in ["notes", "films"] {
+            if !self.rng.chance(80) {
+                continue;
+            }
+            let mut rules = self.suggestions();
+            rules.retain(|r| !r.from.is_empty() && !r.to.is_empty());
+            // with a prefix and a target of its own: nothing to mistake it for
+            if self.rng.chance(50) {
+                let new = ServerRemapSuggestion {
+                    from: self.fresh("/theirs"),
+                    to: self.fresh("/to"),
+                };
+                added.push((name, new.clone()));
+                rules.push(new);
+            }
+            listed.push(ServerDatabase {
+                spec: ServerDatabaseSpec {
+                    name: name.into(),
+                    transform: None,
+                    one_filesystem: true,
+                    schedule: None,
+                    roots: vec![],
+                },
+                managed_by: None,
+                schedule_managed_by: None,
+                remap_suggestions: rules,
+            });
+        }
+        self.send(Ev::AdminResponded {
+            server: SERVER.into(),
+            call: AdminCall::Databases(ServerDatabaseAction::List),
+            result: Ok(AdminOutcome::ServerDatabases(listed)),
+        });
+        for (name, new) in added {
+            if let Some((stored, draft)) = self.shown_suggestions(name) {
+                let shown = draft.unwrap_or(stored);
+                assert!(
+                    shown.contains(&new),
+                    "another Admin's {new:?} is gone: {shown:?}"
+                );
+            }
         }
     }
 
@@ -1003,7 +1135,7 @@ impl Model {
         self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(61);
+        let pick = self.rng.below(63);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -1576,6 +1708,25 @@ impl Model {
                 }
             }
             46..=60 => self.web_links_step(),
+            61 => {
+                // the suggested Remap rules editor: typed, saved, cancelled
+                let database = ["notes", "films"][self.rng.below(2)].to_string();
+                let rules = self.suggestions();
+                let server = SERVER.to_string();
+                match self.rng.below(6) {
+                    0 => self.send(Ev::ServerRemapSuggestionsSet {
+                        server,
+                        database,
+                        rules,
+                    }),
+                    n => self.send(Ev::ServerRemapSuggestionsEdited {
+                        server,
+                        database,
+                        rules: (n > 1).then_some(rules),
+                    }),
+                }
+            }
+            62 => self.list_suggestions(),
             36 => self.send(Ev::FooterPressed),
             37 => self.send(Ev::CloseRequested),
             38 => {

@@ -826,6 +826,13 @@ impl AccessState {
         self.form = None;
     }
 
+    /// The calls that were open get no answer.
+    pub(super) fn calls_lost(&mut self) {
+        if let Some(f) = &mut self.form {
+            f.sent = None;
+        }
+    }
+
     /// Takes the Server's answer; the calls that should follow.
     pub(super) fn responded(
         &mut self,
