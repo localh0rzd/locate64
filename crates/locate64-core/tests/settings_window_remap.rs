@@ -651,3 +651,66 @@ fn every_move_counts_so_the_same_position_twice_is_a_new_move() {
     assert!(first > before && server(&w).move_serial > first);
     assert_eq!(server(&w).moved_row, Some(0));
 }
+
+// ---- an order set outside stays unless the User changed it (settings-save/08) ----
+
+/// A config with these rules, `from` named and mapped to itself in caps.
+fn rules_doc(froms: &[&str]) -> String {
+    let mut doc = "[servers.\"http://srv.test\"]\nusername = \"ann\"\n".to_string();
+    for f in froms {
+        doc += &format!(
+            "\n[[servers.\"http://srv.test\".remap]]\nfrom = \"/{f}\"\nto = \"/{}\"\n",
+            f.to_uppercase()
+        );
+    }
+    doc
+}
+
+/// Makes `edit` on [a, b, c], then the watcher reports [c, b, a] before the
+/// write is answered. Returns the `from`s of the write planned again.
+fn reordered_outside(edit: Ev) -> Vec<String> {
+    let mut w = SettingsWindow::new(&rules_doc(&["a", "b", "c"]), Platform::default()).unwrap();
+    w.send(edit);
+    w.drain_commands();
+    w.send(Ev::ConfigReloaded {
+        text: rules_doc(&["c", "b", "a"]),
+    });
+    let text = written(w.drain_commands());
+    let again = SettingsWindow::new(&text, Platform::default()).unwrap();
+    pairs(&again).into_iter().map(|(from, _)| from).collect()
+}
+
+#[test]
+fn an_added_rule_on_its_way_keeps_an_order_set_outside() {
+    assert_eq!(reordered_outside(add("/d", "/D")), ["/c", "/b", "/a", "/d"]);
+}
+
+#[test]
+fn a_removed_rule_on_its_way_keeps_an_order_set_outside() {
+    let remove = Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 1,
+    };
+    assert_eq!(reordered_outside(remove), ["/c", "/a"]);
+}
+
+#[test]
+fn an_edited_rule_keeps_its_place_in_an_order_set_outside() {
+    let edit = Ev::RemapRuleEdited {
+        server: SRV.into(),
+        index: 0,
+        from: "/a2".into(),
+        to: "/A".into(),
+    };
+    assert_eq!(reordered_outside(edit), ["/c", "/b", "/a2"]);
+}
+
+#[test]
+fn a_move_by_the_user_wins_over_an_order_set_outside() {
+    let to_front = Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    };
+    assert_eq!(reordered_outside(to_front), ["/b", "/a", "/c"]);
+}

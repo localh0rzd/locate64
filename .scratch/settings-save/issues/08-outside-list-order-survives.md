@@ -17,13 +17,24 @@ One more race, found by the random test after 02 was merged (seed 2448): a Datab
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core tests, for Global exclusions and Remap rules:
+- [x] Core tests, for Global exclusions and Remap rules:
   - an add, a removal and an edit on their way keep an order set outside;
   - an edited rule keeps its place;
   - a move by the User still wins
-- [ ] The random model (`tests/settings_window_model.rs`) reorders the Global exclusions outside and checks that no write undoes it (seeds 56, 105, 108, 167, 213 and 245 failed when this was tried)
-- [ ] A named test for each of the three rare cases
-- [ ] Seed 2448 passes, with a named test for its cause
-- [ ] A sweep of seeds 1–20000 is clean
+- [x] The random model (`tests/settings_window_model.rs`) reorders the Global exclusions outside and checks that no write undoes it (seeds 56, 105, 108, 167, 213 and 245 failed when this was tried)
+- [x] A named test for each of the three rare cases
+- [x] Seed 2448 passes, with a named test for its cause
+- [x] A sweep of seeds 1–20000 is clean
+
+## Comments
+
+- 2026-12-25, orchestrator: landed after one review; seeds 1–20016 are clean.
+  - A list patch puts our order on the list only if the User moved surviving elements. An edited element takes its old place.
+  - A single value is also carried when the file has no value for the key: that is how it looks when our own write never landed.
+  - 2448: a write was refused although the file already held its exact text. Such a refusal counts as written.
+  - 10388: an Index deletion stays owed while a failed write shows the removed Database again.
+  - 10860 and 16473 were mistakes in the random test, corrected there.
+  - Global exclusions cannot be edited or moved in the window, so those cases are tested on Remap rules.
+  - Left for 09: a removal that is lost when the refusal holds our own earlier change. When the window closes with a deletion still owed, the Index file stays on disk, as before.

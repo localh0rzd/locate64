@@ -3374,3 +3374,82 @@ fn the_index_a_superseded_write_owed_is_deleted_when_it_is_answered_after_the_on
         "{cmds:?}"
     );
 }
+
+/// The host refused a write because the text it was based on is not the file's,
+/// but the file holds what the write wanted (an earlier one left it there). The
+/// write planned on it goes through: the refusal must not bring back the
+/// Database that one removes.
+#[test]
+fn a_refused_write_whose_text_the_file_already_has_counts_as_written() {
+    let mut w = window();
+    let media = db(&w, "media");
+    edit(&mut w, FieldId::DatabaseName(media), "movies");
+    let first = write_of(&mut w);
+    let touched = format!("# touched\n{}", portable_roots(DOC));
+    w.send(Ev::ConfigReloaded {
+        text: touched.clone(),
+    });
+    let second = write_of(&mut w);
+    let docs = db(&w, "docs");
+    w.send(Ev::RemoveDatabaseRequested { database: docs });
+    w.send(Ev::RemoveDatabaseConfirmed {
+        delete_index: false,
+    });
+    let third = write_of(&mut w);
+    w.send(Ev::ConfigWriteRefused {
+        id: first.0,
+        current: touched,
+    });
+    w.send(Ev::ConfigWriteRefused {
+        id: second.0,
+        current: second.1,
+    });
+    assert_eq!(w.drain_commands(), []);
+    w.send(Ev::ConfigWritten { id: third.0 });
+    let shown: Vec<String> = w.view().databases.into_iter().map(|d| d.name).collect();
+    assert_eq!(shown, ["movies"]);
+}
+
+/// The id and text of the one write just made.
+fn write_of(w: &mut SettingsWindow) -> (u64, String) {
+    match w.drain_commands().as_slice() {
+        [Cmd::WriteConfig { id, text, .. }] => (*id, text.clone()),
+        other => panic!("expected one write, got {other:?}"),
+    }
+}
+
+/// A removal lands after a later write was planned on the older text, and that
+/// write fails: the Database is back in the window, but not in the file. The
+/// deletion of its Index stays owed until the file has shown that.
+#[test]
+fn an_index_deletion_stays_owed_while_a_failed_write_shows_the_removed_database_again() {
+    let mut w = window();
+    let media = db(&w, "media");
+    w.send(Ev::RemoveDatabaseRequested { database: media });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    let removal = write_of(&mut w);
+    // the file as it still is, with a hand edit: the removal is planned again
+    w.send(Ev::ConfigReloaded {
+        text: format!("# touched\n{}", portable_roots(DOC)),
+    });
+    let again = write_of(&mut w);
+    // the first write lands all the same, the second one fails
+    w.send(Ev::ConfigWritten { id: removal.0 });
+    w.send(Ev::ConfigWriteFailed { id: again.0 });
+    assert_eq!(w.drain_commands(), []);
+
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "**/next".into(),
+    });
+    let retry = write_of(&mut w);
+    w.send(Ev::ConfigWriteRefused {
+        id: retry.0,
+        current: removal.1,
+    });
+    let last = write_of(&mut w);
+    assert!(!last.1.contains("databases.media"), "{}", last.1);
+    w.send(Ev::ConfigWritten { id: last.0 });
+    assert!(w.drain_commands().contains(&Cmd::DeleteIndex {
+        database: "media".into()
+    }));
+}

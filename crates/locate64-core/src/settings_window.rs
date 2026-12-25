@@ -3273,6 +3273,7 @@ impl SettingsWindow {
     }
 
     fn handle(&mut self, event: SettingsWindowEvent) {
+        let event = self.refused_but_landed(event);
         match event {
             SettingsWindowEvent::ThemeChosen(theme) => {
                 self.chosen.theme = true;
@@ -4484,7 +4485,7 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::ConfigReloaded { text } => {
-                self.told.clone_from(&text);
+                self.heard(&text);
                 self.global_error = None;
                 if self.config_reloaded(&text, true) {
                     // what the host found for a write issued before this is
@@ -4493,7 +4494,7 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::ConfigObserved { text } => {
-                self.told.clone_from(&text);
+                self.heard(&text);
                 if self.pending_writes.is_empty() {
                     if text == self.applied.to_string() {
                         self.echoes.clear();
@@ -4816,7 +4817,7 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::ConfigWriteRefused { id, current } => {
-                self.told.clone_from(&current);
+                self.heard(&current);
                 self.config_write_refused(id, &current)
             }
             SettingsWindowEvent::SecretStoreFailed { url, token_id } => {
@@ -5641,6 +5642,14 @@ impl SettingsWindow {
         }
     }
 
+    /// The host reports that the file holds `text`. An unreadable one tells
+    /// nothing about what the file has: what was told before stands.
+    fn heard(&mut self, text: &str) {
+        if text.parse::<DocumentMut>().is_ok() {
+            self.told = text.to_string();
+        }
+    }
+
     /// A write that was not executed hands its changes to the next one (the
     /// later writes were planned on top of it, their own patches do not have
     /// them).
@@ -5688,6 +5697,23 @@ impl SettingsWindow {
             self.put_limit_back(field, ours);
         }
         self.finish_close();
+    }
+
+    /// A write is refused when the text it was based on is not the file's, but
+    /// the file may hold what it wanted all the same (an earlier write left it
+    /// there, and the later ones are planned on it): that is a write done.
+    fn refused_but_landed(&self, event: SettingsWindowEvent) -> SettingsWindowEvent {
+        match event {
+            SettingsWindowEvent::ConfigWriteRefused { id, current }
+                if self
+                    .pending_writes
+                    .iter()
+                    .any(|w| w.id == id && !w.superseded && w.text == current) =>
+            {
+                SettingsWindowEvent::ConfigWritten { id }
+            }
+            event => event,
+        }
     }
 
     /// The host did not write: the file is not what the write was planned on.
@@ -6972,19 +6998,27 @@ impl SettingsWindow {
     }
 
     /// Deletes the Index files owed to removals that landed, once nothing is
-    /// in flight: a name the file has (or is about to have) again is kept.
+    /// in flight: a name the file has again is kept. One only the window has
+    /// again (a failed write put an older state back over what has landed
+    /// since) stays owed until the file shows which it is.
     fn flush_landed_deletions(&mut self) {
         if !self.pending_writes.is_empty() {
             return;
         }
-        let present: Vec<String> = read_databases(&self.applied)
-            .into_iter()
-            .map(|d| d.settings.name)
-            .collect();
+        let names = |doc: &DocumentMut| -> Vec<String> {
+            read_databases(doc)
+                .into_iter()
+                .map(|d| d.settings.name)
+                .collect()
+        };
+        let present = names(&self.applied);
+        let told = self.told.parse().map(|d| names(&d)).unwrap_or_default();
         for name in std::mem::take(&mut self.landed_deletions) {
             if !present.contains(&name) {
                 self.commands
                     .push(SettingsWindowCommand::DeleteIndex { database: name });
+            } else if !told.contains(&name) {
+                self.landed_deletions.insert(name);
             }
         }
     }

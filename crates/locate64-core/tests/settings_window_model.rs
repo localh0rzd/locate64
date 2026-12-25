@@ -81,6 +81,16 @@ fn doc_of(text: &str) -> Option<Doc> {
     )
 }
 
+/// The global exclusions of a config file.
+fn exclusions_of(doc: &DocumentMut) -> Vec<String> {
+    doc.get("exclude")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
 fn globs_of(doc: &Doc) -> Vec<String> {
     doc.values()
         .flat_map(|(_, roots)| roots.iter().flat_map(|r| r.2.clone()))
@@ -182,6 +192,8 @@ struct Model {
     written: BTreeSet<u64>,
     /// The highest `seq` of a "Saved" mark seen.
     mark_seq: u64,
+    /// The last write id the window had issued at the last reload.
+    issued_at_reload: u64,
 }
 
 impl Model {
@@ -290,6 +302,7 @@ impl Model {
             escaping: false,
             written: BTreeSet::new(),
             mark_seq: 0,
+            issued_at_reload: 0,
         }
     }
 
@@ -311,9 +324,17 @@ impl Model {
                     self.known = t.clone();
                 }
             }
-            Ev::ConfigReloaded { text }
-            | Ev::ConfigObserved { text }
-            | Ev::ConfigWriteRefused { current: text, .. } => self.known = text.clone(),
+            Ev::ConfigReloaded { text } => {
+                self.known = text.clone();
+                self.issued_at_reload = self.texts.keys().max().copied().unwrap_or(0);
+            }
+            Ev::ConfigObserved { text } => self.known = text.clone(),
+            // what the host found for a write made before the last reload may
+            // be older than that: the window drops it, and it is the watcher
+            // that reports the file
+            Ev::ConfigWriteRefused { id, current } if *id > self.issued_at_reload => {
+                self.known = current.clone()
+            }
             _ => {}
         }
         self.reloading = matches!(ev, Ev::ConfigReloaded { .. });
@@ -825,6 +846,21 @@ impl Model {
                 "a glob was written twice"
             );
         }
+        // the User cannot move a global pattern: the file's order stays
+        if let (Ok(old), Ok(new)) = (
+            self.file.parse::<DocumentMut>(),
+            text.parse::<DocumentMut>(),
+        ) {
+            let (old, new) = (exclusions_of(&old), exclusions_of(&new));
+            let kept = |of: &[String], other: &[String]| -> Vec<String> {
+                of.iter().filter(|p| other.contains(p)).cloned().collect()
+            };
+            assert_eq!(
+                kept(&new, &old),
+                kept(&old, &new),
+                "a write undid the order of the global patterns"
+            );
+        }
         // nothing the user did not remove is lost
         let mut after = globs_of(&new);
         for g in globs_of(&before) {
@@ -1107,6 +1143,10 @@ impl Model {
                             for r in &dv.roots {
                                 self.removed_globs
                                     .extend(r.exclude.iter().map(|g| g.glob.clone()));
+                                // in conflict the file has its own glob, which
+                                // goes with the Database too
+                                self.removed_globs
+                                    .extend(r.exclude.iter().filter_map(|g| g.conflict.clone()));
                             }
                             let name_is_the_files =
                                 !self.typing.contains(&FieldId::DatabaseName(dv.id))
@@ -1323,22 +1363,32 @@ impl Model {
                 }
             }
             34 => {
-                // the file gets a global pattern from outside
+                // the file gets a global pattern from outside, or has them
+                // put in another order
                 if let Ok(mut doc) = self.file.parse::<DocumentMut>() {
-                    let pattern = self.fresh("**/go");
+                    let mut patterns = exclusions_of(&doc);
                     if doc.get("exclude").is_none() {
                         doc.insert("exclude", value(Array::new()));
                     }
-                    if let Some(a) = doc.get_mut("exclude").and_then(Item::as_array_mut) {
-                        a.push(pattern.as_str());
-                        let text = doc.to_string();
-                        if Config::parse(&text).is_ok() {
-                            self.steps.push("  (outside edit: a global pattern)".into());
+                    let what = if patterns.len() > 1 && self.rng.chance(50) {
+                        let by = 1 + self.rng.below(patterns.len() - 1);
+                        patterns.rotate_left(by);
+                        doc.insert("exclude", value(Array::from_iter(&patterns)));
+                        "the global patterns reordered"
+                    } else {
+                        let pattern = self.fresh("**/go");
+                        if let Some(a) = doc.get_mut("exclude").and_then(Item::as_array_mut) {
+                            a.push(pattern.as_str());
                             self.outside_globals.insert(pattern);
-                            self.file = text.clone();
-                            if self.rng.chance(50) {
-                                self.send(Ev::ConfigReloaded { text });
-                            }
+                        }
+                        "a global pattern"
+                    };
+                    let text = doc.to_string();
+                    if Config::parse(&text).is_ok() {
+                        self.steps.push(format!("  (outside edit: {what})"));
+                        self.file = text.clone();
+                        if self.rng.chance(50) {
+                            self.send(Ev::ConfigReloaded { text });
                         }
                     }
                 }

@@ -13,12 +13,14 @@
 //! created or removed whole, and arrays (Global exclusions, Remap rules) are
 //! changed element by element, also when the write made the array or emptied
 //! it: what the write removed is removed, what it added is appended unless the
-//! list has it, and what it moved is put in the new order among the elements
-//! both sides have. The array is dropped only when it ends empty, and keeps
-//! the file's kind (an inline array or `[[tables]]`). A change inside an entry
-//! of a table of tables (a Server) that the write found there is applied only
-//! if the file still has the entry: a Server someone removed is not made again
-//! out of one of its settings. Applying a patch twice, or to a text that
+//! list has it (an edit's new element takes the place of the one it replaces,
+//! another one goes next to its neighbour). Only a write that moved elements
+//! both sides have puts its order on the list: otherwise the order the file has
+//! stays, also one that someone else set. The array is dropped only when it
+//! ends empty, and keeps the file's kind (an inline array or `[[tables]]`). A
+//! change inside an entry of a table of tables (a Server) that the write found
+//! there is applied only if the file still has the entry: a Server someone
+//! removed is not made again out of one of its settings. Applying a patch twice, or to a text that
 //! already has its changes, does nothing more. The top-level `databases` table
 //! is not part of it: the Database drafts merge by their own rules.
 
@@ -58,8 +60,13 @@ struct ListChange {
     /// Whether the array is a `[[table]]` list.
     tables: bool,
     /// The elements of our list, all of them, in our order: the order of
-    /// those the file has, and the place of the added ones among them.
+    /// those the file has (only after a move), and the neighbours of the added
+    /// ones.
     target: Vec<String>,
+    /// Whether the write moved elements it did not remove or add.
+    moved: bool,
+    /// (removed, added) at the same index: an edit, the new one takes the place.
+    edits: Vec<(String, String)>,
     /// Whether the array is there (empty) when the write ends.
     empty_ok: bool,
 }
@@ -128,6 +135,11 @@ impl ConfigPatch {
     /// does not have. What `told` has already must not be applied to a yet
     /// newer text, where it would undo what someone else did meanwhile.
     ///
+    /// A value is owed only while the file holds none for the key or one of
+    /// those this patch sets there: another one was set by someone else. A
+    /// table that was removed with its last key is owed while `planned` lacks
+    /// it, whatever the file has in it.
+    ///
     /// A list change keeps only those elements. Its `empty_ok` is taken from
     /// `planned`, so that applying it there never drops or makes the array,
     /// and its `target` is cleared unless applying it to `planned` leaves the
@@ -137,7 +149,7 @@ impl ConfigPatch {
         ConfigPatch(
             self.0
                 .iter()
-                .filter_map(|change| still_owed(planned, told, change))
+                .filter_map(|change| still_owed(planned, told, change, &self.0))
                 .collect(),
         )
     }
@@ -165,21 +177,22 @@ fn changes_nothing(doc: &DocumentMut, change: &Change) -> bool {
 
 /// The elements of the list at `path`, `None` if there is no list.
 fn list_at(doc: &DocumentMut, path: &[String]) -> Option<Vec<Element>> {
-    let mut item = doc.as_item();
-    for key in path {
-        item = item.get(key.as_str())?;
-    }
-    Some(elements_of(item))
+    item_at(doc, path).map(elements_of)
 }
 
 /// The part of `change` that is still owed (see [`ConfigPatch::still_owed`]).
-fn still_owed(planned: &DocumentMut, told: &DocumentMut, change: &Change) -> Option<Change> {
+fn still_owed(
+    planned: &DocumentMut,
+    told: &DocumentMut,
+    change: &Change,
+    all: &[Change],
+) -> Option<Change> {
     match change {
         Change::Within(entry, inner) => {
             // without the entry the change is not applied at all
             table_at_existing(planned.clone().as_table_mut(), entry)?;
             table_at_existing(told.clone().as_table_mut(), entry)?;
-            let inner = still_owed(planned, told, inner)?;
+            let inner = still_owed(planned, told, inner, all)?;
             Some(Change::Within(entry.clone(), Box::new(inner)))
         }
         // element by element: one that was taken back does not take the rest
@@ -207,9 +220,39 @@ fn still_owed(planned: &DocumentMut, told: &DocumentMut, change: &Change) -> Opt
             (changes_nothing(planned, &change) && !(empty && changes_nothing(told, &change)))
                 .then_some(change)
         }
+        // while the last value of the key is owed, the earlier ones are kept
+        // with it (in order, so the last stays on top): known as ours later
+        Change::Set(path, _) => {
+            let values: Vec<&Item> = all.iter().filter_map(|c| set_at(c, path)).collect();
+            let last = Change::Set(path.clone(), (*values.last()?).clone());
+            let ours = item_at(told, path)
+                .is_none_or(|file| values.iter().any(|v| canon(v) == canon(file)));
+            (ours && changes_nothing(planned, &last) && !changes_nothing(told, &last))
+                .then(|| change.clone())
+        }
+        // the header goes with the last key, also one only the file still has
+        Change::RemoveIfEmpty(path) => item_at(planned, path).is_none().then(|| change.clone()),
         other => (changes_nothing(planned, other) && !changes_nothing(told, other))
             .then(|| other.clone()),
     }
+}
+
+/// The value `change` sets at `path`, if it sets one there.
+fn set_at<'a>(change: &'a Change, path: &[String]) -> Option<&'a Item> {
+    match change {
+        Change::Set(p, item) if p == path => Some(item),
+        Change::Within(_, inner) => set_at(inner, path),
+        _ => None,
+    }
+}
+
+/// What `doc` has at `path`.
+fn item_at<'a>(doc: &'a DocumentMut, path: &[String]) -> Option<&'a Item> {
+    let mut item = doc.as_item();
+    for key in path {
+        item = item.get(key.as_str())?;
+    }
+    Some(item)
 }
 
 fn canon_value(v: &Value) -> String {
@@ -415,6 +458,14 @@ fn push_list(
     if removed.is_empty() && added.is_empty() && !moved && before.is_some() == after.is_some() {
         return;
     }
+    let edits = old
+        .iter()
+        .zip(&new)
+        .filter(|(o, n)| {
+            removed.iter().any(|r| r.key == o.key) && added.iter().any(|a| a.key == n.key)
+        })
+        .map(|(o, n)| (o.key.clone(), n.key.clone()))
+        .collect();
     let tables = matches!(after.or(before), Some(Item::ArrayOfTables(_)));
     out.push(Change::Elements(ListChange {
         path,
@@ -422,6 +473,8 @@ fn push_list(
         added,
         tables,
         target,
+        moved,
+        edits,
         empty_ok,
     }));
 }
@@ -554,17 +607,38 @@ fn apply_elements(table: &mut dyn TableLike, key: &str, change: &ListChange) {
         _ => Vec::new(),
     };
     positions.sort_unstable();
+    // where each removed element was: an edit's new one goes there
+    let mut places_of_removed: Vec<(String, usize)> = Vec::new();
     for r in &change.removed {
         if let Some(i) = have.iter().position(|h| h.key == r.key) {
             have.remove(i);
+            for (_, at) in &mut places_of_removed {
+                *at -= usize::from(*at > i);
+            }
+            places_of_removed.push((r.key.clone(), i));
         }
     }
     for a in &change.added {
-        if !have.iter().any(|h| h.key == a.key) {
-            have.push(a.clone());
+        if have.iter().any(|h| h.key == a.key) {
+            continue;
         }
+        let edited = change
+            .edits
+            .iter()
+            .filter(|(_, new)| *new == a.key)
+            .find_map(|(old, _)| places_of_removed.iter().find(|(k, _)| k == old))
+            .map(|(_, at)| *at);
+        let at = edited.unwrap_or_else(|| place_of(&have, a, change));
+        for (_, p) in &mut places_of_removed {
+            *p += usize::from(*p >= at);
+        }
+        have.insert(at, a.clone());
     }
-    let have = arrange(have, &change.target);
+    let have = if change.moved {
+        arrange(have, &change.target)
+    } else {
+        have
+    };
     // keep the file's array (and its look) when nothing changes
     let unchanged = current.is_some_and(|c| {
         let now = elements_of(c);
@@ -620,6 +694,27 @@ fn apply_elements(table: &mut dyn TableLike, key: &str, change: &ListChange) {
             }
         }
     }
+}
+
+/// Where an added element goes: at the end if it was at the end of our list
+/// (only added ones follow it there), else after the nearest element before it
+/// in our list that `have` has, else before the nearest one after it.
+fn place_of(have: &[Element], added: &Element, change: &ListChange) -> usize {
+    let at = |key: &String| have.iter().position(|h| h.key == *key);
+    let is_added = |key: &String| change.added.iter().any(|a| a.key == *key);
+    let Some(i) = change.target.iter().position(|k| *k == added.key) else {
+        return have.len();
+    };
+    let (before, after) = change.target.split_at(i);
+    if after[1..].iter().all(is_added) {
+        return have.len();
+    }
+    before
+        .iter()
+        .rev()
+        .find_map(|k| at(k).map(|p| p + 1))
+        .or_else(|| after[1..].iter().find_map(at))
+        .unwrap_or(have.len())
 }
 
 /// `have` with our elements (those `target` names) in our order, the others
@@ -805,7 +900,8 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(list, ["a", "d", "c"]);
+        // "c" replaced "b" at its index: an edit keeps its place
+        assert_eq!(list, ["a", "c", "d"]);
     }
 
     #[test]

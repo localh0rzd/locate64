@@ -1,8 +1,9 @@
 use crate::common;
+use locate64_core::search_window::Language;
 use locate64_core::settings_window::{
     CloseAnswer, ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, ExcludePreset,
     FieldId, MessageArg, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure, Theme,
 };
 use locate64_core::{Config, ConfigError, TokenStorage};
 
@@ -1900,6 +1901,28 @@ fn retry_of_a_failed_undo(
     before: impl FnOnce(&mut SettingsWindow),
     undo: impl FnOnce(&mut SettingsWindow),
 ) -> (Vec<Cmd>, String) {
+    retry_of_a_failed_undo_meanwhile(w, before, undo, Meanwhile::default())
+}
+
+/// What else happens in [`retry_of_a_failed_undo_meanwhile`].
+#[derive(Default)]
+struct Meanwhile {
+    /// None of the writes lands: the older ones are all refused, and the one
+    /// that fails is planned on a later edit of the file that holds their
+    /// changes, not on the older one.
+    nothing_lands: bool,
+    /// What the file is by the time the host answers the older writes.
+    outside: Option<fn(&str) -> String>,
+    /// Between the failed write and the next save.
+    after_failure: Option<fn(&mut SettingsWindow)>,
+}
+
+fn retry_of_a_failed_undo_meanwhile(
+    w: &mut SettingsWindow,
+    before: impl FnOnce(&mut SettingsWindow),
+    undo: impl FnOnce(&mut SettingsWindow),
+    meanwhile: Meanwhile,
+) -> (Vec<Cmd>, String) {
     let file = format!("outside = 1\n{}", pdoc());
     let reload = |w: &mut SettingsWindow| {
         w.send(Ev::ConfigReloaded { text: file.clone() });
@@ -1919,13 +1942,30 @@ fn retry_of_a_failed_undo(
     }
     undo(w);
     ids.push(write_id(&w.drain_commands()));
-    ids.push(write_id(&reload(w)));
+    let landed = if meanwhile.nothing_lands {
+        let edited = format!("newer = 2\n{landed}");
+        w.send(Ev::ConfigReloaded {
+            text: edited.clone(),
+        });
+        ids.push(write_id(&w.drain_commands()));
+        edited
+    } else {
+        ids.push(write_id(&reload(w)));
+        landed
+    };
     let last = ids.pop().unwrap();
     w.send(Ev::ConfigWriteRefused {
         id: first,
         current: file.clone(),
     });
-    w.send(Ev::ConfigWritten { id: second });
+    let landed = meanwhile
+        .outside
+        .map_or(landed.clone(), |edit| edit(&landed));
+    if meanwhile.nothing_lands {
+        ids.insert(0, second);
+    } else {
+        w.send(Ev::ConfigWritten { id: second });
+    }
     for id in ids {
         w.send(Ev::ConfigWriteRefused {
             id,
@@ -1933,6 +1973,9 @@ fn retry_of_a_failed_undo(
         });
     }
     w.send(Ev::ConfigWriteFailed { id: last });
+    if let Some(then) = meanwhile.after_failure {
+        then(w);
+    }
     w.drain_commands();
     w.send(Ev::GlobalExcludeAdded {
         pattern: "**/next".into(),
@@ -2121,4 +2164,86 @@ fn an_order_set_outside_stays_after_a_failed_add_is_taken_back() {
         };
         assert_eq!(patterns(&text), ["**/b", "**/a"], "late: {reported_late}");
     }
+}
+
+/// Makes `edit` on [a, b, c], then the watcher reports [c, b, a] before the
+/// write is answered. Returns the patterns of the write planned again.
+fn patterns_reordered_outside(edit: impl FnOnce(&mut SettingsWindow)) -> Vec<String> {
+    let mut w = window("exclude = [\"**/a\", \"**/b\", \"**/c\"]\n");
+    edit(&mut w);
+    w.drain_commands();
+    w.send(Ev::ConfigReloaded {
+        text: "exclude = [\"**/c\", \"**/b\", \"**/a\"]\n".into(),
+    });
+    patterns(&config_text(&w.drain_commands()))
+}
+
+#[test]
+fn an_added_pattern_on_its_way_keeps_an_order_set_outside() {
+    assert_eq!(
+        patterns_reordered_outside(|w| add_global(w, "**/d")),
+        ["**/c", "**/b", "**/a", "**/d"]
+    );
+}
+
+#[test]
+fn a_removed_pattern_on_its_way_keeps_an_order_set_outside() {
+    assert_eq!(
+        patterns_reordered_outside(|w| remove_global(w, "**/b")),
+        ["**/c", "**/a"]
+    );
+}
+
+#[test]
+fn a_removal_still_owed_is_kept_while_the_file_cannot_be_read() {
+    let mut w = window(DOC);
+    let (cmds, file) = retry_of_a_failed_undo_meanwhile(
+        &mut w,
+        |w| add_global(w, "**/gx"),
+        |w| remove_global(w, "**/gx"),
+        Meanwhile {
+            after_failure: Some(|w| {
+                w.send(Ev::ConfigReloaded {
+                    text: "[not toml\n".into(),
+                });
+                add_global(w, "**/unreadable");
+            }),
+            ..Meanwhile::default()
+        },
+    );
+    assert!(file.contains("**/gx"));
+    let text = config_text(&cmds);
+    assert!(!text.contains("**/gx"), "{text}");
+}
+
+#[test]
+fn a_value_set_outside_is_not_overwritten_by_an_older_write_of_ours() {
+    let mut w = window(DOC);
+    let (cmds, file) = retry_of_a_failed_undo_meanwhile(
+        &mut w,
+        |w| w.send(Ev::ThemeChosen(Theme::Dark)),
+        |w| add_global(w, "**/x"),
+        Meanwhile {
+            nothing_lands: true,
+            outside: Some(|landed| landed.replace("theme = \"dark\"", "theme = \"light\"")),
+            ..Meanwhile::default()
+        },
+    );
+    assert!(file.contains("theme = \"light\""), "{file}");
+    let text = config_text(&cmds);
+    assert!(text.contains("theme = \"light\""), "{text}");
+}
+
+#[test]
+fn a_removed_last_key_of_a_table_leaves_no_empty_header() {
+    let mut w = window(DOC);
+    let (cmds, file) = retry_of_a_failed_undo(
+        &mut w,
+        |w| w.send(Ev::LanguageChosen(Some(Language::De))),
+        |w| w.send(Ev::LanguageChosen(None)),
+    );
+    assert!(file.contains("language"), "{file}");
+    let text = config_text(&cmds);
+    assert!(!text.contains("language"), "{text}");
+    assert!(!text.contains("[appearance]"), "{text}");
 }
