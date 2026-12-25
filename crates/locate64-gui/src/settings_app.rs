@@ -66,8 +66,8 @@ use locate64_gui::settings_schedule::{
     fields as schedule_fields, request as schedule_request,
 };
 use locate64_gui::settings_sync_rows::{
-    DeletionPrompt, SyncAct, SyncKind, SyncLine, SyncRef, deletion_prompt, event as sync_event,
-    lines as sync_lines_of,
+    RemovalPrompt, SyncAct, SyncKind, SyncLine, SyncRef, event as sync_event,
+    lines as sync_lines_of, removal_prompt,
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
 use locate64_gui::settings_web_links_rows::{
@@ -187,7 +187,7 @@ struct Open {
     /// What each line of the Servers' sync options stands for.
     sync_shown: Vec<(SyncRef, SyncLine)>,
     /// The deletion offer the prompt shows.
-    sync_prompt: Option<DeletionPrompt>,
+    sync_prompt: Option<RemovalPrompt>,
     web_link_lines: Rc<VecModel<WebLinkLineData>>,
     remap_lines: Rc<VecModel<RemapLineData>>,
     /// What each line of the Web links section stands for.
@@ -1615,7 +1615,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .collect(),
     );
     open.sync_shown = sync_shown;
-    open.sync_prompt = deletion_prompt(view);
+    open.sync_prompt = removal_prompt(view);
     open.ui.set_web_links_note(web_links_note(view).into());
     let web_link_shown = if page::shows(view, Sec::WebLinks) {
         web_link_lines_of(view)
@@ -1890,8 +1890,8 @@ fn access_line_data(l: &AccessLine) -> AccessLineData {
 }
 
 /// The user answered the deletion offer the prompt shows.
-fn sync_answer(delete: bool) {
-    let event = OPEN.with(|o| Some(o.borrow().as_ref()?.sync_prompt.as_ref()?.answer(delete)));
+fn sync_answer(answer: Answer) {
+    let event = OPEN.with(|o| Some(o.borrow().as_ref()?.sync_prompt.as_ref()?.answer(answer)));
     dispatch(event);
 }
 
@@ -3030,7 +3030,7 @@ fn prompt_answer(answer: Answer) {
             dispatch(event);
         }
         Outcome::RootRemoval { remove: false } => keep(&mut |open| open.pending_root = None),
-        Outcome::SyncDeletion { delete } => sync_answer(delete),
+        Outcome::SyncRemoval(answer) => sync_answer(answer),
         Outcome::Admin(i, act) => admin_act(i as i32, act),
         Outcome::Access(i, act) => access_act(i as i32, act),
         Outcome::User(i, act) => user_act(i as i32, act),
@@ -3171,6 +3171,125 @@ mod tests {
             );
             heard.get()
         });
+    }
+
+    const KEPT: &str = "[servers.\"http://127.0.0.1:1\"]\nusername = \"alice\"\ntoken_id = 7\ntoken_storage = \"file\"\n\n[servers.\"http://127.0.0.1:1\".synced.docs]\n";
+
+    fn press(window: &slint::Window, key: slint::platform::Key) {
+        let text = slint::SharedString::from(key);
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    fn question() -> Option<PromptKey> {
+        OPEN.with(|o| {
+            let o = o.borrow();
+            let prompt = o.as_ref()?.prompt_shown.as_ref()?;
+            Some(prompt.key.clone())
+        })
+    }
+
+    fn click(ui: &SettingsWindow, position: LogicalPosition) {
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+    }
+
+    /// Unticks "Keep a Synced index" by clicking up its column until the question is there;
+    /// returns the question's dialog and where the box is.
+    fn untick_keep(ui: &SettingsWindow) -> (ChoicePromptDialog, LogicalPosition) {
+        dispatch(Some(Ev::SettingsOpened {
+            category: Some(SettingsCategory::Account),
+        }));
+        let mut at = LogicalPosition::new(300.0, HEIGHT - 80.0);
+        loop {
+            click(ui, at);
+            if question().is_some() || at.y < 0.0 {
+                break;
+            }
+            at.y -= 6.0;
+        }
+        assert_eq!(question(), Some(PromptKey::SyncRemoval));
+        let dialog = OPEN.with(|o| o.borrow().as_ref().unwrap().choice_dialog.clone_strong());
+        (dialog, at)
+    }
+
+    #[test]
+    fn esc_after_unticking_keep_leaves_the_synced_index_kept() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (ui, path) = settings(dir.path(), KEPT);
+        let (dialog, at) = untick_keep(&ui);
+        press(dialog.window(), slint::platform::Key::Escape);
+        assert_eq!(question(), None);
+        finish_queued_work(Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), KEPT);
+        // the box is ticked again: one more click unticks it, which asks (ticking does not)
+        click(&ui, at);
+        assert_eq!(question(), Some(PromptKey::SyncRemoval));
+    }
+
+    #[test]
+    fn confirming_after_unticking_keep_writes_it() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (ui, path) = settings(dir.path(), KEPT);
+        untick_keep(&ui).0.invoke_confirmed();
+        assert_eq!(question(), None);
+        finish_queued_work(Duration::from_secs(10));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("synced"), "{text}");
+    }
+
+    /// Esc, with the keyboard on each stop of Tab in turn, is Cancel and nothing else.
+    #[test]
+    fn esc_cancels_every_question_wherever_the_keyboard_is() {
+        use slint::platform::Key::{Escape, Tab};
+        let _one = serial();
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let form = PromptData {
+            field1_label: "Name".into(),
+            field2_label: "Password".into(),
+            ..Default::default()
+        };
+        for tabs in 0..6 {
+            for data in [PromptData::default(), form.clone()] {
+                let heard = Rc::new(RefCell::new(Vec::new()));
+                let hears = |answer: &'static str| {
+                    let heard = heard.clone();
+                    move || heard.borrow_mut().push(answer)
+                };
+                let esc = |window: &slint::Window| {
+                    window.set_size(LogicalSize::new(500.0, 300.0));
+                    (0..tabs).for_each(|_| press(window, Tab));
+                    press(window, Escape);
+                };
+                let plain = PromptDialog::new().unwrap();
+                plain.set_data(data.clone());
+                plain.on_confirmed(hears("confirm"));
+                plain.on_cancel(hears("cancel"));
+                plain.show().unwrap();
+                esc(plain.window());
+                let choice = ChoicePromptDialog::new().unwrap();
+                choice.set_data(data);
+                choice.on_confirmed(hears("confirm"));
+                choice.on_alternated(hears("alternative"));
+                choice.on_cancel(hears("cancel"));
+                choice.show().unwrap();
+                esc(choice.window());
+                let ask = crate::ConfirmWindow::new().unwrap();
+                ask.on_confirmed(hears("confirm"));
+                ask.on_cancelled(hears("cancel"));
+                ask.show().unwrap();
+                esc(ask.window());
+                assert_eq!(*heard.borrow(), ["cancel"; 3], "after {tabs} Tabs");
+            }
+        }
     }
 
     #[test]

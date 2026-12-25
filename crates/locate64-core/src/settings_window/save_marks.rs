@@ -421,6 +421,7 @@ fn commits_change(event: &Ev) -> bool {
             | Ev::RemapRuleDraftConfirmed
             | Ev::RemapImportConfirmed { .. }
             | Ev::SyncOptionToggled { .. }
+            | Ev::SyncIndexRemovalConfirmed { .. }
     )
 }
 
@@ -606,6 +607,13 @@ impl SettingsWindow {
                 server: server.clone(),
                 database: database.clone(),
                 option: *option,
+            }),
+            Ev::SyncIndexRemovalConfirmed {
+                server, database, ..
+            } => Some(SavedKey::SyncOption {
+                server: server.clone(),
+                database: database.clone(),
+                option: SyncOption::Keep,
             }),
             _ => None,
         };

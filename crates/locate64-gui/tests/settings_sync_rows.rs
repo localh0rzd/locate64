@@ -5,8 +5,9 @@ use locate64_core::settings_window::{
     Platform, ServerListFailure, SettingsWindow, SettingsWindowCommand as Cmd,
     SettingsWindowEvent as Ev, SyncDatabaseInfo, SyncOption,
 };
+use locate64_gui::settings_prompt::Answer;
 use locate64_gui::settings_sync_rows::{
-    SyncAct, SyncKind, SyncLine, SyncRef, deletion_prompt, event, lines,
+    SyncAct, SyncKind, SyncLine, SyncRef, event, lines, removal_prompt,
 };
 
 const SRV: &str = "http://srv.test";
@@ -138,27 +139,31 @@ fn a_guest_server_is_not_listed_or_asked() {
 }
 
 #[test]
-fn turning_keep_off_asks_before_deleting() {
+fn turning_keep_off_asks_first() {
     let mut w = listed();
-    assert_eq!(deletion_prompt(&w.view()), None);
+    assert_eq!(removal_prompt(&w.view()), None);
     let (docs_ref, _) = database(&w, "docs");
     w.send(event(&docs_ref, SyncAct::Keep(false)).unwrap());
-    let prompt = deletion_prompt(&w.view()).unwrap();
+    let prompt = removal_prompt(&w.view()).unwrap();
     assert!(
         prompt.text.contains("docs") && prompt.text.contains(SRV),
         "{prompt:?}"
     );
-    // the answers name the offer
+    assert!(database(&w, "docs").1.keep, "kept until the answer");
+    // the answers name the Synced index
+    for (answer, delete_index) in [(Answer::Action, false), (Answer::Alt, true)] {
+        assert_eq!(
+            prompt.answer(answer),
+            Ev::SyncIndexRemovalConfirmed {
+                server: SRV.into(),
+                database: "docs".into(),
+                delete_index,
+            }
+        );
+    }
     assert_eq!(
-        prompt.answer(true),
-        Ev::SyncIndexDeletionConfirmed {
-            server: SRV.into(),
-            database: "docs".into()
-        }
-    );
-    assert_eq!(
-        prompt.answer(false),
-        Ev::SyncIndexDeletionDeclined {
+        prompt.answer(Answer::Cancel),
+        Ev::SyncIndexRemovalCancelled {
             server: SRV.into(),
             database: "docs".into()
         }

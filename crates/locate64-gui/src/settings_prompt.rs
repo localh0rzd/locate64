@@ -18,7 +18,7 @@ use crate::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminRow};
 use crate::settings_certificates::certificate_prompt;
 use crate::settings_credentials_rows::{CredAct, CredKind, CredLine, CredRef, CredRow};
 use crate::settings_prefs_rows::{CLEAR_HISTORY_PROMPT, clear_confirmed_event};
-use crate::settings_sync_rows::DeletionPrompt;
+use crate::settings_sync_rows::RemovalPrompt;
 use crate::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UserRow};
 use locate64_core::settings_window::{
     CloseAnswer, SettingsWindowEvent as Ev, ViewState, WebLinkRemovalView, WebLinkScope,
@@ -43,8 +43,8 @@ pub enum PromptKey {
     StopUpdate,
     /// Removing a local Root (its path).
     RootRemoval,
-    /// Deleting a Synced index.
-    SyncDeletion,
+    /// Not keeping a Synced index any more.
+    SyncRemoval,
     /// Removing a Web link (its Server and list).
     WebLinkRemoval(String, WebLinkScope),
     /// Clearing the History.
@@ -115,7 +115,7 @@ pub struct Sources<'a> {
     pub stop: Option<&'a str>,
     /// A local Root whose removal is asked about: its Scan path.
     pub root: Option<&'a str>,
-    pub sync: Option<&'a DeletionPrompt>,
+    pub sync: Option<&'a RemovalPrompt>,
     pub admin: &'a [(AdminRef, AdminLine)],
     pub access: &'a [(AccessRef, AccessLine)],
     pub users: &'a [(UserRef, UserLine)],
@@ -250,12 +250,15 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         ));
     }
     if let Some(p) = src.sync {
-        return Some(destroy(
-            PromptKey::SyncDeletion,
-            "Delete Synced index",
-            p.text.clone(),
-            "Delete Synced Index",
-        ));
+        return Some(Prompt {
+            alt: Some("Stop Keeping and Delete It".into()),
+            ..destroy(
+                PromptKey::SyncRemoval,
+                "Stop Keeping a Synced Index",
+                p.text.clone(),
+                "Stop Keeping",
+            )
+        });
     }
     for server in view.web_links.iter().flat_map(|w| &w.servers) {
         for scope in [WebLinkScope::Admin, WebLinkScope::Own] {
@@ -399,8 +402,8 @@ pub enum Outcome {
     StopUpdate { stop: bool },
     /// Remove the local Root asked about (or keep it).
     RootRemoval { remove: bool },
-    /// Delete the Synced index offered (or keep it).
-    SyncDeletion { delete: bool },
+    /// Stop keeping the Synced index asked about, delete it too, or keep it.
+    SyncRemoval(Answer),
     /// A control of an admin line.
     Admin(usize, Act),
     /// A control of an access line.
@@ -444,7 +447,7 @@ pub fn outcome(key: &PromptKey, answer: Answer) -> Outcome {
         }),
         PromptKey::StopUpdate => Outcome::StopUpdate { stop: act },
         PromptKey::RootRemoval => Outcome::RootRemoval { remove: act },
-        PromptKey::SyncDeletion => Outcome::SyncDeletion { delete: act },
+        PromptKey::SyncRemoval => Outcome::SyncRemoval(answer),
         PromptKey::WebLinkRemoval(server, scope) => {
             let (server, scope) = (server.clone(), *scope);
             Outcome::Event(if act {

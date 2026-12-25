@@ -2,10 +2,11 @@
 //! for every signed-in Server): the Databases with their Export size and the
 //! toggles "keep a Synced index", "include Folded names" and "sync
 //! automatically". The window decides nothing: which Databases are listed,
-//! which toggles are shown or enabled, and the deletion offer come from the
+//! which toggles are shown or enabled, and the question when "keep" is turned off come from the
 //! model's view; a control becomes a model event.
 
 use crate::format::message_text;
+use crate::settings_prompt::Answer;
 use locate64_core::settings_window::{SettingsWindowEvent as Ev, SyncOption, ViewState};
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
@@ -140,9 +141,9 @@ pub fn event(target: &SyncRef, act: SyncAct) -> Option<Ev> {
     }
 }
 
-/// The oldest deletion offer, which the window asks about.
+/// The oldest question whether to stop keeping a Synced index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeletionPrompt {
+pub struct RemovalPrompt {
     /// The Server's base URL.
     pub server: String,
     /// The Database's name.
@@ -151,26 +152,30 @@ pub struct DeletionPrompt {
     pub text: String,
 }
 
-impl DeletionPrompt {
+impl RemovalPrompt {
     /// The model event of the answer.
-    pub fn answer(&self, delete: bool) -> Ev {
+    pub fn answer(&self, answer: Answer) -> Ev {
         let (server, database) = (self.server.clone(), self.database.clone());
-        if delete {
-            Ev::SyncIndexDeletionConfirmed { server, database }
+        if answer == Answer::Cancel {
+            Ev::SyncIndexRemovalCancelled { server, database }
         } else {
-            Ev::SyncIndexDeletionDeclined { server, database }
+            Ev::SyncIndexRemovalConfirmed {
+                server,
+                database,
+                delete_index: answer == Answer::Alt,
+            }
         }
     }
 }
 
-/// What the oldest deletion offer says; `None` while there is none.
-pub fn deletion_prompt(view: &ViewState) -> Option<DeletionPrompt> {
-    let d = view.pending_sync_index_deletions.first()?;
-    Some(DeletionPrompt {
+/// What the oldest such question says; `None` while there is none.
+pub fn removal_prompt(view: &ViewState) -> Option<RemovalPrompt> {
+    let d = view.pending_sync_index_removals.first()?;
+    Some(RemovalPrompt {
         server: d.server.clone(),
         database: d.database.clone(),
         text: format!(
-            "Also delete the Synced index of {} from {} on this computer?",
+            "Stop keeping a Synced index of {} from {} on this computer?",
             d.database, d.server
         ),
     })

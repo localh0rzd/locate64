@@ -2453,7 +2453,8 @@ export component SettingsWindow inherits Window {
                             SyncedCheck {
                                 text: "Keep a Synced index";
                                 value: line.keep;
-                                toggled => { root.sync-press(i, SyncAct.keep, self.checked); }
+                                // unticking only asks: the box stays ticked until the answer
+                                toggled => { root.sync-press(i, SyncAct.keep, self.checked); self.checked = self.value; }
                             }
                             if line.show-folded : SyncedCheck {
                                 text: "Include Folded names";

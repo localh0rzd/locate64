@@ -67,10 +67,22 @@ fn names(w: &SettingsWindow) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The answer "stop keeping it and delete it".
 fn confirm(w: &mut SettingsWindow, database: &str) {
-    w.send(Ev::SyncIndexDeletionConfirmed {
+    w.send(Ev::SyncIndexRemovalConfirmed {
         server: SRV.into(),
         database: database.into(),
+        delete_index: true,
+    });
+}
+
+/// Unticks "keep" and answers that it is to stop, without deleting.
+fn stop_keeping(w: &mut SettingsWindow, database: &str) {
+    toggle(w, database, SyncOption::Keep, false);
+    w.send(Ev::SyncIndexRemovalConfirmed {
+        server: SRV.into(),
+        database: database.into(),
+        delete_index: false,
     });
 }
 
@@ -117,17 +129,6 @@ fn toggle(w: &mut SettingsWindow, database: &str, option: SyncOption, on: bool) 
         option,
         on,
     });
-}
-
-/// Takes the commands and answers every config write as done, so no write is
-/// in flight when the file is reloaded.
-fn settle(w: &mut SettingsWindow) {
-    for c in w.drain_commands() {
-        if let Cmd::WriteConfig { id, .. } = c {
-            w.send(Ev::ConfigWritten { id });
-        }
-    }
-    w.drain_commands();
 }
 
 fn written(w: &mut SettingsWindow) -> String {
@@ -319,55 +320,65 @@ fn include_folded_names_is_hidden_without_a_folded_name_stream() {
 }
 
 #[test]
-fn turning_keep_off_removes_the_mark_and_offers_to_delete_the_index() {
-    let doc = format!("{DOC}\n[servers.\"http://srv.test\".synced.docs]\nautomatic = true\n");
-    let mut w = listed(&doc, vec![info("docs", None, None, false)]);
+fn turning_keep_off_changes_nothing_until_the_question_is_answered() {
+    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    let text = written(&mut w);
-    assert_eq!(synced(&text), []);
-    assert!(text.starts_with(DOC), "{text}");
-    let offer = w.view().pending_sync_index_deletions.remove(0);
+    assert!(w.drain_commands().is_empty());
+    assert!(db(&w, "docs").keep);
+    let asked = w.view().pending_sync_index_removals.remove(0);
     assert_eq!(
-        (offer.server.as_str(), offer.database.as_str()),
+        (asked.server.as_str(), asked.database.as_str()),
         (SRV, "docs")
     );
 }
 
 #[test]
-fn the_index_is_deleted_only_after_confirmation() {
-    let doc = format!("{DOC}\n[servers.\"http://srv.test\".synced.docs]\n");
+fn confirming_removes_the_mark_and_deletes_nothing_unless_told() {
+    let doc = format!("{DOC}\n[servers.\"http://srv.test\".synced.docs]\nautomatic = true\n");
     let mut w = listed(&doc, vec![info("docs", None, None, false)]);
+    stop_keeping(&mut w, "docs");
+    let text = written(&mut w);
+    assert_eq!(synced(&text), []);
+    assert!(text.starts_with(DOC), "{text}");
+    assert_eq!(w.view().pending_sync_index_removals, []);
+}
+
+#[test]
+fn the_index_is_deleted_after_the_config_is_written() {
+    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
-    assert!(w.drain_commands().is_empty());
     confirm(&mut w, "docs");
+    let commands = w.drain_commands();
+    let [Cmd::WriteConfig { text, .. }, delete] = commands.as_slice() else {
+        panic!("a write and then the deletion, got {commands:?}");
+    };
+    assert_eq!(synced(text), []);
     assert_eq!(
-        w.drain_commands(),
-        vec![Cmd::DeleteSyncedIndex {
+        *delete,
+        Cmd::DeleteSyncedIndex {
             url: SRV.into(),
             username: "alice".into(),
             pin: None,
             database: "docs".into(),
-        }]
+        }
     );
-    assert_eq!(w.view().pending_sync_index_deletions, []);
+    assert_eq!(w.view().pending_sync_index_removals, []);
     // nothing is left to confirm
     confirm(&mut w, "docs");
     assert!(w.drain_commands().is_empty());
 }
 
 #[test]
-fn declining_keeps_the_synced_index() {
-    let doc = format!("{DOC}\n[servers.\"http://srv.test\".synced.docs]\n");
-    let mut w = listed(&doc, vec![info("docs", None, None, false)]);
+fn cancelling_leaves_the_synced_index_kept() {
+    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
-    w.send(Ev::SyncIndexDeletionDeclined {
+    w.send(Ev::SyncIndexRemovalCancelled {
         server: SRV.into(),
         database: "docs".into(),
     });
     assert!(w.drain_commands().is_empty());
-    assert_eq!(w.view().pending_sync_index_deletions, []);
+    assert_eq!(w.view().pending_sync_index_removals, []);
+    assert!(db(&w, "docs").keep);
 }
 
 #[test]
@@ -375,7 +386,7 @@ fn turning_keep_off_when_it_is_off_offers_nothing() {
     let mut w = listed(DOC, vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
     assert!(w.drain_commands().is_empty());
-    assert_eq!(w.view().pending_sync_index_deletions, []);
+    assert_eq!(w.view().pending_sync_index_removals, []);
 }
 
 #[test]
@@ -392,25 +403,24 @@ fn kept_docs() -> String {
 }
 
 #[test]
-fn turning_keep_on_again_drops_the_offer_to_delete_the_index() {
+fn turning_keep_on_again_drops_the_question() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
     toggle(&mut w, "docs", SyncOption::Keep, true);
-    w.drain_commands();
-    assert_eq!(w.view().pending_sync_index_deletions, []);
+    assert_eq!(w.view().pending_sync_index_removals, []);
     confirm(&mut w, "docs");
     assert!(w.drain_commands().is_empty());
+    assert!(db(&w, "docs").keep);
 }
 
 #[test]
-fn a_mark_that_came_back_meanwhile_stops_the_deletion() {
+fn a_mark_removed_from_the_file_meanwhile_drops_the_question() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    settle(&mut w);
-    // the file is edited by hand: the mark is there again
-    w.send(Ev::ConfigReloaded { text: kept_docs() });
+    // the file is edited by hand: the mark is gone already
+    w.send(Ev::ConfigReloaded { text: DOC.into() });
     w.drain_commands();
-    assert!(db(&w, "docs").keep);
+    assert_eq!(w.view().pending_sync_index_removals, []);
     confirm(&mut w, "docs");
     assert!(w.drain_commands().is_empty());
 }
@@ -433,7 +443,7 @@ fn two_offers_wait_side_by_side_and_are_answered_by_name() {
     w.drain_commands();
     let offers: Vec<_> = w
         .view()
-        .pending_sync_index_deletions
+        .pending_sync_index_removals
         .iter()
         .map(|o| o.database.clone())
         .collect();
@@ -441,13 +451,13 @@ fn two_offers_wait_side_by_side_and_are_answered_by_name() {
     confirm(&mut w, "docs");
     assert!(matches!(
         w.drain_commands().as_slice(),
-        [Cmd::DeleteSyncedIndex { database, .. }] if database == "docs"
+        [Cmd::WriteConfig { .. }, Cmd::DeleteSyncedIndex { database, .. }] if database == "docs"
     ));
-    w.send(Ev::SyncIndexDeletionDeclined {
+    w.send(Ev::SyncIndexRemovalCancelled {
         server: SRV.into(),
         database: "more".into(),
     });
-    assert_eq!(w.view().pending_sync_index_deletions, []);
+    assert_eq!(w.view().pending_sync_index_removals, []);
 }
 
 #[test]
@@ -565,7 +575,7 @@ fn entries_written_inline_get_inline_marks_and_stay_intact() {
     assert_eq!(synced(&text), [def("docs", true, false)]);
     toggle(&mut w, "docs", SyncOption::Automatic, true);
     assert_eq!(synced(&written(&mut w)), [def("docs", true, true)]);
-    toggle(&mut w, "docs", SyncOption::Keep, false);
+    stop_keeping(&mut w, "docs");
     let text = written(&mut w);
     assert_eq!(synced(&text), []);
     assert_eq!(Config::parse(&text).unwrap().servers()[0].username, "alice");
@@ -581,7 +591,7 @@ fn inline_synced_tables_are_edited_in_place() {
             info("keep", None, None, false),
         ],
     );
-    toggle(&mut w, "docs", SyncOption::Keep, false);
+    stop_keeping(&mut w, "docs");
     let text = written(&mut w);
     assert_eq!(synced(&text), [def("keep", true, false)]);
 }
@@ -598,7 +608,7 @@ fn removing_a_mark_leaves_its_siblings_unknown_keys_and_comments() {
             info("more", None, None, false),
         ],
     );
-    toggle(&mut w, "docs", SyncOption::Keep, false);
+    stop_keeping(&mut w, "docs");
     let text = written(&mut w);
     assert_eq!(synced(&text), [def("more", true, false)]);
     assert!(text.contains("future = 1 # kept"), "{text}");
@@ -611,7 +621,7 @@ fn removing_a_mark_leaves_its_siblings_unknown_keys_and_comments() {
 fn the_last_mark_removed_is_what_the_cli_leaves_behind() {
     let doc = kept_docs();
     let mut w = listed(&doc, vec![info("docs", None, None, false)]);
-    toggle(&mut w, "docs", SyncOption::Keep, false);
+    stop_keeping(&mut w, "docs");
     let text = written(&mut w);
     assert_eq!(text, Config::without_synced(&doc, SRV, "docs").unwrap());
 }
@@ -639,40 +649,23 @@ fn a_failed_deletion_is_shown_until_the_next_try() {
 }
 
 #[test]
-fn the_mark_may_come_back_under_another_spelling_of_the_url() {
+fn a_server_respelled_in_the_file_meanwhile_drops_the_question() {
     let respelled = kept_docs().replace("http://srv.test", "http://SRV.test/");
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
-    w.send(Ev::AddDatabase);
     w.send(Ev::ConfigReloaded { text: respelled });
-    assert_eq!(w.view().pending_sync_index_deletions, []);
-    confirm(&mut w, "docs");
-    assert!(!w.drain_commands().iter().any(|c| matches!(
-        c,
-        locate64_core::settings_window::SettingsWindowCommand::DeleteSyncedIndex { .. }
-            | locate64_core::settings_window::SettingsWindowCommand::DeleteSyncedIndexes { .. }
-    )));
-}
-
-#[test]
-fn a_mark_that_returns_takes_its_offer_off_the_screen() {
-    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
-    toggle(&mut w, "docs", SyncOption::Keep, false);
-    settle(&mut w);
-    w.send(Ev::ConfigReloaded { text: kept_docs() });
-    assert_eq!(w.view().pending_sync_index_deletions, []);
-}
-
-#[test]
-fn keeping_off_again_after_the_mark_returned_offers_once() {
-    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
-    toggle(&mut w, "docs", SyncOption::Keep, false);
-    settle(&mut w);
-    w.send(Ev::ConfigReloaded { text: kept_docs() });
+    assert_eq!(w.view().pending_sync_index_removals, []);
     w.drain_commands();
+    confirm(&mut w, "docs");
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn turning_keep_off_twice_asks_once() {
+    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    assert_eq!(w.view().pending_sync_index_deletions.len(), 1);
+    toggle(&mut w, "docs", SyncOption::Keep, false);
+    assert_eq!(w.view().pending_sync_index_removals.len(), 1);
 }
 
 #[test]
@@ -741,27 +734,14 @@ fn a_failed_deletion_is_not_shown_once_a_later_deletion_is_confirmed() {
     assert_eq!(w.view().sync[0].deletion_error, None);
 }
 
-fn written_id(w: &mut SettingsWindow) -> u64 {
-    w.drain_commands()
-        .into_iter()
-        .find_map(|c| match c {
-            Cmd::WriteConfig { id, .. } => Some(id),
-            _ => None,
-        })
-        .expect("a write")
-}
-
 #[test]
-fn a_refused_write_keeps_the_offer_to_delete_the_synced_index() {
+fn a_reload_that_still_marks_the_database_keeps_the_question() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    assert_eq!(w.view().pending_sync_index_deletions.len(), 1);
-    let id = written_id(&mut w);
-    w.send(Ev::ConfigWriteRefused {
-        id,
-        current: format!("outside_key = 1\n{}", kept_docs()),
+    w.send(Ev::ConfigReloaded {
+        text: format!("outside_key = 1\n{}", kept_docs()),
     });
-    assert_eq!(w.view().pending_sync_index_deletions.len(), 1);
+    assert_eq!(w.view().pending_sync_index_removals.len(), 1);
 }
 
 #[test]

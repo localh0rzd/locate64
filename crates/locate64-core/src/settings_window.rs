@@ -96,7 +96,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use sync_options::SyncSection;
 pub use sync_options::{
-    SyncDatabaseInfo, SyncDatabaseView, SyncIndexDeletion, SyncOption, SyncServerView,
+    SyncDatabaseInfo, SyncDatabaseView, SyncIndexRemoval, SyncOption, SyncServerView,
 };
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 use web_links::{WebLinkChange, WebLinksSection};
@@ -1707,9 +1707,9 @@ pub enum SettingsWindowEvent {
         /// The Databases the User sees, or why they could not be listed.
         result: Result<Vec<SyncDatabaseInfo>, ServerListFailure>,
     },
-    /// A sync toggle was switched. Writes the config at once. The two options
-    /// only apply to a kept Synced index. Turning "keep" off offers to delete
-    /// the Synced index (`SyncIndexDeletion`).
+    /// A sync toggle was switched. Writes the config at once, except that
+    /// turning "keep" off changes nothing yet: it asks (`SyncIndexRemoval`).
+    /// The two options only apply to a kept Synced index.
     SyncOptionToggled {
         /// The Server's base URL.
         server: String,
@@ -1720,13 +1720,15 @@ pub enum SettingsWindowEvent {
         /// Its new state.
         on: bool,
     },
-    /// The user confirmed deleting a Synced index offered for deletion.
-    /// Emits `DeleteSyncedIndex`, unless the Database is marked again by now.
-    SyncIndexDeletionConfirmed {
-        /// The Server's base URL, as in the offer.
+    /// The user confirmed that a Synced index is not to be kept: the config is
+    /// written and, with `delete_index`, `DeleteSyncedIndex` follows.
+    SyncIndexRemovalConfirmed {
+        /// The Server's base URL, as in the question.
         server: String,
-        /// The Database's name, as in the offer.
+        /// The Database's name, as in the question.
         database: String,
+        /// Whether to also delete what was synced to this computer.
+        delete_index: bool,
     },
     /// The host's answer to `DeleteSyncedIndex` when the deletion failed (it
     /// sends nothing when it worked). The Server's section says so.
@@ -1736,11 +1738,11 @@ pub enum SettingsWindowEvent {
         /// The Database's name, as in the command.
         database: String,
     },
-    /// The user kept the Synced index that was offered for deletion.
-    SyncIndexDeletionDeclined {
-        /// The Server's base URL, as in the offer.
+    /// The user backed out: the Synced index stays kept.
+    SyncIndexRemovalCancelled {
+        /// The Server's base URL, as in the question.
         server: String,
-        /// The Database's name, as in the offer.
+        /// The Database's name, as in the question.
         database: String,
     },
     /// Connect: the model asks the Server what it offers
@@ -2644,8 +2646,9 @@ pub struct ViewState {
     pub web_links: Option<WebLinksView>,
     /// Per-Database sync options of each signed-in Server, in URL order.
     pub sync: Vec<SyncServerView>,
-    /// The Synced indexes whose deletion awaits the user's choice, oldest first.
-    pub pending_sync_index_deletions: Vec<SyncIndexDeletion>,
+    /// The Synced indexes whose "keep" was turned off and that await the
+    /// user's answer, oldest first. They are kept until then.
+    pub pending_sync_index_removals: Vec<SyncIndexRemoval>,
     /// The `locate64://` handler registration; `None` where the host cannot.
     pub protocol: Option<ProtocolView>,
     /// Theme and language.
@@ -4655,28 +4658,31 @@ impl SettingsWindow {
                 option,
                 on,
             } => self.sync_option_toggled(&server, &database, option, on),
-            SettingsWindowEvent::SyncIndexDeletionConfirmed { server, database } => {
-                // the mark may have come back (the user kept it again, or the
-                // file was edited): then the Synced index is wanted
-                if let Some(d) = self.sync.take_deletion(&server, &database) {
-                    if self.is_marked_for(&d.url, &d.username, &d.database) {
-                        self.sync.deletion_failed(&server, &database);
-                        return;
+            SettingsWindowEvent::SyncIndexRemovalConfirmed {
+                server,
+                database,
+                delete_index,
+            } => {
+                if let Some(d) = self.sync.take_removal(&server, &database) {
+                    remove_synced(&mut self.applied, &server, &database);
+                    // the write goes first: the host deletes nothing the file marks
+                    self.write_applied();
+                    if delete_index {
+                        self.commands
+                            .push(SettingsWindowCommand::DeleteSyncedIndex {
+                                url: d.url,
+                                username: d.username,
+                                pin: d.pin,
+                                database: d.database,
+                            });
                     }
-                    self.commands
-                        .push(SettingsWindowCommand::DeleteSyncedIndex {
-                            url: d.url,
-                            username: d.username,
-                            pin: d.pin,
-                            database: d.database,
-                        });
                 }
             }
             SettingsWindowEvent::SyncIndexDeletionFailed { server, database } => {
                 self.sync.deletion_failed(&server, &database)
             }
-            SettingsWindowEvent::SyncIndexDeletionDeclined { server, database } => {
-                self.sync.take_deletion(&server, &database);
+            SettingsWindowEvent::SyncIndexRemovalCancelled { server, database } => {
+                self.sync.take_removal(&server, &database);
             }
             SettingsWindowEvent::ServerInfoRequested { url } => self.look_up_server_info(&url),
             SettingsWindowEvent::AddServerOpened { url } => self.open_add_server(url),
@@ -7443,11 +7449,15 @@ impl SettingsWindow {
         match (option, marked) {
             (SyncOption::Keep, None) if on => {
                 sync_options::write_mark(&mut self.applied, url, database);
-                self.sync.withdraw_offer(url, database);
+                self.sync.withdraw_removal(url, database);
             }
-            (SyncOption::Keep, Some(_)) if !on => {
-                remove_synced(&mut self.applied, url, database);
-                self.sync.offer_deletion(&server, database);
+            (SyncOption::Keep, Some(_)) => {
+                if on {
+                    self.sync.withdraw_removal(url, database);
+                } else {
+                    self.sync.ask_removal(&server, database);
+                }
+                return;
             }
             (SyncOption::FoldedNames, Some(m)) if m.folded_names != on => {
                 sync_options::write_option(&mut self.applied, url, database, option, on)
@@ -7458,11 +7468,6 @@ impl SettingsWindow {
             _ => return,
         }
         self.write_applied();
-    }
-
-    /// Whether the config marks `database` of the Server for `username`.
-    fn is_marked_for(&self, url: &str, username: &str, database: &str) -> bool {
-        sync_options::is_marked(&self.server_defs, url, username, database)
     }
 
     /// Asks the Server for its Databases, unless it is not signed in to (a
@@ -7864,7 +7869,7 @@ impl SettingsWindow {
             remap: self.remap_view(),
             web_links: self.web_links_view(),
             sync: self.sync_view(),
-            pending_sync_index_deletions: self.sync.pending_deletions(),
+            pending_sync_index_removals: self.sync.pending_removals(),
             protocol: self.protocol.view(),
             own_tokens: (self.web && !self.viewer.is_guest()).then(|| self.own_tokens.view()),
             own_rules: (self.web && self.own_rules.requested())

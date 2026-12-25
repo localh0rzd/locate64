@@ -4,9 +4,7 @@
 
 use super::remap::ServerListFailure;
 use crate::message::{Message, MessageArg};
-use crate::{
-    Fingerprint, ServerDef, SyncedDatabaseDef, normal_url, size_text, valid_database_name,
-};
+use crate::{Fingerprint, ServerDef, SyncedDatabaseDef, size_text, valid_database_name};
 use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
@@ -73,10 +71,11 @@ pub struct SyncServerView {
     pub databases: Vec<SyncDatabaseView>,
 }
 
-/// A Synced index whose deletion is offered after "keep" was turned off.
+/// A Synced index whose "keep" was turned off and awaits the user's answer;
+/// until then it is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
-pub struct SyncIndexDeletion {
+pub struct SyncIndexRemoval {
     /// The Server's base URL.
     pub server: String,
     /// The Database's name.
@@ -95,18 +94,17 @@ struct Listing {
     databases: Vec<SyncDatabaseInfo>,
 }
 
-/// The section's state: what each Server listed, the offered deletions.
+/// The section's state: what each Server listed, the removals asked about.
 #[derive(Default)]
 pub(super) struct SyncSection {
     listings: BTreeMap<String, Listing>,
     last_request: u64,
-    offers: Vec<Offered>,
+    asked: Vec<Asked>,
 }
 
-/// A deletion on offer, with whose Synced index it is (the Server may be
-/// removed before the answer).
-struct Offered {
-    view: SyncIndexDeletion,
+/// A removal asked about, with whose Synced index it is.
+struct Asked {
+    view: SyncIndexRemoval,
     username: String,
     pin: Option<Fingerprint>,
 }
@@ -120,8 +118,8 @@ pub(super) struct Deletion {
 }
 
 impl SyncSection {
-    pub(super) fn pending_deletions(&self) -> Vec<SyncIndexDeletion> {
-        self.offers.iter().map(|o| o.view.clone()).collect()
+    pub(super) fn pending_removals(&self) -> Vec<SyncIndexRemoval> {
+        self.asked.iter().map(|o| o.view.clone()).collect()
     }
 
     /// The listing is being fetched again; what was listed stays until the
@@ -145,10 +143,10 @@ impl SyncSection {
 
     /// Forgets the listings of Servers that are gone, signed out, or signed in
     /// as another User now (an answer still on its way finds nothing), and the
-    /// offers whose Synced index is kept again.
+    /// questions about a Synced index that is not kept anymore.
     pub(super) fn retain(&mut self, servers: &[ServerDef]) {
-        self.offers
-            .retain(|o| !is_marked(servers, &o.view.server, &o.username, &o.view.database));
+        self.asked
+            .retain(|o| is_marked(servers, &o.view.server, &o.username, &o.view.database));
         self.listings.retain(|url, l| {
             servers
                 .iter()
@@ -185,11 +183,10 @@ impl SyncSection {
         }
     }
 
-    /// The Synced index of `database` is kept again: there is nothing to offer
-    /// deleting.
-    pub(super) fn withdraw_offer(&mut self, url: &str, database: &str) {
+    /// The Synced index of `database` is to be kept: there is nothing to ask.
+    pub(super) fn withdraw_removal(&mut self, url: &str, database: &str) {
         self.clear_deletion_error(url);
-        self.offers
+        self.asked
             .retain(|o| !(o.view.server == url && o.view.database == database));
     }
 
@@ -229,9 +226,11 @@ impl SyncSection {
                 .is_some_and(|l| l.databases.iter().any(|d| d.name == database))
     }
 
-    pub(super) fn offer_deletion(&mut self, server: &ServerDef, database: &str) {
-        self.offers.push(Offered {
-            view: SyncIndexDeletion {
+    /// Asks whether to stop keeping the Synced index of `database` (once).
+    pub(super) fn ask_removal(&mut self, server: &ServerDef, database: &str) {
+        self.withdraw_removal(&server.url, database);
+        self.asked.push(Asked {
+            view: SyncIndexRemoval {
                 server: server.url.clone(),
                 database: database.to_string(),
             },
@@ -240,12 +239,13 @@ impl SyncSection {
         });
     }
 
-    pub(super) fn take_deletion(&mut self, url: &str, database: &str) -> Option<Deletion> {
+    /// The question about `database` is answered.
+    pub(super) fn take_removal(&mut self, url: &str, database: &str) -> Option<Deletion> {
         let at = self
-            .offers
+            .asked
             .iter()
             .position(|o| o.view.server == url && o.view.database == database)?;
-        let o = self.offers.remove(at);
+        let o = self.asked.remove(at);
         self.clear_deletion_error(url);
         Some(Deletion {
             url: o.view.server,
@@ -292,13 +292,10 @@ impl SyncSection {
 }
 
 /// Whether the config of `servers` marks `database` of the Server at `url`
-/// for `username` (any spelling of the URL).
-pub(super) fn is_marked(servers: &[ServerDef], url: &str, username: &str, database: &str) -> bool {
-    let url = normal_url(url);
+/// for `username`.
+fn is_marked(servers: &[ServerDef], url: &str, username: &str, database: &str) -> bool {
     servers.iter().any(|s| {
-        normal_url(&s.url) == url
-            && s.username == username
-            && s.synced.iter().any(|m| m.database == database)
+        s.url == url && s.username == username && s.synced.iter().any(|m| m.database == database)
     })
 }
 

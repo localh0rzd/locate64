@@ -676,13 +676,19 @@ fn synced() -> SettingsWindow {
 #[test]
 fn only_the_check_box_that_was_clicked_is_marked() {
     let mut w = synced();
+    w.send(Ev::SyncOptionToggled {
+        server: SRV.into(),
+        database: "m".into(),
+        option: SyncOption::Keep,
+        on: false,
+    });
+    assert_eq!(w.view().marks.len(), 0, "only asked so far");
     save(
         &mut w,
-        Ev::SyncOptionToggled {
+        Ev::SyncIndexRemovalConfirmed {
             server: SRV.into(),
             database: "m".into(),
-            option: SyncOption::Keep,
-            on: false,
+            delete_index: false,
         },
     );
     let keep = SavedKey::SyncOption {

@@ -13,7 +13,7 @@ use locate64_gui::settings_credentials_rows::{CredAct, CredRef, CredRow, Credent
 use locate64_gui::settings_prompt::{
     Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
 };
-use locate64_gui::settings_sync_rows::DeletionPrompt;
+use locate64_gui::settings_sync_rows::RemovalPrompt;
 use locate64_gui::settings_users_rows::{UserAct, UserRef, UserRow, UsersUi};
 
 const SRV: &str = "http://srv.test";
@@ -302,21 +302,23 @@ fn removing_a_root_names_the_path_or_leaves_it_out_when_there_is_none() {
 }
 
 #[test]
-fn a_synced_index_deletion_offer_asks_with_its_own_text() {
+fn turning_keep_off_asks_with_its_own_text_and_a_way_to_delete_too() {
     let w = window();
     let view = w.view();
-    let offer = DeletionPrompt {
+    let offer = RemovalPrompt {
         server: SRV.into(),
         database: "media".into(),
-        text: "Also delete the Synced index of media?".into(),
+        text: "Stop keeping a Synced index of media?".into(),
     };
     let p = pick(&Sources {
         sync: Some(&offer),
         ..bare(&view)
     })
     .unwrap();
-    assert_eq!(p.key, PromptKey::SyncDeletion);
-    assert_eq!(p.action, "Delete Synced Index");
+    assert_eq!(p.key, PromptKey::SyncRemoval);
+    assert_eq!(p.action, "Stop Keeping");
+    assert_eq!(p.alt.as_deref(), Some("Stop Keeping and Delete It"));
+    assert_eq!(p.cancel, "Cancel");
     assert_eq!(p.text, offer.text);
 }
 
@@ -516,14 +518,12 @@ fn every_key_maps_its_answers_to_the_old_event_or_row_action() {
         outcome(&K::RootRemoval, Answer::Cancel),
         Outcome::RootRemoval { remove: false }
     );
-    assert_eq!(
-        outcome(&K::SyncDeletion, Answer::Action),
-        Outcome::SyncDeletion { delete: true }
-    );
-    assert_eq!(
-        outcome(&K::SyncDeletion, Answer::Cancel),
-        Outcome::SyncDeletion { delete: false }
-    );
+    for answer in [Answer::Action, Answer::Alt, Answer::Cancel] {
+        assert_eq!(
+            outcome(&K::SyncRemoval, answer),
+            Outcome::SyncRemoval(answer)
+        );
+    }
     assert_eq!(
         outcome(&K::ClearHistory, Answer::Action),
         Outcome::Event(Ev::HistoryClearConfirmed)
