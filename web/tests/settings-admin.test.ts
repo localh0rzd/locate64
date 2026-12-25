@@ -415,6 +415,20 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     await waitFor(() => expect(state.exclude).toContain(".git/"));
   });
 
+  it("holds the Global exclusions while a change of them is on its way", async () => {
+    await openSettings({
+      admin: true,
+      category: "IndexedFolders",
+      route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/exclude" && r.method === "PUT" ? new Promise<never>(() => {}) : undefined)),
+    });
+    const global = within(databases()).getByRole("group", { name: "Global exclusions" });
+    await fireEvent.input(within(global).getByLabelText("Pattern to exclude"), { target: { value: "*.bak" } });
+    await fireEvent.click(within(global).getByRole("button", { name: "Add pattern" }));
+    await settle();
+    expect((within(global).getByRole("button", { name: "Add pattern" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(global).getByLabelText("Pattern to exclude") as HTMLInputElement).disabled).toBe(true);
+  });
+
   it("creates a Database from the form, keeps the form and shows the Server's field problems on a 400, then closes on success", async () => {
     const state = { exclude: [], updating: false };
     let reject = true;
@@ -850,7 +864,7 @@ describe.skipIf(!built)("the Admin section: Public URL", () => {
     expect(puts()).toHaveLength(1);
   });
 
-  it("says Saving in the warning's place while a Set is under way, and Return meanwhile sends no second one", async () => {
+  it("says Saving beside the field while the address is on its way, and Return meanwhile sends no second one", async () => {
     const state = { url: "https://example.com", locked: false };
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -864,14 +878,14 @@ describe.skipIf(!built)("the Admin section: Public URL", () => {
     const region = screen.getByRole("region", { name: "Public URL" });
     await fireEvent.input(field(), { target: { value: "https://new.test" } });
     await fireEvent.blur(field());
-    await waitFor(() => expect(region.querySelector(".public-url-status")!.textContent).toContain("Saving…"));
+    await waitFor(() => expect(region.textContent).toContain("Saving…"));
     expect(field().disabled).toBe(false); // it keeps the focus
     expect(field().readOnly).toBe(false);
     await fireEvent.submit(field().form!);
     expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
-    expect(region.querySelector(".public-url-status")!.textContent).toContain("Saving…");
+    expect(region.textContent).toContain("Saving…");
     release();
-    await waitFor(() => expect(region.querySelector(".public-url-status")!.textContent).not.toContain("Saving…"));
+    await waitFor(() => expect(region.textContent).not.toContain("Saving…"));
     expect(field().value).toBe("https://new.test");
   });
 

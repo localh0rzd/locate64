@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { onMount, setContext } from "svelte";
+  import { onMount, setContext, tick } from "svelte";
   import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
   import type { TunnelWatch } from "../lib/tunnel.svelte";
+  import { SAVE_MARKS, SavedTracker } from "../lib/save-marks.svelte";
   import { formatDate } from "../lib/format";
   import AdminFolders from "./admin/AdminFolders.svelte";
   import AdminServer from "./admin/AdminServer.svelte";
   import FolderWizard from "./admin/FolderWizard.svelte";
+  import CloseQuestion from "./CloseQuestion.svelte";
+  import SaveMark from "./SaveMark.svelte";
   import InlineConfirm from "./InlineConfirm.svelte";
   import SearchLocallySettings from "./SearchLocallySettings.svelte";
   import WebLinks from "./WebLinks.svelte";
@@ -15,20 +18,19 @@
   let {
     view,
     server,
-    send,
-    onback,
+    send: dispatch,
     notice = null,
     ondismiss = () => {},
     responses = new AdminResponses(),
     transformPresets = [],
     search = null,
     tunnel = null,
+    marks = new SavedTracker(),
   }: {
     view: SettingsViewState;
     /** The Server whose Remap rules the dialog edits (the web app's own). */
     server: string;
     send: (e: ModelEvent) => void;
-    onback: () => void;
     notice?: string | null;
     ondismiss?: () => void;
     /** The host's Admin answers, for the Admin forms. */
@@ -39,7 +41,10 @@
     search?: { view: ViewState; send: (e: ModelEvent) => void } | null;
     /** The Tunnel's state, for the Admin's Server category. */
     tunnel?: TunnelWatch | null;
+    /** The "✓ Saved" marks still to be shown (the host's). */
+    marks?: SavedTracker;
   } = $props();
+  setContext(SAVE_MARKS, { get tracker() { return marks; }, of: (id: string) => view.marks?.[id] });
   setContext(ADMIN_RESPONSES, { subscribe: (listener: Parameters<AdminResponses["subscribe"]>[0]) => responses.subscribe(listener) });
 
   const THEMES: Theme[] = ["System", "Light", "Dark"];
@@ -78,13 +83,60 @@
     return true;
   }
 
+  // A field is committed when the focus leaves it, but the focus leaving for the close question is not the User
+  // leaving the field: what it commits then is held, and sent when the field is left for real.
+  // A new field that commits on change or blur must have its event listed here, else the question's focus commits it.
+  const COMMITS = new Set(["HistoryLimitCommitted", "RemapRuleEdited", "WebLinkEdited", "AdminPublicUrlSet"]);
+  const commits = (e: ModelEvent) => COMMITS.has(typeof e === "string" ? e : Object.keys(e)[0]!);
+  let held: ModelEvent[] = [];
+  /** Where the focus was when the close question came. */
+  let asker: HTMLElement | null = null;
+  $effect.pre(() => {
+    if (view.close_question && !asker) {
+      held = [];
+      asker = document.activeElement as HTMLElement | null;
+    } else if (!view.close_question) asker = null;
+  });
+  function send(e: ModelEvent) {
+    if (view.close_question && commits(e)) held.push(e);
+    else dispatch(e);
+  }
+
+  function answer(choice: "Save" | "Discard" | "KeepEditing") {
+    const field = asker;
+    const waiting = held;
+    dispatch({ CloseQuestionAnswered: { answer: choice } });
+    // after the view without the question: what was inert takes the focus again
+    void tick().then(() => {
+      // the window closed: the focus goes back to where it was before the window
+      if (!dialog?.isConnected) return;
+      // asked from the backdrop, the focus was on the page
+      if (!field?.isConnected || !dialog.contains(field)) return dialog.focus();
+      field.focus();
+      if (choice !== "KeepEditing" || waiting.length === 0) return;
+      // The browser raises "change" on leaving only for a text that differs from the one at the last "change": else
+      // leaving the field sends what was held.
+      const leave = () => {
+        field.removeEventListener("change", changed);
+        waiting.forEach(send);
+      };
+      const changed = () => field.removeEventListener("blur", leave);
+      field.addEventListener("blur", leave, { once: true });
+      field.addEventListener("change", changed, { once: true });
+    });
+  }
+
+  const close = () => send("CloseRequested");
+  const blocked = $derived(view.folder_wizard !== null || view.close_question !== null);
+
   // On the window: focus can be on the page (the button it was on went away) and the keys are still the dialog's.
   function keydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
       // a confirmation or the sign-in link takes its own Escape (it prevents the default)
-      if (e.defaultPrevented || (e.target as Element | null)?.closest(".modal-backdrop")) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.target as Element | null)?.closest(".modal-backdrop")) return;
       e.preventDefault();
-      onback();
+      if (view.close_question) answer("KeepEditing");
+      else close();
       return;
     }
     if (e.key !== "Tab" || !dialog) return;
@@ -129,15 +181,15 @@
 
 <svelte:window onkeydown={keydown} />
 
-<div class="settings-backdrop" role="presentation" onpointerdown={(e) => (downOnBackdrop = e.target === e.currentTarget)} onclick={(e) => { const close = downOnBackdrop && e.target === e.currentTarget; downOnBackdrop = false; if (close) onback(); }}>
+<div class="settings-backdrop" role="presentation" onpointerdown={(e) => (downOnBackdrop = e.target === e.currentTarget)} onclick={(e) => { const outside = downOnBackdrop && e.target === e.currentTarget; downOnBackdrop = false; if (outside) close(); }}>
   <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={dialog}>
-  <header class="settings-bar">
+  <header class="settings-bar" inert={view.close_question !== null}>
     <h1 id={titleId}>{t("ui-settings")}</h1>
-    <button type="button" aria-label={t("ui-close")} onclick={onback}>×</button>
+    <button type="button" aria-label={t("ui-close")} onclick={close}>×</button>
   </header>
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
-  <!-- the wizard over the dialog takes the keys and the focus: what is behind it is inert -->
-  <div class="settings-body" inert={view.folder_wizard !== null}>
+  <!-- the wizard or the close question over the dialog takes the keys and the focus: what is behind it is inert -->
+  <div class="settings-body" inert={blocked}>
   <nav class="settings-categories" aria-label={t("ui-settings-categories")}>
     {#each view.categories as entry (entry.category + (entry.server ?? ""))}
       {@const current = entry === open}
@@ -184,6 +236,7 @@
                 <button type="button" aria-label={t("ui-settings-move-up")} disabled={index === 0} onclick={() => send({ RemapRuleMoved: { server, index, to_index: index - 1 } })}>↑</button>
                 <button type="button" aria-label={t("ui-settings-move-down")} disabled={index === remap.rules.length - 1} onclick={() => send({ RemapRuleMoved: { server, index, to_index: index + 1 } })}>↓</button>
                 <button type="button" aria-label={t("ui-settings-remove")} onclick={() => send({ RemapRuleRemoved: { server, index } })}>×</button>
+                <SaveMark parts={["remap-rule", server, rule.from, rule.to]} />
                 {#if rule.target_warning}<span class="warn">{m(rule.target_warning)}</span>{/if}
               </li>
             {/each}
@@ -191,7 +244,7 @@
           <form class="remap-add" onsubmit={addRule}>
             <label>{t("ui-settings-remap-from")} <input value={remap.new_from} placeholder="/srv/files" oninput={(e) => send({ RemapNewRuleEdited: { server, from: e.currentTarget.value, to: remap.new_to } })} /></label>
             <label>{t("ui-settings-remap-to")} <input value={remap.new_to} placeholder="/mnt/files" oninput={(e) => send({ RemapNewRuleEdited: { server, from: remap.new_from, to: e.currentTarget.value } })} /></label>
-            <button type="submit">{t("ui-settings-remap-add")}</button>
+            <button type="submit" class="accent">{t("ui-settings-remap-add")}</button>
           </form>
           <!-- the room stays whether or not there is a line: an error that comes when a rule field loses the focus moves no button -->
           <div class="remap-status">{#if remap.error}<p class="query-error" role="alert">{m(remap.error)}</p>{/if}</div>
@@ -213,7 +266,7 @@
                   <li class="muted">{t("ui-settings-remap-no-suggestions")}</li>
                 {/each}
               </ul>
-              <button type="button" onclick={() => send({ RemapImportConfirmed: { server } })}>{t("ui-settings-remap-import-selected")}</button>
+              <button type="button" class="accent" onclick={() => send({ RemapImportConfirmed: { server } })}>{t("ui-settings-remap-import-selected")}</button>
               <button type="button" onclick={() => send({ RemapImportCancelled: { server } })}>{t("ui-cancel")}</button>
             {/if}
           </div>
@@ -231,6 +284,7 @@
     {#if has("Appearance")}
       <section id="appearance" aria-labelledby="appearance-title">
         <h2 id="appearance-title">{t("ui-settings-appearance")}</h2>
+        <div class="marked">
         <label>
           {t("ui-settings-theme")}
           <select value={view.appearance.theme} onchange={(e) => send({ ThemeChosen: e.currentTarget.value })}>
@@ -239,6 +293,9 @@
             {/each}
           </select>
         </label>
+        <SaveMark parts={["theme"]} />
+        </div>
+        <div class="marked">
         <label>
           {t("ui-settings-language")}
           <select onchange={(e) => send({ LanguageChosen: e.currentTarget.value === "" ? null : e.currentTarget.value })}>
@@ -248,12 +305,15 @@
             {/each}
           </select>
         </label>
+        <SaveMark parts={["language"]} />
+        </div>
       </section>
     {/if}
 
     {#if has("History")}
       <section id="history" aria-labelledby="history-title">
         <h2 id="history-title">{t("ui-settings-history")}</h2>
+        <div class="marked">
         <label>
           {t("ui-settings-history-limit")}
           <input
@@ -264,6 +324,8 @@
             onkeydown={(e) => e.key === "Enter" && send("HistoryLimitCommitted")}
           />
         </label>
+        <SaveMark parts={["history-limit"]} />
+        </div>
         {#if view.history.limit_error}<p class="query-error" role="alert">{m(view.history.limit_error)}</p>{/if}
         {#if view.history.clear_pending}
           <InlineConfirm label={t("ui-settings-history-clear")} confirmLabel={t("ui-settings-history-clear")} onconfirm={() => send("HistoryClearConfirmed")} oncancel={() => send("HistoryClearCancelled")}>
@@ -335,11 +397,18 @@
       <section id="saved-searches" aria-labelledby="saved-title">
         <h2 id="saved-title">{t("ui-AccountSavedSearches")}</h2>
         <!-- the base href makes "./" the app root, where the Saved searches are listed -->
-        <a href="./" onclick={(e) => { e.preventDefault(); onback(); }}>{t("ui-settings-saved-searches-link")}</a>
+        <a href="./" onclick={(e) => { e.preventDefault(); close(); }}>{t("ui-settings-saved-searches-link")}</a>
       </section>
     {/if}
   </div>
   </div>
+  <!-- one place that speaks for every mark, so that several saves are one word -->
+  <span class="sr-only save-announcer" aria-live="polite">{marks.announcement ? t(marks.announcement) : ""}</span>
+  <footer class="settings-footer" inert={blocked}>
+    <span class="muted" aria-live="polite">{view.footer.saving ? m(view.footer.saving) : ""}</span>
+    <button type="button" class:accent={view.footer.button === "Save"} onclick={() => send("FooterPressed")}>{t(view.footer.button === "Save" ? "ui-settings-save" : "ui-close")}</button>
+  </footer>
   {#if view.folder_wizard}<FolderWizard wizard={view.folder_wizard} {send} />{/if}
+  {#if view.close_question}<CloseQuestion question={view.close_question.question} pending={view.close_question.pending} onanswer={answer} />{/if}
   </div>
 </div>

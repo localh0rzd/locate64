@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { m, t } from "../../lib/i18n.svelte";
   import type { ModelEvent, ServerDatabaseSpec, ServerDatabasesView, ServerDatabaseView, TransformPresetChoice } from "../../lib/types";
 
@@ -31,17 +32,21 @@
     global_exclude: boolean;
   }
 
+  // What the model holds comes back when the form is drawn again (another category was open); else the Database's own.
+  const held = untrack(() => databases.form);
+
   const initial = (): { name: string; schedule: string; choice: Choice; custom: string; one_filesystem: boolean; roots: DraftRoot[] } => {
-    const spec = editing?.spec;
+    const spec = held?.spec ?? editing?.spec;
     if (!spec) return { name: "", schedule: "", choice: "None", custom: "", one_filesystem: true, roots: [emptyRoot()] };
     const id = spec.transform;
     return {
-      name: spec.name,
+      name: spec.name ?? "",
       schedule: spec.schedule ?? "",
       choice: id === null ? "None" : (presets.find((p) => p.id === id)?.preset ?? "Custom"),
       custom: id !== null && !presets.some((p) => p.id === id) ? id : "",
       one_filesystem: spec.one_filesystem,
-      roots: spec.roots.map((r) => ({ scan_path: r.scan_path, published_path: r.published_path, exclude: [...r.exclude], add_text: "", global_exclude: r.global_exclude })),
+      // a new form's Published path that follows the Scan path was left blank
+      roots: spec.roots.map((r) => ({ scan_path: r.scan_path, published_path: held && !editing && r.published_path === r.scan_path ? "" : r.published_path, exclude: [...r.exclude], add_text: "", global_exclude: r.global_exclude })),
     };
   };
   const emptyRoot = (): DraftRoot => ({ scan_path: "", published_path: "", exclude: [], add_text: "", global_exclude: true });
@@ -75,10 +80,39 @@
       roots: roots.map((r) => {
         const scan = r.scan_path.trim();
         const published = r.published_path.trim();
-        return { scan_path: scan, published_path: published === "" ? scan : published, exclude: [...r.exclude], global_exclude: r.global_exclude };
+        // a pattern still in the add field is meant too
+        const added = r.add_text.trim();
+        const exclude = added === "" || r.exclude.includes(added) ? [...r.exclude] : [...r.exclude, added];
+        return { scan_path: scan, published_path: published === "" ? scan : published, exclude, global_exclude: r.global_exclude };
       }),
     };
   }
+
+  /** Tells the model what the form holds: it counts it as pending, and the footer's Save submits it. */
+  function report(spec: ServerDatabaseSpec) {
+    send({ ServerDatabaseFormEdited: { server, form: { replaces: editing !== null, spec } } });
+  }
+  // an untouched form is not reported: only what differs from what it opened with, and from then on every change
+  let reported = untrack(() => JSON.stringify(spec()));
+  $effect(() => {
+    const now = JSON.stringify(spec());
+    if (now === reported) return;
+    reported = now;
+    untrack(() => report(JSON.parse(now) as ServerDatabaseSpec));
+  });
+
+  function close() {
+    send({ ServerDatabaseFormEdited: { server, form: null } });
+    onclose();
+  }
+
+  // The model closed its form (saved, discarded, or empty when the footer's Save came).
+  let had = untrack(() => databases.form != null);
+  $effect(() => {
+    const has = databases.form != null;
+    if (had && !has) untrack(onclose);
+    had = has;
+  });
 
   function save(e: SubmitEvent) {
     e.preventDefault();
@@ -86,6 +120,7 @@
     saving = true;
     sentView = databases;
     savedBase = databases.saved;
+    report(spec());
     send(editing ? { ServerDatabaseReplaced: { server, spec: spec() } } : { ServerDatabaseCreated: { server, spec: spec() } });
   }
 
@@ -93,7 +128,7 @@
   $effect(() => {
     if (!saving || databases === sentView) return;
     // a poll's error can arrive during the save: the count says whether it went through
-    if (databases.saved > savedBase) onclose();
+    if (databases.saved > savedBase) close();
     else if (databases.error !== null || databases.field_errors.length > 0) saving = false;
   });
 
@@ -191,7 +226,7 @@
   <button type="button" disabled={locked} onclick={() => roots.push(emptyRoot())}>{t("ui-admin-db-add-root")}</button>
   {#if rest.length > 0}<p class="query-error" role="alert">{rest.join("\n")}</p>{/if}
   <div class="button-row">
-    <button type="submit" disabled={saving}>{t("ui-admin-db-save")}</button>
-    <button type="button" onclick={onclose}>{t("ui-cancel")}</button>
+    <button type="submit" class="accent" disabled={saving}>{t("ui-admin-db-save")}</button>
+    <button type="button" onclick={close}>{t("ui-cancel")}</button>
   </div>
 </form>

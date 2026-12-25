@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onMount } from "svelte";
+  import { getContext, onMount, untrack } from "svelte";
   import { ADMIN_RESPONSES, type AdminResponses } from "../../lib/admin-responses";
   import { m, t } from "../../lib/i18n.svelte";
   import type { AccessEffect, AccessPrincipal, AccessPermission, AdminServerView, ModelEvent } from "../../lib/types";
@@ -12,17 +12,21 @@
   const EFFECTS: AccessEffect[] = ["Allow", "Deny"];
   const PERMISSIONS: AccessPermission[] = ["Metadata", "Content"];
 
-  // The rule form: what the Admin typed; the model checks it when it is sent.
-  let database = $state<string | null>(null);
-  let path = $state("");
-  let ruleEffect = $state<AccessEffect>("Allow");
-  let permission = $state<AccessPermission>("Metadata");
-  let editing = $state<number | null>(null);
+  // The rule form: what the Admin typed; the model checks it when it is sent. The model is told of every change (it
+  // counts the form as pending), and gives it back when the form is drawn again.
+  const held = untrack(() => view.access.form);
+  let database = $state<string | null>(held?.database ?? null);
+  let path = $state(held?.path ?? "");
+  let ruleEffect = $state<AccessEffect>(held?.effect ?? "Allow");
+  let permission = $state<AccessPermission>(held?.permission ?? "Metadata");
+  let editing = $state<number | null>(held?.id ?? null);
   /** Whose rules the form belongs to: a User's name, or the Guest (a User may be called anything, so the Guest is its own kind). */
   let formWho = "";
   /** One string names a principal everywhere here: the picker's options, the form's owner and the selection. */
   const keyOf = (who: AccessPrincipal) => (who === "Guest" ? "guest" : `user:${who.User}`);
   const current = $derived(access.guest ? "guest" : access.user !== null ? `user:${access.user}` : "");
+  // a form given back belongs to the one it was typed for, who is still chosen: the model drops it when that changes
+  if (held) formWho = untrack(() => current);
   const editingWho = $derived(current !== "");
   const formDatabase = $derived(database ?? access.databases[0] ?? "");
 
@@ -44,10 +48,27 @@
     path = value.slice(at + 1);
   }
 
+  function report() {
+    send({ AccessRuleFormEdited: { server, form: { id: editing, database: formDatabase, path, effect: ruleEffect, permission } } });
+  }
+
   function clearForm() {
     path = "";
     editing = null;
   }
+
+  function cancel() {
+    clearForm();
+    send({ AccessRuleFormEdited: { server, form: null } });
+  }
+
+  // The model closed its form (saved, discarded, or empty when the footer's Save came).
+  let had = untrack(() => view.access.form != null);
+  $effect(() => {
+    const has = access.form != null;
+    if (had && !has) untrack(clearForm);
+    had = has;
+  });
 
   // A form belongs to the User it was opened for; a rule that is gone is no longer edited.
   $effect(() => {
@@ -58,7 +79,11 @@
       permission = "Metadata";
       clearForm();
     }
-    if (editing !== null && !access.rules.some((r) => r.id === editing)) editing = null;
+    if (editing !== null && !access.rules.some((r) => r.id === editing)) {
+      editing = null;
+      // else the model keeps a replacement of the rule, and the footer's Save sends it
+      untrack(report);
+    }
   });
 
   // An add or replacement the Server accepted empties the form; a refused or failed one keeps it.
@@ -93,6 +118,7 @@
     ruleEffect = rule.effect;
     permission = rule.permission;
     editing = id;
+    report();
   }
 
   function use() {
@@ -100,6 +126,7 @@
     if (!picker) return;
     path = picker.path;
     database = picker.database;
+    report();
     send({ AccessPickerClosed: { server } });
   }
 
@@ -152,7 +179,7 @@
       <label>
         {t("ui-admin-rule-database")}
         <!-- a Database, or one of its folders (Roots): picking a folder fills the Subtree with its Published path -->
-        <select disabled={readOnly} onchange={(e) => pick(e.currentTarget.value)}>
+        <select disabled={readOnly} onchange={(e) => { pick(e.currentTarget.value); report(); }}>
           {#each access.databases as name (name)}
             {@const folders = foldersOf(name)}
             {#if folders.length === 0}
@@ -170,23 +197,23 @@
       </label>
       <label>
         {t("ui-admin-rule-path")}
-        <input disabled={readOnly} value={path} placeholder={t("ui-admin-rule-path-hint")} oninput={(e) => (path = e.currentTarget.value)} />
+        <input disabled={readOnly} value={path} placeholder={t("ui-admin-rule-path-hint")} oninput={(e) => { path = e.currentTarget.value; report(); }} />
       </label>
       <button type="button" disabled={readOnly || formDatabase === ""} onclick={() => send({ AccessPickerOpened: { server, database: formDatabase } })}>{t("ui-admin-rule-browse")}</button>
       <label>
         {t("ui-admin-rule-effect")}
-        <select disabled={readOnly} onchange={(e) => (ruleEffect = e.currentTarget.value as AccessEffect)}>
+        <select disabled={readOnly} onchange={(e) => { ruleEffect = e.currentTarget.value as AccessEffect; report(); }}>
           {#each EFFECTS as value (value)}<option {value} selected={value === ruleEffect}>{t(`ui-admin-effect-${value}`)}</option>{/each}
         </select>
       </label>
       <label>
         {t("ui-admin-rule-permission")}
-        <select disabled={readOnly} onchange={(e) => (permission = e.currentTarget.value as AccessPermission)}>
+        <select disabled={readOnly} onchange={(e) => { permission = e.currentTarget.value as AccessPermission; report(); }}>
           {#each PERMISSIONS as value (value)}<option {value} selected={value === permission}>{t(`ui-admin-permission-${value}`)}</option>{/each}
         </select>
       </label>
-      <button type="submit" disabled={readOnly}>{editing === null ? t("ui-admin-rule-add") : t("ui-admin-rule-save")}</button>
-      {#if editing !== null}<button type="button" onclick={clearForm}>{t("ui-cancel")}</button>{/if}
+      <button type="submit" class="accent" disabled={readOnly}>{editing === null ? t("ui-admin-rule-add") : t("ui-admin-rule-save")}</button>
+      {#if editing !== null}<button type="button" onclick={cancel}>{t("ui-cancel")}</button>{/if}
     </form>
 
     {#if access.picker}

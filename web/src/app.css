@@ -11,6 +11,9 @@
   --panel: light-dark(#f6f7f9, #1d2025);
   --warn: light-dark(#b45309, #fbbf24);
   --danger: light-dark(#b91c1c, #f87171);
+  /* text on a filled accent or danger button */
+  --on-fill: light-dark(#fff, #0b1220);
+  --ok: light-dark(#15803d, #4ade80);
   font: 14px/1.45 system-ui, sans-serif;
   accent-color: var(--accent);
   /* heights of the bars at the window's foot; only :root declares them (default, coarse pointer, phone), so the bars, the toast and the page's notice read one value */
@@ -45,10 +48,10 @@ input::-ms-clear { display: none; }
 input::-ms-reveal { display: none; }
 /* the room of a line that may come after an action stays: no button moves when it does */
 .remap-status { min-height: 1.6em; }
-/* room for two lines: the warning or "Saving…", and an error */
+/* room for two lines: the warning (or why the field is locked), and an error */
 .public-url-status { min-height: 3.2em; }
 .public-url-status p { margin: 0; }
-.public-url-form { max-width: 480px; display: flex; gap: 6px; align-items: center; }
+.public-url-form { width: 100%; max-width: 480px; display: flex; gap: 6px; align-items: center; }
 .public-url-form input { flex: 1; min-width: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 .spacer { flex: 1; }
@@ -312,6 +315,28 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .settings-bar { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px 12px 24px; border-bottom: 1px solid var(--line); }
 .settings-bar h1 { font-size: 18px; margin: 0; }
 .settings-bar button, .sheet-bar button { width: 36px; height: 36px; padding: 0; font-size: 18px; }
+.settings-footer { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--line); }
+/* one line that is there whether or not it says something; the button's width holds both its words */
+.settings-footer > span { flex: 1; min-width: 0; min-height: 1.45em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.settings-footer button { min-width: 104px; }
+.close-question ul { margin: 0; padding-left: 20px; max-height: 30vh; overflow: auto; overflow-wrap: anywhere; }
+.close-question .modal-buttons { flex-wrap: wrap; }
+/* "Saving…" and "✓ Saved": their room is there whether or not they say anything. */
+.save-mark { display: inline-block; flex: none; width: 8.5em; font-size: 12px; line-height: 1.45; white-space: nowrap; color: var(--muted); }
+.save-mark.saved { color: var(--ok); }
+.marked { display: flex; align-items: flex-end; gap: 8px; max-width: 100%; }
+.marked > label { min-width: 0; }
+.marked > .save-mark { line-height: var(--control-h); }
+.row-head > .save-mark { margin-left: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  /* shown, then faded out at the end of its 2 s (SHOW_MS) */
+  .save-mark .fading { animation: mark-fade 2s linear forwards; }
+}
+@keyframes mark-fade { 0%, 75% { opacity: 1; } 100% { opacity: 0; } }
+/* The button rule: one accent button per dialog or form; red confirms destroying something. */
+button.accent { background: var(--accent); border-color: var(--accent); color: var(--on-fill); font-weight: 600; }
+button.danger { background: var(--danger); border-color: var(--danger); color: var(--on-fill); font-weight: 600; }
+button.accent:not(:disabled):hover, button.danger:not(:disabled):hover { border-color: var(--fg); filter: brightness(1.08); }
 .settings-body { display: flex; flex: 1; min-height: 0; }
 .settings-categories { display: flex; flex-direction: column; gap: 4px; width: 240px; flex-shrink: 0; padding: 12px; border-right: 1px solid var(--line); overflow: auto; }
 .settings-categories button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; border: 0; background: none; padding: 8px 12px; border-radius: 6px; }
@@ -354,6 +379,17 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .remap-add, .web-links-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .web-links-list { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; width: 100%; }
 .web-links-status { margin: 0; min-height: 1.6em; }
+/* On a phone a row's fields take a line each: the × and the reserved mark sit beside them, so the mark costs no line. */
+@media (max-width: 640px) {
+  .web-links li { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .web-links li > label { grid-column: 1; }
+  .web-links li > label:nth-of-type(1) { grid-row: 1; }
+  .web-links li > label:nth-of-type(2) { grid-row: 2; }
+  .web-links li > label > input { width: 100%; }
+  .web-links li > button { grid-column: 2; grid-row: 1; justify-self: start; }
+  .web-links li > .save-mark { grid-column: 2; grid-row: 2; width: 6.5em; white-space: normal; }
+  .web-links li > :not(label, button, .save-mark) { grid-column: 1 / -1; }
+}
 .remap-import { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .tokens li, .own-rules li { display: flex; gap: 12px; align-items: center; }
 .settings h3 { font-size: 15px; margin: 0; }

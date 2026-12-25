@@ -409,6 +409,8 @@ export interface SettingsViewState {
   category_server: string | null;
   window_state: string;
   footer: { button: "Close" | "Save"; saving: Message | null };
+  /** "Save your changes before closing?", while it is asked. */
+  close_question: { question: Message; pending: Message[] } | null;
   /** The "Saved" and "Saving" marks: `marks[["scan-path", root.id].join("\n")]`; the ids are listed
       at the core's `SavedKey`. Keep the highest `seq` seen in any view (also of marks whose control
       is not drawn) for the whole window and show a "Saved" only when its `seq` is above that; `seq`
@@ -434,6 +436,7 @@ export type SettingsCommand =
   | "LoadOwnEffectiveRules"
   | "OpenSignIn"
   | "ClearHistory"
+  | "CloseWindow"
   | { StorePreferences: StoredPreferences }
   | { LoadRemapRules: { server: string } }
   | { StoreRemapRules: { server: string; rules: RemapRuleText[] } }
@@ -489,7 +492,6 @@ export interface WebLinkListView {
   new: WebLinkText;
   /** The removal awaiting the user's confirmation: the question and the confirming button's text. */
   removal: { id: number; question: Message; confirm: Message } | null;
-  saving: boolean;
   error: Message | null;
 }
 export interface WebLinksServerView {
@@ -722,7 +724,16 @@ export interface PreviewNode {
   kind: { Allowed: AccessPermission } | "Denied";
 }
 
+export interface AccessRuleForm {
+  id: number | null;
+  database: string;
+  path: string;
+  effect: AccessEffect;
+  permission: AccessPermission;
+}
 export interface AccessView {
+  /** The inline rule form the model holds; it becomes `null` when the model closes it. */
+  form: AccessRuleForm | null;
   databases: string[];
   user: string | null;
   /** The Guest's rules are edited (`user` is `null` then). */
@@ -785,7 +796,13 @@ export interface ServerDatabaseView {
   remap_suggestions: ServerRemapSuggestion[];
 }
 
+export interface ServerDatabaseForm {
+  replaces: boolean;
+  spec: ServerDatabaseSpec;
+}
 export interface ServerDatabasesView {
+  /** The inline Database form the model holds; it becomes `null` when the model closes it. */
+  form: ServerDatabaseForm | null;
   global_exclusions: {
     block: { patterns: string[]; error: Message | null; add_text: string; hint: Message; update_all_enabled: boolean };
     pattern_errors: (string | null)[];
@@ -793,7 +810,6 @@ export interface ServerDatabasesView {
     managed_reason: Message | null;
     read_only: boolean;
     loaded: boolean;
-    saving: boolean;
   };
   databases: ServerDatabaseView[];
   loading: boolean;
@@ -830,8 +846,6 @@ export interface PublicUrlView {
   warning: Message | null;
   loaded: boolean;
   loading: boolean;
-  /** A Set is under way. */
-  saving: boolean;
   error: Message | null;
 }
 

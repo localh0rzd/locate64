@@ -52,7 +52,7 @@
     </label>
     <p class="muted">{t("ui-admin-link-expiry", { when: formatDate(page.language, expires) })}</p>
     <div class="modal-buttons">
-      <button type="button" onclick={copy}>{t("ui-admin-link-copy")}</button>
+      <button type="button" class="accent" onclick={copy}>{t("ui-admin-link-copy")}</button>
       <button type="button" data-close onclick={ondismiss}>{t("ui-admin-link-close")}</button>
     </div>
   </div>

@@ -184,9 +184,9 @@
       <button type="button" onclick={() => send("FolderWizardClosed")}>{t("ui-cancel")}</button>
       <button type="button" disabled={!wizard.can_back || wizard.finishing} onclick={() => send("FolderWizardBack")}>{t("ui-wizard-back")}</button>
       {#if index < last}
-        <button type="button" disabled={!wizard.can_next} onclick={() => send("FolderWizardNext")}>{t("ui-wizard-next")}</button>
+        <button type="button" class="accent" disabled={!wizard.can_next} onclick={() => send("FolderWizardNext")}>{t("ui-wizard-next")}</button>
       {:else}
-        <button type="button" disabled={!wizard.can_finish || wizard.finishing} onclick={() => send("FolderWizardFinish")}>{wizard.finishing ? t("ui-wizard-saving") : t("ui-wizard-finish")}</button>
+        <button type="button" class="accent" disabled={!wizard.can_finish || wizard.finishing} onclick={() => send("FolderWizardFinish")}>{wizard.finishing ? t("ui-wizard-saving") : t("ui-wizard-finish")}</button>
       {/if}
     </div>
   </div>

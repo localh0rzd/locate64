@@ -59,10 +59,11 @@ async function open(storage = browserStorage(), answer: Answer = (url) => new Re
     onHistoryCleared: cleared,
     onLanguage: setLanguage,
     onSignedOut: () => {},
+    onClose: () => back(),
   });
   host.start();
   if (category) host.send({ SettingsOpened: { category } });
-  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back });
+  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e) });
   rerender = result.rerender as any;
   stops.push(() => {
     alive = false;

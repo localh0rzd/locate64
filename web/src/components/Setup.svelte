@@ -54,7 +54,7 @@
     {/if}
     <!-- the room is always there, so the waiting text moves nothing -->
     <p class="muted setup-status" role="status">{busy ? t("ui-setup-waiting") : ""}</p>
-    <button type="submit" disabled={busy}>{t("ui-setup-submit")}</button>
+    <button type="submit" class="accent" disabled={busy}>{t("ui-setup-submit")}</button>
   </form>
   <button type="button" disabled={busy} onclick={() => !busy && onsignin()}>{t("ui-setup-sign-in-instead")}</button>
 </main>

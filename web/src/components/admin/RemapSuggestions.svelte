@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../../lib/i18n.svelte";
+  import SaveMark from "../SaveMark.svelte";
   import type { ModelEvent, ServerFieldProblem, ServerRemapSuggestion } from "../../lib/types";
 
   let {
@@ -40,5 +41,6 @@
     {/each}
   </ul>
   <button type="button" onclick={() => rules.push({ from: "", to: "" })}>{t("ui-settings-remap-add")}</button>
-  <button type="button" onclick={() => send({ ServerRemapSuggestionsSet: { server, database, rules: $state.snapshot(rules) } })}>{t("ui-admin-db-remap-save")}</button>
+  <button type="button" class="accent" onclick={() => send({ ServerRemapSuggestionsSet: { server, database, rules: $state.snapshot(rules) } })}>{t("ui-admin-db-remap-save")}</button>
+  <SaveMark parts={["server-remap", server, database]} />
 </details>

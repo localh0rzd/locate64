@@ -3,7 +3,7 @@
   import { t } from "../lib/i18n.svelte";
   import type { Snippet } from "svelte";
 
-  /** An inline confirmation: the question, a confirming button and Cancel. It opens on Cancel (the safe answer), and Escape cancels it. */
+  /** An inline confirmation: the question, a confirming button (red: every one of these destroys something) and Cancel. It opens on Cancel (the safe answer), and Escape cancels it. */
   let { label, confirmLabel, onconfirm, oncancel, children }: {
     label: string;
     confirmLabel: string;
@@ -29,6 +29,6 @@
 
 <div bind:this={dialog} class="inline-confirm" role="alertdialog" aria-label={label} tabindex="-1" onkeydown={keydown}>
   {@render children()}
-  <button type="button" onclick={onconfirm}>{confirmLabel}</button>
+  <button type="button" class="danger" onclick={onconfirm}>{confirmLabel}</button>
   <button type="button" data-cancel onclick={oncancel}>{t("ui-cancel")}</button>
 </div>

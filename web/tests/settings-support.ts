@@ -90,6 +90,7 @@ export async function openSettings(options: OpenOptions) {
   const responses = new AdminResponses();
   const signedOut = vi.fn();
   const signIn = vi.fn();
+  const back = vi.fn();
   let alive = true;
   let rerender: ((props: any) => Promise<void>) | undefined;
   const fakeFetch = (async (url: string, init?: RequestInit) => {
@@ -113,17 +114,17 @@ export async function openSettings(options: OpenOptions) {
     onLanguage: setLanguage,
     onSignedOut: signedOut,
     onSignIn: signIn,
+    onClose: () => back(),
     guest: options.viewer === "guest",
     responses,
     ...(options.timers ?? {}),
   });
   host.start();
   if (options.category) host.send({ SettingsOpened: { category: options.category } });
-  const back = vi.fn();
   const transformPresets: TransformPresetChoice[] = JSON.parse(wasm.transformPresets());
   // what App gives the parts of the page that read the Server themselves
   const context = new Map([[SERVER_API, { fetch: fakeFetch, base: BASE, onSignedOut: signedOut }]]);
-  const result = render(Settings, { props: { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets, tunnel: options.tunnel }, context });
+  const result = render(Settings, { props: { view: host.view(), marks: host.marks, server: SERVER, send: (e: any) => host.send(e), responses, transformPresets, tunnel: options.tunnel }, context });
   rerender = result.rerender as any;
   stops.push(() => {
     alive = false;

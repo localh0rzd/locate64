@@ -31,7 +31,7 @@
   {#if notice}<p class="notice" role="status">{notice}</p>{/if}
   {#if sso}
     {#if sso.error}<p class="query-error" role="alert">{t(ssoMessageId(sso.error))}</p>{/if}
-    <button type="button" onclick={sso.start}>{t("ui-sign-in")}</button>
+    <button type="button" class="accent" onclick={sso.start}>{t("ui-sign-in")}</button>
   {:else}
   <form
     onsubmit={(e) => {
@@ -42,7 +42,7 @@
     <label>{t("ui-username")} <input name="username" autocomplete="username" bind:value={username} required /></label>
     <label>{t("ui-password")} <input name="password" type="password" autocomplete="current-password" bind:value={password} required /></label>
     {#if failure}<p class="query-error" role="alert">{failure.retryAfter === null ? t("ui-sign-in-failed") : t("ui-sign-in-rate-limited", { seconds: failure.retryAfter })}</p>{/if}
-    <button type="submit">{t("ui-sign-in")}</button>
+    <button type="submit" class="accent">{t("ui-sign-in")}</button>
   </form>
   {/if}
   {#if onback}<button type="button" onclick={onback}>{t("ui-sign-in-back")}</button>{/if}

@@ -155,7 +155,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
     expect(location.pathname).toBe("/settings");
     expect(await screen.findByText("laptop")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     expect(await screen.findByRole("button", { name: /Account/ })).toBeTruthy();
     await waitFor(() => expect(location.pathname).toBe("/"));
   });
@@ -221,7 +221,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       gear.focus();
       await fireEvent.click(gear);
       await screen.findByRole("dialog", { name: "Settings" });
-      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
       await waitFor(closed);
       expect(document.activeElement).toBe(gear);
     });
@@ -253,7 +253,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       await screen.findByRole("dialog", { name: "Settings" });
       expect(location.pathname).toBe("/settings");
       push.mockClear();
-      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
       await waitFor(closed);
       expect(back).toHaveBeenCalledTimes(1);
       expect(push).not.toHaveBeenCalled();
@@ -266,7 +266,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       await screen.findByRole("dialog", { name: "Settings" });
       const back = vi.spyOn(history, "back");
       const push = vi.spyOn(history, "pushState");
-      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
       await waitFor(closed);
       expect(back).not.toHaveBeenCalled();
       expect(push).toHaveBeenCalledTimes(1);
@@ -279,7 +279,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       const nav = () => within(screen.getByRole("navigation", { name: "Settings categories" }));
       await screen.findByRole("dialog", { name: "Settings" });
       expect(nav().getByRole("button", { name: "Account" }).getAttribute("aria-current")).toBe("true");
-      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
       await waitFor(closed);
       await waitFor(() => expect(location.pathname).toBe("/"));
       history.forward();
@@ -301,7 +301,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       await boot();
       await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
       const dialog = await screen.findByRole("dialog", { name: "Settings" });
-      await fireEvent.keyDown(within(dialog).getByRole("button", { name: "Close" }), { key: "a" });
+      await fireEvent.keyDown(document.querySelector<HTMLElement>(".settings-bar button")!, { key: "a" });
       expect(query().value).toBe("");
     });
 
@@ -390,7 +390,8 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
     await category("General");
     await fireEvent.change(await dialog().findByLabelText("Language"), { target: { value: "de" } });
-    await fireEvent.click(await dialog().findByRole("button", { name: "Schließen" }));
+    await dialog().findByRole("heading", { name: "Einstellungen" });
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     const picker = (await screen.findByLabelText("Sprache")) as HTMLSelectElement;
     expect(picker.value).toBe("de");
     expect(localStorage.getItem("locate64:/:language")).toBe('"de"');
@@ -424,7 +425,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await fireEvent.input(dialog().getByLabelText("Target on this machine"), { target: { value: "/mnt/pics" } });
     await fireEvent.click(dialog().getByRole("button", { name: "Add rule" }));
     await waitFor(() => expect(dialog().getAllByRole("button", { name: "Remove" })).toHaveLength(1));
-    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     const copied: string[] = [];
     await copyPathOfBeach(copied);
     await waitFor(() => expect(copied).toEqual(["/mnt/pics/Beach.jpg"]));
@@ -575,7 +576,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await waitFor(() => expect(screen.getByRole("heading", { name: "Settings" })).toBeTruthy());
     expect(localStorage.getItem("locate64:/:language")).toBeNull();
     // going back to the search window must not pin the language again
-    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     await screen.findByRole("button", { name: /Account/ });
     expect(localStorage.getItem("locate64:/:language")).toBeNull();
     first.unmount();
@@ -608,7 +609,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const limit = await dialog().findByLabelText("Entries to keep");
     await fireEvent.input(limit, { target: { value: "0" } });
     await fireEvent.keyDown(limit, { key: "Enter" });
-    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     await fireEvent.input(await screen.findByLabelText("Search files…"), { target: { value: "beach" } });
     await waitFor(() => screen.getByText("Beach.jpg", { exact: false }), { timeout: 3000 });
     await fireEvent.keyDown(screen.getByLabelText("Search files…"), { key: "Enter" });

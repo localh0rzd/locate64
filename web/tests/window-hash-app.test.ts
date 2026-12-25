@@ -132,7 +132,7 @@ describe.skipIf(!existsSync(wasmFile))("the Window state in the address hash", (
     await screen.findByRole("navigation", { name: "Settings categories" });
     expect(location.pathname).toBe("/settings");
     expect(location.hash).toContain("q=jpg&src=media");
-    await fireEvent.click(screen.getByRole("button", { name: /Back|Close/ }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     await waitFor(() => expect(location.pathname).toBe("/"));
     await new Promise((r) => setTimeout(r, 600));
     expect(location.hash).toBe("#q=jpg&src=media");
@@ -251,7 +251,7 @@ describe.skipIf(!existsSync(wasmFile))("the Window state in the address hash", (
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await screen.findByRole("navigation", { name: "Settings categories" });
-    await fireEvent.click(screen.getByRole("button", { name: /Back|Close/ }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     await waitFor(() => expect(location.pathname).toBe("/"));
     expect(push).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(location.hash).toBe("#q=jpg"), { timeout: 2000 });

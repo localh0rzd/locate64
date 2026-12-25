@@ -60,7 +60,7 @@ describe.skipIf(!built)("Settings dialog", () => {
     expect(back).not.toHaveBeenCalled();
     await fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(back).toHaveBeenCalledTimes(1);
-    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "Close" }));
     expect(back).toHaveBeenCalledTimes(2);
     await fireEvent.pointerDown(document.querySelector(".settings-backdrop")!);
     await fireEvent.click(document.querySelector(".settings-backdrop")!);
@@ -98,7 +98,8 @@ describe.skipIf(!built)("Settings dialog", () => {
 
   it("wraps Tab over what is rendered: a summary counts, what is in a closed details or hidden does not", async () => {
     await openSettings({ admin: false, route });
-    const area = document.querySelector(".settings")!;
+    // the footer is last in the dialog
+    const area = document.querySelector(".settings-footer")!;
     area.insertAdjacentHTML("beforeend", '<details><summary>more</summary><button>inner</button></details><button hidden>gone</button>');
     const summary = area.querySelector("summary")!;
     summary.focus();

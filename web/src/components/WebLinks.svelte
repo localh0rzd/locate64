@@ -1,11 +1,21 @@
 <script lang="ts">
+  import { getContext } from "svelte";
   import { m, t } from "../lib/i18n.svelte";
+  import { SAVE_MARKS, type SaveMarksContext } from "../lib/save-marks.svelte";
   import InlineConfirm from "./InlineConfirm.svelte";
+  import SaveMark from "./SaveMark.svelte";
   import type { ModelEvent, WebLinkListView, WebLinkRowView, WebLinkScope, WebLinksServerView, WebLinkText } from "../lib/types";
 
   let { servers, send, title }: { servers: WebLinksServerView[]; send: (e: ModelEvent) => void; title: string } = $props();
 
   const titleId = $props.id();
+  const marks = getContext<SaveMarksContext | undefined>(SAVE_MARKS);
+  const scopeId = (scope: WebLinkScope) => (scope === "Admin" ? "admin" : "own");
+  /** A store is on its way that no row says it is in (a removal): the list's line says it. */
+  function listSaving(url: string, scope: WebLinkScope, list: WebLinkListView): boolean {
+    const saving = (...parts: (string | number)[]) => marks?.of(parts.join("\n"))?.state === "saving";
+    return saving("web-links", url, scopeId(scope)) && !list.rows.some((row) => saving("web-link", url, scopeId(scope), row.id));
+  }
 
   /** A row's field was typed into (nothing is stored), or is done and its list is to be stored. */
   /** Enter, unless the input method is taking it to finish its composition. */
@@ -87,6 +97,7 @@
                 </label>
                 {#if list.editable}
                   <button type="button" aria-label={t("ui-settings-remove")} onclick={() => send({ WebLinkRemoved: { server: server.url, scope, id: link.id } })}>×</button>
+                  <SaveMark parts={["web-link", server.url, scopeId(scope), link.id]} />
                 {/if}
                 {#if link.prefix_error}<small class="query-error">{m(link.prefix_error)}</small>{/if}
                 {#if link.url_error}<small class="query-error">{m(link.url_error)}</small>{/if}
@@ -115,10 +126,11 @@
                 <span class="sr-only">{t("ui-settings-web-links-new-url")}</span>
                 <input placeholder="https://files.example/media" value={list.new.url} oninput={(e) => typeNew(server.url, scope, list, { url: e.currentTarget.value })} />
               </label>
-              <button type="submit">{t("ui-settings-web-links-add")}</button>
+              <button type="submit" class="accent">{t("ui-settings-web-links-add")}</button>
             </form>
             <!-- one line, there from the start: a store that begins as a field is left moves nothing (the focus rule) -->
-            <p class="web-links-status" class:muted={list.saving} class:query-error={!list.saving && !!list.error} aria-live="polite">{list.saving ? t("ui-settings-web-links-saving") : list.error ? m(list.error) : ""}</p>
+            {@const saving = listSaving(server.url, scope, list)}
+            <p class="web-links-status" class:muted={saving} class:query-error={!saving && !!list.error} aria-live="polite">{#if saving}<span aria-hidden="true">{t("ui-settings-saving")}</span>{:else if list.error}{m(list.error)}{/if}</p>
           {/if}
         </div>
       {/each}

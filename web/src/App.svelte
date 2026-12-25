@@ -461,6 +461,9 @@
       onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
       onSignedOut: signedOut,
       onSignIn: () => signInRequested(),
+      onClose: () => {
+        if (onSettings) goTo(false);
+      },
       guest: session.viewer === "guest",
       responses: adminResponses,
     });
@@ -637,14 +640,14 @@
 {:else if screen === "error"}
   <main class="card">
     <p role="alert">{t("ui-load-failed")}</p>
-    <button type="button" onclick={boot}>{t("ui-retry")}</button>
+    <button type="button" class="accent" onclick={boot}>{t("ui-retry")}</button>
   </main>
 {:else if screen === "sign-in"}
   <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} sso={ssoButton ? { error: ssoError, start: startOidcLogin } : null} onsetup={setupRequired ? () => showSignIn({ setup: true, form: true }) : null} onback={canGoBack ? () => void boot() : null} />
 {:else if screen === "access-expired"}
   <main class="card">
     <p role="alert">{t("ui-access-expired")}</p>
-    <button type="button" onclick={() => location.reload()}>{t("ui-reload")}</button>
+    <button type="button" class="accent" onclick={() => location.reload()}>{t("ui-reload")}</button>
   </main>
 {:else if screen === "setup"}
   <Setup onsubmit={setup} onsignin={() => ((signInFailure = null), (screen = "sign-in"))} failure={setupFailure} notice={notice?.text ?? null} />
@@ -657,7 +660,7 @@
       view={settingsView}
       {server}
       send={(e) => settingsHost?.send(e)}
-      onback={() => goTo(false)}
+      marks={settingsHost.marks}
       notice={notice?.text ?? null}
       ondismiss={() => (notice = null)}
       responses={adminResponses}

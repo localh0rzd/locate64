@@ -1,5 +1,6 @@
 import { apiUrl } from "./base";
 import type { AdminResponses } from "./admin-responses";
+import { SavedTracker } from "./save-marks.svelte";
 import { browseFolder, callOf, fetchRemapSuggestions, previewsOf, runAdminAction } from "./admin-api";
 import { WRITE_HEADERS } from "./http";
 import { loadWebLinks, storeWebLinks } from "./web-links-api";
@@ -41,6 +42,8 @@ export interface SettingsHostDeps {
   onSignedOut(): void;
   /** The Guest chose "Sign in to see more": show the sign-in page. */
   onSignIn?(): void;
+  /** The model says the dialog is done: close it. */
+  onClose(): void;
   /** The viewer is the Guest: a 401 is then no lost session. */
   guest?: boolean;
   /** Timers for the progress polling of a Server's running Updates (the browser's by default). */
@@ -63,6 +66,9 @@ const PROGRESS_POLL_MS = 1000;
  * User's own tokens over the Server API. It decides nothing.
  */
 export class SettingsHost extends ModelRunner<SettingsCommand> {
+  /** The "✓ Saved" marks still to be shown: it outlives the dialog, as the model does. */
+  readonly marks = new SavedTracker();
+
   constructor(
     protected model: SettingsModel,
     private deps: SettingsHostDeps,
@@ -83,6 +89,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
 
   close(): void {
     this.closed = true;
+    this.marks.close();
     if (this.pollTimer !== null) (this.deps.clearTimeout ?? ((h) => clearTimeout(h as number)))(this.pollTimer);
     this.pollTimer = null;
   }
@@ -99,6 +106,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
 
   protected publish(): void {
     const view = this.view();
+    this.marks.observe(view.marks);
     const servers = view.admin?.servers.map((s) => s.server) ?? [];
     for (const server of [...this.opened]) if (!servers.includes(server)) this.opened.delete(server);
     const fresh = servers.filter((server) => !this.opened.has(server));
@@ -140,6 +148,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
     if (command === "ListOwnTokens") return void this.listTokens();
     if (command === "LoadOwnEffectiveRules") return void this.loadOwnRules();
     if (command === "OpenSignIn") return this.deps.onSignIn?.();
+    if (command === "CloseWindow") return this.deps.onClose();
     if (command === "ClearHistory") {
       this.deps.state.clearHistory();
       return this.deps.onHistoryCleared?.();

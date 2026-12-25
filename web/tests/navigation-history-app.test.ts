@@ -342,7 +342,7 @@ describe.skipIf(!existsSync(wasmFile))("Back and Forward through the Navigation 
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account…" }));
     await screen.findByRole("navigation", { name: "Settings categories" });
     expect(location.pathname).toBe("/settings");
-    await fireEvent.click(screen.getByRole("button", { name: /Back|Close/ }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".settings-bar button")!);
     await waitFor(() => expect(location.pathname).toBe("/"));
     await waitFor(() => expect(queryField().value).toBe("jpg"));
     await waitFor(() => expect(screen.queryByRole("navigation", { name: "Settings categories" })).toBeNull());

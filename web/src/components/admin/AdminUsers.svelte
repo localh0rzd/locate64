@@ -3,6 +3,7 @@
   import { ADMIN_RESPONSES, type AdminResponses } from "../../lib/admin-responses";
   import { m, t } from "../../lib/i18n.svelte";
   import InlineConfirm from "../InlineConfirm.svelte";
+  import SaveMark from "../SaveMark.svelte";
   import type { AdminServerView, ModelEvent } from "../../lib/types";
 
   let { view, send }: { view: AdminServerView; send: (e: ModelEvent) => void } = $props();
@@ -53,6 +54,7 @@
           <strong>{user.name}</strong>
           {#if user.is_admin}<span class="pill">{t("ui-admin-user-admin")}</span>{/if}
           {#if user.disabled}<span class="pill">{t("ui-admin-user-disabled")}</span>{/if}
+          <SaveMark parts={["user-disabled", server, user.name]} />
         </div>
         <div class="button-row">
         <button type="button" onclick={() => send({ AdminCredentialsRequested: { server, user: user.name } })}>{t("ui-admin-credentials-open")}</button>
@@ -74,7 +76,7 @@
         {#if resetting === user.name}
           <form class="inline-form" onsubmit={(e) => reset(e, user.name)}>
             <label>{t("ui-admin-new-password")} <input type="password" autocomplete="new-password" value={resetPassword} oninput={(e) => (resetPassword = e.currentTarget.value)} /></label>
-            <button type="submit">{t("ui-admin-user-reset")}</button>
+            <button type="submit" class="accent">{t("ui-admin-user-reset")}</button>
             <button type="button" onclick={closeReset}>{t("ui-cancel")}</button>
           </form>
         {/if}
@@ -84,7 +86,7 @@
   <form class="inline-form" onsubmit={create}>
     <label>{t("ui-admin-new-user")} <input value={name} oninput={(e) => (name = e.currentTarget.value)} /></label>
     <label>{t("ui-admin-password")} <input type="password" autocomplete="new-password" value={password} oninput={(e) => (password = e.currentTarget.value)} /></label>
-    <button type="submit">{t("ui-admin-user-add")}</button>
+    <button type="submit" class="accent">{t("ui-admin-user-add")}</button>
   </form>
   <button type="button" class="start" onclick={() => send({ AdminUsersRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>
 </section>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { m, t } from "../../lib/i18n.svelte";
+  import SaveMark from "../SaveMark.svelte";
   import type { AdminServerView, ModelEvent } from "../../lib/types";
 
   /** The Admin's Public URL field: the address people open, used in links they copy. */
@@ -29,13 +30,13 @@
       disabled={pu.locked || !pu.loaded}
       aria-describedby={`public-url-hint-${server}`}
     />
+    <SaveMark parts={["public-url", server]} />
   </form>
   <p id={`public-url-hint-${server}`} class="muted">{m(pu.hint)}</p>
   <!-- the room stays whether or not there is a line: what the Server answers moves nothing -->
   <div class="public-url-status">
     {#if pu.locked_reason}<p class="muted">{m(pu.locked_reason)}</p>{/if}
-    {#if pu.saving}<p class="muted" role="status">{t("ui-admin-public-url-saving")}</p>
-    {:else if pu.warning}<p class="muted" role="status">{m(pu.warning)}</p>{/if}
+    {#if pu.warning}<p class="muted" role="status">{m(pu.warning)}</p>{/if}
     {#if pu.error}<p class="query-error" role="alert">{m(pu.error)}</p>{/if}
   </div>
 </section>

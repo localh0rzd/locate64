@@ -242,7 +242,7 @@
     <div class="error-list-tools">
       <input type="search" bind:value={filter} aria-label={t("ui-error-list-filter")} placeholder={t("ui-error-list-filter")} oninput={filtered} onkeydown={(e) => e.key === "Enter" && applyFilter()} />
       <span class="error-list-count muted" role="status">{status === "ready" ? t("ui-error-list-count", { count: counts.errors }) : ""}</span>
-      <button type="button" disabled={status !== "ready" || counts.errors === 0} onclick={copyAll}>{t("ui-error-list-copy-all")}</button>
+      <button type="button" class="accent" disabled={status !== "ready" || counts.errors === 0} onclick={copyAll}>{t("ui-error-list-copy-all")}</button>
     </div>
     <div class="error-list-body">
       {#if status === "loading"}

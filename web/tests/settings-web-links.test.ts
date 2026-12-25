@@ -109,15 +109,34 @@ describe.skipIf(!built)("Settings: Web links", () => {
     const line = () => screen.getByRole("group", { name: "Your own links, which win over the Admin's" }).querySelector("[aria-live]")!;
     const status = line();
     expect(status.textContent).toBe("");
+    const mark = screen.getByRole("group", { name: "Your own links, which win over the Admin's" }).querySelector(".save-mark")!;
+    expect(mark.textContent!.trim()).toBe("");
     await commit(group.getByLabelText("Web address"), "https://mine.example/new");
     expect(line()).toBe(status);
-    expect(status.textContent).toBe("Saving…");
+    // the row says it; the list's line is for a store no row is in (a removal)
+    expect(mark.textContent!.trim()).toBe("Saving…");
+    expect(status.textContent).toBe("");
     answer();
     await settle();
-    expect(status.textContent).toBe("");
+    expect(mark.textContent!.trim()).toBe("✓ Saved");
     const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
     expect(css).toMatch(/\.web-links-status\s*\{[^}]*min-height:/);
+    expect(css).toMatch(/\.save-mark\s*\{[^}]*width:/);
+    // on a phone the row is a grid with the mark beside the first field: it takes no line of its own
+    expect(css).toMatch(/@media \(max-width: 640px\) \{\s*\.web-links li \{[^}]*display: grid/);
     expect(status.classList.contains("web-links-status")).toBe(true);
+  });
+
+  it("says Saving… on the list's line for a removal, which no row can", async () => {
+    await open(false, server(() => new Promise<never>(() => {})));
+    const group = list("Your own links, which win over the Admin's");
+    await fireEvent.click(group.getByRole("button", { name: "Remove" }));
+    await fireEvent.click(within(group.getByRole("alertdialog")).getByRole("button", { name: "Remove web link" }));
+    await settle();
+    expect(screen.getByRole("group", { name: "Your own links, which win over the Admin's" }).querySelector("[aria-live]")!.textContent).toBe("Saving…");
+    // the dialog's announcer says it, so the live line must not say it again
+    expect(document.querySelector(".save-announcer")!.textContent).toBe("Saving…");
+    expect(group.getByText("Saving…", { selector: "span" }).getAttribute("aria-hidden")).toBe("true");
   });
 
   it("asks before it removes a link, and stores the list without it once confirmed", async () => {

@@ -176,6 +176,8 @@ describe.skipIf(!built)("the Error list dialog", () => {
     await fireEvent.input(filter, { target: { value: "DEAD" } });
     await waitFor(() => expect(within(dialog()).getByText("1 error")).toBeTruthy());
     expect(texts()[0]).toContain("Input/output error");
+    // its one accent button; the × stays neutral
+    expect([...dialog().querySelectorAll("button.accent")].map((b) => b.textContent!.trim())).toEqual(["Copy all"]);
     await fireEvent.click(within(dialog()).getByRole("button", { name: "Copy all" }));
     await waitFor(() => expect(write).toHaveBeenCalledWith("/mnt/dead/x: Input/output error\n"));
     expect(toast.ok).toBe(true);

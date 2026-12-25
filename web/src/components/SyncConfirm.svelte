@@ -63,6 +63,6 @@
     <!-- stays while the lookup runs, so that the focus is not lost when it fails and is tried again -->
     <button type="button" aria-disabled={!confirmation.lookup_failed} onclick={() => confirmation.lookup_failed && onretry()}>{t("ui-search-locally-retry")}</button>
   {/if}
-  <button type="button" disabled={!known} onclick={onconfirm}>{t("ui-search-locally-sync")}</button>
+  <button type="button" class="accent" disabled={!known} onclick={onconfirm}>{t("ui-search-locally-sync")}</button>
   <button type="button" data-cancel onclick={ondecline}>{t("ui-search-locally-cancel")}</button>
 </div>

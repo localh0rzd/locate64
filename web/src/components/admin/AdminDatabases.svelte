@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { getContext, untrack } from "svelte";
   import { formatDate } from "../../lib/format";
   import { m, page, t } from "../../lib/i18n.svelte";
+  import { SAVE_MARKS, type SaveMarksContext } from "../../lib/save-marks.svelte";
   import type { AdminServerView, ModelEvent, ServerDatabaseView, TransformPresetChoice } from "../../lib/types";
   import InlineConfirm from "../InlineConfirm.svelte";
+  import SaveMark from "../SaveMark.svelte";
   import StopConfirm from "../StopConfirm.svelte";
   import DatabaseForm from "./DatabaseForm.svelte";
   import RemapSuggestions from "./RemapSuggestions.svelte";
@@ -11,9 +14,13 @@
   const server = $derived(view.server);
   const databases = $derived(view.databases);
   const global = $derived(databases.global_exclusions);
+  const marks = getContext<SaveMarksContext | undefined>(SAVE_MARKS);
+  /** No change of the Global exclusions is possible: not the User's to make, or one is on its way. */
+  const held_back = $derived(global.read_only || marks?.of(`server-exclusions\n${server}`)?.state === "saving");
 
   /** The open Database form: a new one (`""`), or the Database whose definition is edited. */
-  let form = $state<string | null>(null);
+  const held = untrack(() => view.databases.form);
+  let form = $state<string | null>(held ? (held.replaces ? held.spec.name : "") : null);
   /** The Database whose Stop awaits the Admin's confirmation. */
   let confirmingStop = $state<string | null>(null);
 
@@ -22,7 +29,10 @@
 
   // The form of a Database that is gone, and a Stop whose Update ended, are let go.
   $effect(() => {
-    if (form !== null && form !== "" && !databases.databases.some((d) => d.spec.name === form)) form = null;
+    if (form !== null && form !== "" && !databases.databases.some((d) => d.spec.name === form)) {
+      form = null;
+      untrack(() => send({ ServerDatabaseFormEdited: { server, form: null } }));
+    }
     const stop = confirmingStop && databases.databases.find((d) => d.spec.name === confirmingStop);
     if (confirmingStop && !(stop && stop.update.can_stop && stop.update.stop_needs_confirmation)) confirmingStop = null;
   });
@@ -120,20 +130,21 @@
         <li>
           <code>{pattern}</code>
           {#if global.pattern_errors[i]}<small class="query-error">{global.pattern_errors[i]}</small>{/if}
-          <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
+          <button type="button" disabled={held_back} onclick={() => send({ ServerGlobalExcludeRemoved: { server, index: i } })}>{t("ui-settings-remove")}</button>
         </li>
       {/each}
     </ul>
     <form class="inline-form" onsubmit={addPattern}>
       <label>
         {t("ui-admin-global-add")}
-        <input value={global.block.add_text} placeholder="node_modules/" disabled={global.read_only || global.saving} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
+        <input value={global.block.add_text} placeholder="node_modules/" disabled={held_back} oninput={(e) => send({ ServerGlobalExcludeTextEdited: { server, text: e.currentTarget.value } })} />
       </label>
-      <button type="submit" disabled={global.read_only || global.saving}>{t("ui-admin-global-add-button")}</button>
+      <button type="submit" class="accent" disabled={held_back}>{t("ui-admin-global-add-button")}</button>
+      <SaveMark parts={["server-exclusions", server]} />
     </form>
     {#if global.block.error}<p class="query-error" role="alert">{m(global.block.error)}</p>{/if}
     <div class="button-row">
-    <button type="button" disabled={global.read_only || global.saving} onclick={() => send({ ServerGlobalExcludePresetAdded: { server } })}>{t("ui-admin-global-preset")}</button>
+    <button type="button" disabled={held_back} onclick={() => send({ ServerGlobalExcludePresetAdded: { server } })}>{t("ui-admin-global-preset")}</button>
     <button type="button" disabled={!global.block.update_all_enabled} onclick={() => send({ ServerGlobalExcludeUpdateAllRequested: { server } })}>{t("ui-admin-global-update-all")}</button>
     </div>
   </div>
