@@ -4,10 +4,18 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core tests:
+- [x] Core tests:
   - a config write marks the field saved once it succeeds;
   - a Server write is saving until answered, then saved or not saved;
   - a second save of the same field gives a new mark;
   - a failed write gives no Saved mark.
+
+## Comments
+
+- 2026-12-25, orchestrator: landed after one review round.
+  - All marks are in one map, `ViewState.marks`, keyed by `SavedKey::id()` (`settings_window/save_marks.rs` has the table and the rules for hosts). A host shows a "Saved" only when its `seq` is above the highest it has seen in any view.
+  - A config field is marked when a write that holds its value is reported written, so failed, refused and replaced writes give no mark.
+  - No marks: removed rows, forms that close, creations, actions, the `locate64://` toggle.
+  - The older `saving` fields (`PublicUrlView`, `ServerGlobalExclusionsView`, `WebLinkListView`) can go once both hosts draw from the marks (05, 06).

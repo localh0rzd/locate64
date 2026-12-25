@@ -1007,6 +1007,13 @@ impl AdminSection {
             .map(|(url, _)| url.clone())
     }
 
+    /// The Server's Public URL field holds typed text.
+    pub(super) fn public_url_typed(&self, server: &str) -> bool {
+        self.servers
+            .get(server)
+            .is_some_and(|s| s.public_url.field.typed().is_some())
+    }
+
     /// A Set of a Public URL is open.
     pub(super) fn public_url_saving(&self) -> bool {
         self.servers

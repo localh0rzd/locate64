@@ -30,13 +30,13 @@
 //! section's Retry `WebLinksReloadRequested`. A folder row's "Add a web link
 //! for me…" arrives as `OwnWebLinkRequested`.
 
-use super::SettingsWindowCommand;
+use super::{SavedKey, SettingsWindowCommand};
 use crate::message::{Message, MessageArg};
 use crate::web_link::{WebLinkError, WebLinkRule, matching_web_link_rule, web_link};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Whose list: the Admin's (for everyone) or the signed-in User's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum WebLinkScope {
     /// The Admin's links, applied to every viewer.
@@ -783,6 +783,32 @@ impl ListState {
         });
     }
 
+    /// Whether the store on its way took the row for the wizard, whose link
+    /// has no mark.
+    fn is_wizards(&self, id: u64) -> bool {
+        let wizard = self.sending.as_ref().and_then(|s| s.wizard.as_ref());
+        wizard.is_some_and(|(row, _)| *row == id)
+    }
+
+    /// The rows whose change the store on its way carries, with their text as
+    /// sent.
+    fn sent_changes(&self) -> Vec<(u64, String)> {
+        let Some(sending) = &self.sending else {
+            return Vec::new();
+        };
+        sending
+            .rows
+            .iter()
+            .filter(|(id, _)| !self.is_wizards(*id))
+            .filter(|(id, link)| {
+                let row = self.rows.iter().find(|r| r.id == *id);
+                // what an unanswered store may have left there is replaced too
+                row.is_some_and(|r| r.stored.as_ref() != Some(link) || !r.unanswered.is_empty())
+            })
+            .map(|(id, link)| (*id, row_value(link)))
+            .collect()
+    }
+
     /// The problems of each row, found here. Of two rows with one prefix the
     /// one still being edited is marked.
     fn local_problems(&self) -> Vec<(Option<WebLinkProblem>, Option<WebLinkProblem>)> {
@@ -893,6 +919,11 @@ impl ListState {
             })
             .collect()
     }
+}
+
+/// A row's text, to see whether it is still what was saved.
+fn row_value(link: &WebLinkText) -> String {
+    format!("{}\n{}", link.prefix, link.url)
 }
 
 fn load_command(server: &str) -> SettingsWindowCommand {
@@ -1101,6 +1132,56 @@ impl WebLinksSection {
         }
         let links = state.list_mut(scope).change(change)?;
         Some(state.store(server, scope, links))
+    }
+
+    /// What the answer of the store on its way, if it is a success, saves.
+    pub(super) fn sent_changes(&self, server: &str, scope: WebLinkScope) -> Vec<(u64, String)> {
+        self.list(server, scope)
+            .map_or_else(Vec::new, ListState::sent_changes)
+    }
+
+    fn list(&self, server: &str, scope: WebLinkScope) -> Option<&ListState> {
+        let state = self.servers.get(server)?;
+        Some(match scope {
+            WebLinkScope::Admin => &state.admin,
+            WebLinkScope::Own => &state.own,
+        })
+    }
+
+    /// The row's text while it is what the Server has and nothing else is
+    /// typed in it.
+    pub(super) fn saved_text(&self, server: &str, scope: WebLinkScope, id: u64) -> Option<String> {
+        let list = self.list(server, scope)?;
+        let row = &list.rows[list.at(id)?];
+        (!row.typed() && row.value == row.stored).then(|| row_value(&row.text))
+    }
+
+    /// The lists with a store on its way, and their rows that it, or the one
+    /// queued behind it, changes.
+    pub(super) fn saving_marks(&self) -> Vec<SavedKey> {
+        let mut keys = Vec::new();
+        for server in self.servers.keys() {
+            for scope in [WebLinkScope::Admin, WebLinkScope::Own] {
+                let Some(list) = self.list(server, scope).filter(|l| l.sending.is_some()) else {
+                    continue;
+                };
+                keys.push(SavedKey::WebLinks {
+                    server: server.clone(),
+                    scope,
+                });
+                let changed = list
+                    .rows
+                    .iter()
+                    .filter(|r| r.value.is_some() && !list.is_wizards(r.id))
+                    .filter(|r| r.value != r.stored || !r.unanswered.is_empty());
+                keys.extend(changed.map(|r| SavedKey::WebLink {
+                    server: server.clone(),
+                    scope,
+                    id: r.id,
+                }));
+            }
+        }
+        keys
     }
 
     /// The answer to a store; what to send next.

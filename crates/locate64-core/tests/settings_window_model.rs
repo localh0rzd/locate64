@@ -10,16 +10,21 @@
 //! silently, before the window has been told (the poller's gap), so a write
 //! planned on older text meets a file it has not seen.
 //!
+//! A "Saved" mark may appear only on the answer that says the file (or the
+//! Server) took the value, and no "Saving" is left once every call is
+//! answered.
+//!
 //! A failure names the seed and prints the steps; `MODEL_SEED=<n>` reruns one, `MODEL_SEEDS=<n>` runs seeds 1 to n, `MODEL_OFFSET=<k>` moves them to k+1 to k+n.
 
 use crate::common;
 use locate64_core::settings_window::{
     AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
     CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, PickTarget, Platform,
-    RootRowId, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
+    RootRowId, SaveMark, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
     ServerConfigPart, ServerDatabaseForm, ServerDatabaseSpec, ServerRootSpec, SettingsCategory,
     SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme, WebLinkField,
     WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
+    history_limit_from_text, language_from_text, theme_from_text, thumbnail_settings_from_text,
 };
 use locate64_core::{Config, TransformPreset, WebLinkRule};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -173,6 +178,10 @@ struct Model {
     inline_appearance: bool,
     /// The event being handled is a close request that stops the waiting.
     escaping: bool,
+    /// The writes the host answered `ConfigWritten`.
+    written: BTreeSet<u64>,
+    /// The highest `seq` of a "Saved" mark seen.
+    mark_seq: u64,
 }
 
 impl Model {
@@ -279,6 +288,8 @@ impl Model {
             outside_servers: BTreeSet::new(),
             inline_appearance,
             escaping: false,
+            written: BTreeSet::new(),
+            mark_seq: 0,
         }
     }
 
@@ -346,7 +357,9 @@ impl Model {
         let written_so_far = self.texts.len();
         // a second close request stops waiting for the writes
         self.escaping = matches!(ev, Ev::CloseRequested) && self.w.view().footer.saving.is_some();
+        let sent = ev.clone();
         self.w.send(ev);
+        self.check_marks(&sent);
         for root in self.w.view().databases.iter().flat_map(|d| &d.roots) {
             let shown = self.scan_paths.entry(root.id).or_default();
             shown.insert(root.scan_path.clone());
@@ -387,10 +400,114 @@ impl Model {
         self.check_footer();
     }
 
+    /// A new "Saved" mark is true: the answer just handled says so, and what
+    /// it marks is in a text the file took.
+    fn check_marks(&mut self, ev: &Ev) {
+        if let Ev::ConfigWritten { id } = ev {
+            self.written.insert(*id);
+        }
+        let v = self.w.view();
+        let mut fresh = Vec::new();
+        let mut highest = self.mark_seq;
+        for (id, mark) in &v.marks {
+            if let SaveMark::Saved { seq } = mark
+                && *seq > self.mark_seq
+            {
+                highest = highest.max(*seq);
+                fresh.push(id.as_str());
+            }
+        }
+        self.mark_seq = highest;
+        for id in fresh {
+            let mut parts = id.split('\n');
+            let name = parts.next().unwrap_or_default();
+            match name {
+                "public-url" | "guest-access" | "user-disabled" | "server-exclusions"
+                | "server-remap" => {
+                    assert!(
+                        matches!(ev, Ev::AdminResponded { result: Ok(_), .. }),
+                        "{id:?} saved on {ev:?}"
+                    );
+                }
+                "web-link" => assert!(
+                    matches!(ev, Ev::WebLinksStored { result: Ok(()), .. }),
+                    "{id:?} saved on {ev:?}"
+                ),
+                "schedule" => assert!(
+                    matches!(ev, Ev::ScheduleChanged { result: Ok(()) }),
+                    "{id:?} saved on {ev:?}"
+                ),
+                _ => {
+                    let Ev::ConfigWritten { id: write } = ev else {
+                        panic!("{id:?} saved on {ev:?}");
+                    };
+                    // the General page's values are the answered write's
+                    let text = &self.texts[write];
+                    match name {
+                        "theme" => assert_eq!(theme_from_text(text), v.appearance.theme),
+                        "language" => {
+                            assert_eq!(language_from_text(text, None), v.appearance.language)
+                        }
+                        "history-limit" => {
+                            assert_eq!(history_limit_from_text(text), v.history.limit)
+                        }
+                        "network-limit" => assert_eq!(
+                            Some(thumbnail_settings_from_text(text).network_limit_mb),
+                            v.thumbnails.as_ref().map(|t| t.network_limit_mb)
+                        ),
+                        _ => {}
+                    }
+                    let row: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+                    let is = |id_of: &dyn std::fmt::Debug| {
+                        format!("{id_of:?}").ends_with(&format!("({row})"))
+                    };
+                    let database = v.databases.iter().find(|d| is(&d.id));
+                    let root = v
+                        .databases
+                        .iter()
+                        .flat_map(|d| &d.roots)
+                        .find(|r| is(&r.id));
+                    let shown = match name {
+                        "database-name" => database.map(|d| d.name.clone()),
+                        "scan-path" => root.map(|r| r.scan_path.clone()),
+                        "exclusion" => parts.next().map(str::to_string),
+                        _ => None,
+                    };
+                    let took = self.written.iter().any(|w| {
+                        let Some(doc) = self.texts.get(w).and_then(|t| doc_of(t)) else {
+                            return false;
+                        };
+                        match (name, &shown) {
+                            ("database-name", Some(n)) => doc.contains_key(n),
+                            ("scan-path", Some(p)) => doc
+                                .values()
+                                .any(|(_, roots)| roots.iter().any(|r| r.0 == *p)),
+                            ("exclusion", Some(g)) => globs_of(&doc).contains(g),
+                            _ => true,
+                        }
+                    });
+                    assert!(took, "{id:?} ({shown:?}) saved, but no write had it");
+                }
+            }
+        }
+    }
+
     /// The footer never says Close over a conflict, and "Saving, then
     /// closing…" only while an answer is owed.
     fn check_footer(&mut self) {
         let v = self.w.view();
+        if self.calls.is_empty() && self.timer.is_empty() && self.stores.is_empty() {
+            let saving: Vec<&String> = v
+                .marks
+                .iter()
+                .filter(|(_, m)| **m == SaveMark::Saving)
+                .map(|(id, _)| id)
+                .collect();
+            assert!(
+                saving.is_empty(),
+                "nothing is out, yet {saving:?} is saving"
+            );
+        }
         if v.footer.saving.is_some() {
             assert!(
                 !self.queue.is_empty()

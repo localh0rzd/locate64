@@ -286,6 +286,11 @@ impl ScheduleSection {
         self.field.on_the_way().is_some()
     }
 
+    /// The field holds text that was not committed.
+    pub(super) fn is_typed(&self) -> bool {
+        self.field.typed().is_some()
+    }
+
     /// A change is committed and not yet asked of the host.
     pub(super) fn has_queued(&self) -> bool {
         self.field.queued().is_some()

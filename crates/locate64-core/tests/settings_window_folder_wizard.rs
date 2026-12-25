@@ -699,6 +699,8 @@ fn a_link_is_finished_while_another_row_is_being_typed() {
             WebLinkText::new("/srv/media", "https://files.test/media"),
         ],
     }));
+    // the wizard's link gets no mark, so no "Saving" that would end in nothing
+    assert!(!w.view().marks.keys().any(|id| id.starts_with("web-link\n")));
     w.send(Ev::WebLinksStored {
         server: SRV.into(),
         scope,

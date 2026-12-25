@@ -18,6 +18,7 @@ mod own_tokens;
 mod preferences;
 mod protocol;
 mod remap;
+mod save_marks;
 mod schedule;
 mod server_databases;
 mod sync_options;
@@ -76,6 +77,8 @@ pub use remap::{
     RemapDraftView, RemapRuleView, RemapServerView, RemapSuggestionView, RemapTestView, RemapView,
     ServerListFailure,
 };
+use save_marks::Marks;
+pub use save_marks::{SaveMark, SavedKey};
 use schedule::ScheduleSection;
 pub use schedule::{
     EVERY_HOURS_CHOICES, ScheduleFailure, ScheduleParseError, ScheduleRequest, ScheduleSetting,
@@ -2537,6 +2540,9 @@ pub struct DatabaseView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ViewState {
+    /// The "Saved" and "Saving" marks by [`SavedKey::id`]; see
+    /// [`SavedKey`] for how to look one up.
+    pub marks: BTreeMap<String, SaveMark>,
     /// The footer: Close or Save.
     pub footer: FooterView,
     /// The close question, while it awaits its answer.
@@ -2959,6 +2965,7 @@ pub struct SettingsWindow {
     announced: preferences::Effective,
     /// The `[history] limit` the host was last told (or started with).
     announced_history_limit: u32,
+    marks: Marks,
 }
 
 #[derive(Default)]
@@ -3081,6 +3088,23 @@ impl Leaving {
     }
 }
 
+impl ViewState {
+    /// The mark next to `key`, if it has one.
+    pub fn mark(&self, key: &SavedKey) -> Option<SaveMark> {
+        if let SavedKey::Field(FieldId::Exclude(root, index)) = key {
+            let mut roots = self.databases.iter().flat_map(|d| &d.roots);
+            let glob = roots
+                .find(|r| r.id == *root)?
+                .exclude
+                .get(*index)?
+                .glob
+                .clone();
+            return self.mark(&SavedKey::Exclusion { root: *root, glob });
+        }
+        self.marks.get(&key.id()).copied()
+    }
+}
+
 impl SettingsWindow {
     /// A model over the config document `config_text`.
     pub fn new(config_text: &str, mut platform: Platform) -> Result<SettingsWindow, ConfigError> {
@@ -3190,6 +3214,7 @@ impl SettingsWindow {
             disk: config_text.to_string(),
             told: config_text.to_string(),
             refused_in_a_row: 0,
+            marks: Marks::default(),
             unsaved: ConfigPatch::default(),
             landed_deletions: BTreeSet::new(),
         };
@@ -3221,6 +3246,7 @@ impl SettingsWindow {
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SettingsWindowEvent) {
         let reloads = matches!(event, SettingsWindowEvent::ConfigReloaded { .. });
+        let before = self.marks_before(&event);
         self.handle(event);
         // an edit typed for a rule goes with the rule
         let rules = self.remap_servers();
@@ -3234,6 +3260,7 @@ impl SettingsWindow {
         self.request_web_links();
         self.keep_wizard_for_admins();
         self.open_wizard_for_empty_server();
+        self.marks_after(before);
     }
 
     /// Closes the wizard of a Server the viewer no longer administers.
@@ -3867,6 +3894,7 @@ impl SettingsWindow {
                 {
                     self.close_failed();
                 }
+                self.marks.call_answered(&server, &call, &result);
                 let wizard = self.wizard.as_mut().filter(|w| w.server() == server);
                 let by_wizard = wizard.as_ref().is_some_and(|w| w.owns(&call));
                 let answered = wizard.map(|w| w.database_answered(&call, &result));
@@ -3970,6 +3998,13 @@ impl SettingsWindow {
                     })
                     .flatten();
                 let failed = result.is_err();
+                if !failed {
+                    for (id, text) in self.web_links.sent_changes(&server, scope) {
+                        let server = server.clone();
+                        let key = SavedKey::WebLink { server, scope, id };
+                        self.marks.saved(key, Some(text));
+                    }
+                }
                 let commands = self.web_links.stored(&server, scope, result);
                 self.commands.extend(commands);
                 if wizard_done == Some(true) {
@@ -4421,7 +4456,12 @@ impl SettingsWindow {
                 self.finish_close();
             }
             SettingsWindowEvent::ScheduleChanged { result } => {
+                let changing = self.schedule.changing();
+                let ok = result.is_ok();
                 let (command, failed) = self.schedule.changed(result);
+                if ok && changing && !self.schedule.changing() {
+                    self.marks.saved(SavedKey::Schedule, None);
+                }
                 self.commands.extend(command);
                 if failed {
                     self.close_failed();
@@ -4743,6 +4783,9 @@ impl SettingsWindow {
                     self.told.clone_from(&written.text);
                 }
                 self.refused_in_a_row = 0;
+                for w in &done {
+                    self.marks.landed(w.id);
+                }
                 // the limit is announced only now that the file has it
                 if let Some(limit) = done.last().map(|w| w.history_limit)
                     && limit != self.announced_history_limit
@@ -4977,6 +5020,7 @@ impl SettingsWindow {
     /// has no Server entry: its defaults).
     fn admin_call(&mut self, server: &str, action: Option<AdminAction>) {
         let Some(action) = action else { return };
+        self.marks.call_sent(server, &action);
         let (storage, pin) = self
             .server(server)
             .map(|d| (d.token_storage, d.tls_fingerprint))
@@ -6602,7 +6646,6 @@ impl SettingsWindow {
         {
             self.sign_in = None;
             self.sign_in_error = Some(certificate_changed_message());
-            return;
         }
         // only a report about the pin that is stored counts
         if self.server(&url).and_then(|s| s.tls_fingerprint).as_ref() != Some(&pinned) {
@@ -6625,6 +6668,7 @@ impl SettingsWindow {
             .retain(|(u, c)| *u != url || *c != ConnectionStatus::Testing);
         // an Admin call that was out got this instead of its answer
         self.admin.calls_lost(&url);
+        self.marks.calls_lost(&url);
         self.close_calls_lost(&url);
         self.sync.lost(&url);
         if let Some(l) = &mut self.leaving
@@ -7443,6 +7487,7 @@ impl SettingsWindow {
                 .any(|d| d.live() && self.update_now_enabled(d)),
         };
         ViewState {
+            marks: self.marks_view(),
             footer: self.footer_view(),
             close_question: self.close_question.clone(),
             global_exclusions,

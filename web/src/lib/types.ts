@@ -398,6 +398,9 @@ export interface RemapServerView {
   import_enabled: boolean;
 }
 
+/** What to draw next to a field, check box, choice or row. */
+export type SaveMark = { state: "saving" } | { state: "saved"; seq: number };
+
 /** The part of the settings model's `ViewState` the non-Admin web sections read. */
 export interface SettingsViewState {
   sections: SettingsSection[];
@@ -406,6 +409,11 @@ export interface SettingsViewState {
   category_server: string | null;
   window_state: string;
   footer: { button: "Close" | "Save"; saving: Message | null };
+  /** The "Saved" and "Saving" marks: `marks[["scan-path", root.id].join("\n")]`; the ids are listed
+      at the core's `SavedKey`. Keep the highest `seq` seen in any view (also of marks whose control
+      is not drawn) for the whole window and show a "Saved" only when its `seq` is above that; `seq`
+      starts at 1 again with a new model. */
+  marks: Record<string, SaveMark>;
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; limit_conflict: string | null; clear_pending: boolean };
