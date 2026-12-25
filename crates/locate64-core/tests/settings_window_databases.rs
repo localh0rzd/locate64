@@ -1,11 +1,11 @@
 //! Databases and Roots section of the settings model.
 
 use crate::common::{self, portable_roots};
-use locate64_core::Config;
 use locate64_core::settings_window::{
     CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId,
     SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
+use locate64_core::{Config, TransformPreset};
 
 const DOC: &str = r#"# my locate64 config
 future_key = "kept"
@@ -3452,4 +3452,644 @@ fn an_index_deletion_stays_owed_while_a_failed_write_shows_the_removed_database_
     assert!(w.drain_commands().contains(&Cmd::DeleteIndex {
         database: "media".into()
     }));
+}
+
+/// `change` to a Database, a hand edit of the file that has the window plan it
+/// again, then the Database's removal (its Index too). The removal's write is
+/// refused: the file holds our change, landed all the same, and a line someone
+/// else added. Returns what is written then, having answered it.
+fn removed_after_our_own_change_landed(
+    change: impl FnOnce(&mut SettingsWindow),
+    gone: &str,
+) -> (String, Vec<Cmd>) {
+    let mut w = window();
+    change(&mut w);
+    let first = write_of(&mut w);
+    let touched = format!("# touched\n{}", portable_roots(DOC));
+    w.send(Ev::ConfigReloaded {
+        text: touched.clone(),
+    });
+    let second = write_of(&mut w);
+    let database = db(&w, gone);
+    w.send(Ev::RemoveDatabaseRequested { database });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    write_of(&mut w);
+    w.send(Ev::ConfigWriteRefused {
+        id: first.0,
+        current: touched,
+    });
+    w.send(Ev::ConfigWriteRefused {
+        id: second.0,
+        current: format!("# other\n{}", second.1),
+    });
+    let again = write_of(&mut w);
+    assert!(again.1.starts_with("# other\n"), "{}", again.1);
+    w.send(Ev::ConfigWritten { id: again.0 });
+    (again.1, w.drain_commands())
+}
+
+#[test]
+fn a_removal_after_our_rename_goes_through_when_the_file_holds_the_rename() {
+    let (text, cmds) = removed_after_our_own_change_landed(
+        |w| {
+            let media = db(w, "media");
+            edit(w, FieldId::DatabaseName(media), "movies");
+        },
+        "movies",
+    );
+    assert!(!text.contains("movies"), "{text}");
+    assert!(
+        cmds.contains(&Cmd::DeleteIndex {
+            database: "movies".into()
+        }),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn a_removal_after_our_published_path_edit_goes_through_when_the_file_holds_the_edit() {
+    let (text, cmds) = removed_after_our_own_change_landed(
+        |w| {
+            let root = root_id(w, "docs", 0);
+            edit(w, FieldId::PublishedPath(root), "/srv/d");
+        },
+        "docs",
+    );
+    assert!(!text.contains("databases.docs"), "{text}");
+    assert!(
+        cmds.contains(&Cmd::DeleteIndex {
+            database: "docs".into()
+        }),
+        "{cmds:?}"
+    );
+}
+
+/// The same, but the other program changed the Database that was removed: that
+/// change is not lost to the removal.
+#[test]
+fn a_database_changed_outside_after_our_rename_stays_though_it_was_removed() {
+    let mut w = window();
+    let media = db(&w, "media");
+    edit(&mut w, FieldId::DatabaseName(media), "movies");
+    let first = write_of(&mut w);
+    let touched = format!("# touched\n{}", portable_roots(DOC));
+    w.send(Ev::ConfigReloaded {
+        text: touched.clone(),
+    });
+    let second = write_of(&mut w);
+    let movies = db(&w, "movies");
+    w.send(Ev::RemoveDatabaseRequested { database: movies });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    write_of(&mut w);
+    w.send(Ev::ConfigWriteRefused {
+        id: first.0,
+        current: touched,
+    });
+    let theirs = second
+        .1
+        .replace("one_filesystem = false", "one_filesystem = true");
+    assert_ne!(theirs, second.1);
+    w.send(Ev::ConfigWriteRefused {
+        id: second.0,
+        current: theirs,
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::DeleteIndex { .. })),
+        "{cmds:?}"
+    );
+    assert!(w.view().databases.iter().any(|d| d.name == "movies"));
+}
+
+/// A Database that was never written has no write to carry its removal: going
+/// back to the state before an unanswered write must not bring it back.
+#[test]
+fn a_removed_new_database_stays_removed_when_an_unanswered_write_is_planned_again() {
+    let mut w = window();
+    w.send(Ev::AddDatabase);
+    let docs = db(&w, "docs");
+    w.send(Ev::OneFilesystemSet {
+        database: docs,
+        value: false,
+    });
+    write_of(&mut w);
+    let new = db(&w, "database");
+    w.send(Ev::RemoveDatabaseRequested { database: new });
+    w.send(Ev::RemoveDatabaseConfirmed {
+        delete_index: false,
+    });
+    w.send(Ev::ConfigReloaded {
+        text: format!("# touched\n{}", portable_roots(DOC)),
+    });
+    let shown: Vec<String> = w.view().databases.into_iter().map(|d| d.name).collect();
+    assert_eq!(shown, ["media", "docs"]);
+}
+
+/// `one`, then `two`, each written and neither answered; the refusal of the
+/// second holds the first, landed all the same, and a line someone else added.
+/// Returns the window and what it writes then.
+fn refused_on_our_first_change_from(
+    doc: &str,
+    one: impl FnOnce(&mut SettingsWindow),
+    two: impl FnOnce(&mut SettingsWindow),
+) -> (SettingsWindow, String) {
+    let mut w = SettingsWindow::new(&portable_roots(doc), Platform::default()).unwrap();
+    one(&mut w);
+    let first = one_write(&mut w);
+    two(&mut w);
+    let second = one_write(&mut w);
+    refuse(&mut w, second.0, &format!("# other\n{}", first.2));
+    let again = writes(&mut w);
+    assert_eq!(again.len(), 1, "the second change is written: {again:#?}");
+    let text = again[0].2.clone();
+    assert!(text.starts_with("# other\n"), "{text}");
+    (w, text)
+}
+
+fn refused_on_our_first_change(
+    one: impl FnOnce(&mut SettingsWindow),
+    two: impl FnOnce(&mut SettingsWindow),
+) -> (SettingsWindow, String) {
+    refused_on_our_first_change_from(DOC, one, two)
+}
+
+fn view_of(w: &SettingsWindow, name: &str) -> locate64_core::settings_window::DatabaseView {
+    let view = w.view();
+    view.databases
+        .iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .clone()
+}
+
+fn flag(w: &mut SettingsWindow, value: bool) {
+    let database = db(w, "media");
+    w.send(Ev::OneFilesystemSet { database, value });
+}
+
+fn publish(w: &mut SettingsWindow, path: &str) {
+    let root = root_id(w, "docs", 0);
+    edit(w, FieldId::PublishedPath(root), path);
+}
+
+#[test]
+fn a_flag_turned_back_stays_so_when_the_file_holds_our_first_change() {
+    let (w, text) = refused_on_our_first_change(|w| flag(w, true), |w| flag(w, false));
+    let config = Config::parse(&text).unwrap();
+    assert!(
+        !config.database("media").unwrap().one_filesystem(),
+        "{text}"
+    );
+    assert!(!view_of(&w, "media").one_filesystem);
+}
+
+#[test]
+fn a_transform_taken_back_stays_so_when_the_file_holds_our_first_change() {
+    let choose = |w: &mut SettingsWindow, choice| {
+        let database = db(w, "media");
+        w.send(Ev::TransformChosen { database, choice });
+    };
+    let (w, text) = refused_on_our_first_change(
+        |w| choose(w, TransformPreset::AccentFolding),
+        |w| choose(w, TransformPreset::None),
+    );
+    assert!(!text.contains("transform"), "{text}");
+    assert_eq!(view_of(&w, "media").transform, TransformPreset::None);
+}
+
+#[test]
+fn a_second_published_path_is_no_conflict_with_our_first_one() {
+    let (w, text) = refused_on_our_first_change(|w| publish(w, "/srv/a"), |w| publish(w, "/srv/b"));
+    assert!(
+        text.contains("/srv/b") && !text.contains("/srv/a"),
+        "{text}"
+    );
+    assert_eq!(view_of(&w, "docs").roots[0].published_path_conflict, None);
+}
+
+#[test]
+fn a_second_rename_is_no_conflict_with_our_first_one() {
+    let rename = |w: &mut SettingsWindow, from: &str, to: &str| {
+        let database = db(w, from);
+        edit(w, FieldId::DatabaseName(database), to);
+    };
+    let (w, text) = refused_on_our_first_change(
+        |w| rename(w, "media", "movies"),
+        |w| rename(w, "movies", "films"),
+    );
+    assert!(
+        text.contains("databases.films") && !text.contains("movies"),
+        "{text}"
+    );
+    assert_eq!(view_of(&w, "films").name_conflict, None);
+}
+
+#[test]
+fn a_root_removed_after_our_edit_of_it_does_not_come_back() {
+    let doc = format!("{DOC}\n[[databases.docs.roots]]\nscan_path = \"/home/me/more\"\n");
+    let (w, text) = refused_on_our_first_change_from(
+        &doc,
+        |w| publish(w, "/srv/a"),
+        |w| {
+            let root = root_id(w, "docs", 0);
+            w.send(Ev::RemoveRoot { root });
+        },
+    );
+    assert!(!text.contains("/srv/a"), "{text}");
+    assert_eq!(view_of(&w, "docs").roots.len(), 1);
+}
+
+/// What another program changes on top of our first change still counts.
+#[test]
+fn a_change_made_by_hand_on_our_first_one_conflicts_or_is_taken() {
+    let mut w = window();
+    publish(&mut w, "/srv/a");
+    let first = one_write(&mut w);
+    publish(&mut w, "/srv/b");
+    let second = one_write(&mut w);
+    let theirs = first
+        .2
+        .replace("/srv/a", "/srv/theirs")
+        .replace("one_filesystem = false", "one_filesystem = true");
+    refuse(&mut w, second.0, &theirs);
+    assert_eq!(writes(&mut w), [], "nothing is written over it");
+    assert_eq!(
+        view_of(&w, "docs").roots[0].published_path_conflict,
+        Some("/srv/theirs".into())
+    );
+    assert!(view_of(&w, "media").one_filesystem);
+}
+
+/// Once a later write of ours is confirmed, the file holding an earlier one is
+/// somebody else's doing.
+#[test]
+fn an_older_state_of_ours_set_again_by_hand_conflicts() {
+    let mut w = window();
+    publish(&mut w, "/srv/a");
+    let first = one_write(&mut w);
+    publish(&mut w, "/srv/b");
+    let second = one_write(&mut w);
+    publish(&mut w, "/srv/c");
+    let third = one_write(&mut w);
+    w.send(Ev::ConfigWritten { id: first.0 });
+    w.send(Ev::ConfigWritten { id: second.0 });
+    refuse(&mut w, third.0, &format!("# other\n{}", first.2));
+    assert_eq!(
+        view_of(&w, "docs").roots[0].published_path_conflict,
+        Some("/srv/a".into())
+    );
+}
+
+#[test]
+fn a_second_history_limit_is_no_conflict_with_our_first_one() {
+    let limit = |w: &mut SettingsWindow, value: &str| {
+        w.send(Ev::HistoryLimitEdited(value.into()));
+        w.send(Ev::HistoryLimitCommitted);
+    };
+    let (_, text) = refused_on_our_first_change(|w| limit(w, "200"), |w| limit(w, "300"));
+    assert!(text.contains("limit = 300"), "{text}");
+}
+
+/// The removed Database's old name belongs to a new one now: what the file has
+/// under it is not the removed one.
+#[test]
+fn a_removal_does_not_take_the_new_database_that_has_its_old_name() {
+    for older_confirmed in [false, true] {
+        let mut w = window();
+        flag(&mut w, true);
+        let mut older = vec![one_write(&mut w).0];
+        let docs = db(&w, "docs");
+        edit(&mut w, FieldId::DatabaseName(docs), "movies");
+        older.push(one_write(&mut w).0);
+        w.send(Ev::AddDatabase);
+        let new = w.view().databases[2].id;
+        edit(&mut w, FieldId::DatabaseName(new), "docs");
+        w.send(Ev::FolderPicked {
+            target: PickTarget::NewRoot(new),
+            path: common::root("/home/me/docs"),
+        });
+        older.push(one_write(&mut w).0);
+        remove_with_index(&mut w, "movies");
+        let removal = one_write(&mut w);
+        if older_confirmed {
+            for id in older {
+                w.send(Ev::ConfigWritten { id });
+            }
+        }
+        w.send(Ev::ConfigReloaded {
+            text: format!("# other\n{}", removal.2),
+        });
+        let mut deleted = Vec::new();
+        let mut file = format!("# other\n{}", removal.2);
+        let mut answered = 0;
+        let mut pending = vec![];
+        loop {
+            for c in w.drain_commands() {
+                match c {
+                    Cmd::WriteConfig { id, text, .. } => pending.push((id, text)),
+                    Cmd::DeleteIndex { database } => deleted.push(database),
+                    _ => {}
+                }
+            }
+            if answered == 0 {
+                // the removal's write, then what was planned on the report
+                w.send(Ev::ConfigWritten { id: removal.0 });
+            } else if let Some((id, text)) = pending.get(answered - 1).cloned() {
+                file = text;
+                w.send(Ev::ConfigWritten { id });
+            } else {
+                break;
+            }
+            answered += 1;
+        }
+        assert_eq!(deleted, ["movies"], "confirmed: {older_confirmed}");
+        assert!(
+            file.contains("databases.docs") && !file.contains("movies"),
+            "{file}"
+        );
+        let shown: Vec<String> = w.view().databases.into_iter().map(|d| d.name).collect();
+        assert_eq!(shown, ["media", "docs"], "confirmed: {older_confirmed}");
+    }
+}
+
+/// The removal of the old `media` and the rename of `docs` to that name are
+/// both unanswered: what the file has as `media` is the renamed one, not the
+/// removed one changed by someone.
+#[test]
+fn a_database_renamed_to_a_removed_ones_name_stays_when_the_file_holds_the_rename() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    one_write(&mut w);
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "media");
+    let rename = one_write(&mut w);
+    refuse(&mut w, rename.0, &format!("# other\n{}", rename.2));
+    let shown: Vec<(DatabaseRowId, String)> = w
+        .view()
+        .databases
+        .into_iter()
+        .map(|d| (d.id, d.name))
+        .collect();
+    assert_eq!(shown, [(docs, "media".to_string())]);
+    no_index_deleted(&mut w);
+}
+
+/// Removing a new Database frees the name another one was waiting for.
+#[test]
+fn removing_a_new_database_saves_the_rename_it_held_back() {
+    let mut w = window();
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].clone();
+    let media = db(&w, "media");
+    edit(&mut w, FieldId::DatabaseName(media), &new.name);
+    assert_eq!(writes(&mut w), []);
+    w.send(Ev::RemoveDatabaseRequested { database: new.id });
+    let text = one_write(&mut w).2;
+    assert!(text.contains(&format!("databases.{}", new.name)), "{text}");
+}
+
+/// The file is known to hold a new Database under the removed one's name,
+/// though the window, taken back after a failed write, shows none: the Index
+/// is not deleted.
+#[test]
+fn an_index_is_kept_while_the_file_is_known_to_have_a_database_of_that_name() {
+    let mut w = window();
+    remove_with_index(&mut w, "docs");
+    let removal = one_write(&mut w);
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[1].id;
+    edit(&mut w, FieldId::DatabaseName(new), "docs");
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: common::root("/srv/new"),
+    });
+    let added = one_write(&mut w);
+    // the removal landed, and someone else wrote a line: all is planned again
+    refuse(&mut w, removal.0, &format!("# other\n{}", removal.2));
+    let again = one_write(&mut w);
+    // the file has the new one all the same, and the last write fails
+    w.send(Ev::ConfigWritten { id: added.0 });
+    w.send(Ev::ConfigWriteFailed { id: again.0 });
+    no_index_deleted(&mut w);
+}
+
+fn reloaded(w: &mut SettingsWindow, text: &str) {
+    w.send(Ev::ConfigReloaded { text: text.into() });
+}
+
+/// A refusal that leaves nothing to write: what our writes gave the file is
+/// then history, and a hand edit that brings it back is one like any other.
+#[test]
+fn a_flag_set_by_hand_after_a_refusal_left_nothing_to_write_stays() {
+    let mut w = window();
+    flag(&mut w, true);
+    let first = one_write(&mut w);
+    let on = format!("# other\n{}", first.2);
+    refuse(&mut w, first.0, &on);
+    assert_eq!(writes(&mut w), []);
+    reloaded(&mut w, &format!("# other\n{}", portable_roots(DOC)));
+    assert!(!view_of(&w, "media").one_filesystem);
+    reloaded(&mut w, &on);
+    assert_eq!(writes(&mut w), []);
+    assert!(view_of(&w, "media").one_filesystem);
+}
+
+#[test]
+fn a_published_path_set_by_hand_after_the_files_value_was_taken_stays() {
+    let mut w = window();
+    publish(&mut w, "/srv/a");
+    let first = one_write(&mut w);
+    refuse(&mut w, first.0, &first.2.replace("/srv/a", "/srv/theirs"));
+    assert_eq!(writes(&mut w), []);
+    let root = root_id(&w, "docs", 0);
+    w.send(Ev::FieldFileValueUsed {
+        field: FieldId::PublishedPath(root),
+    });
+    reloaded(&mut w, &first.2);
+    assert_eq!(writes(&mut w), []);
+    assert_eq!(view_of(&w, "docs").roots[0].published_path, "/srv/a");
+}
+
+/// A flag set by hand and set back while a write of ours is on its way: the
+/// file is not back at our older text, it has moved on twice.
+#[test]
+fn a_flag_set_and_set_back_by_hand_beside_a_write_of_ours_stays_as_the_file_has_it() {
+    let mut w = window();
+    publish(&mut w, "/srv/a");
+    one_write(&mut w);
+    let mut by_hand: toml_edit::DocumentMut = portable_roots(DOC).parse().unwrap();
+    by_hand["databases"]["media"]["one_filesystem"] = toml_edit::value(true);
+    reloaded(&mut w, &by_hand.to_string());
+    assert!(view_of(&w, "media").one_filesystem);
+    one_write(&mut w);
+    reloaded(&mut w, &portable_roots(DOC));
+    assert!(!view_of(&w, "media").one_filesystem);
+    let written: toml_edit::DocumentMut = one_write(&mut w).2.parse().unwrap();
+    let flag = written["databases"]["media"].get("one_filesystem");
+    assert!(flag.is_none_or(|f| f.as_bool() == Some(false)), "{written}");
+}
+
+/// A hand edit leaves the renamed Database's entry just as the new one under
+/// its old name was written: both rows stay.
+#[test]
+fn a_renamed_database_edited_by_hand_to_equal_the_new_one_under_its_old_name_stays() {
+    let mut w = window();
+    let media = db(&w, "media");
+    let path = view_of(&w, "media").roots[0].scan_path.clone();
+    edit(&mut w, FieldId::DatabaseName(media), "movies");
+    one_write(&mut w);
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].id;
+    edit(&mut w, FieldId::DatabaseName(new), "media");
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: path.into(),
+    });
+    let added: toml_edit::DocumentMut = one_write(&mut w).2.parse().unwrap();
+    let mut by_hand: toml_edit::DocumentMut = portable_roots(DOC).parse().unwrap();
+    by_hand["databases"]["media"] = added["databases"]["media"].clone();
+    reloaded(&mut w, &by_hand.to_string());
+    let view = w.view().databases;
+    let row = |id| view.iter().find(|d| d.id == id).map(|d| d.name.as_str());
+    assert_eq!((row(media), row(new)), (Some("movies"), Some("media")));
+}
+
+/// A name a later write of ours gives another row does not count while the
+/// file does not have it: `docs` waits for the name of a new Database, which
+/// takes its name in turn.
+#[test]
+fn swapped_names_stay_apart_while_the_file_has_the_new_database_under_its_first_name() {
+    let mut w = window();
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].id;
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: common::root("/srv/new"),
+    });
+    let added = one_write(&mut w);
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "database");
+    assert_eq!(writes(&mut w), []);
+    edit(&mut w, FieldId::DatabaseName(new), "docs");
+    one_write(&mut w);
+    reloaded(&mut w, &format!("# other\n{}", added.2));
+    let view = w.view().databases;
+    let shown: Vec<(DatabaseRowId, &str)> = view.iter().map(|d| (d.id, d.name.as_str())).collect();
+    assert_eq!(shown[1..], [(docs, "database"), (new, "docs")]);
+    assert!(
+        view.iter()
+            .all(|d| d.error.is_none() && d.name_conflict.is_none())
+    );
+    let text = one_write(&mut w).2;
+    let config = Config::parse(&text).unwrap();
+    let scan = |name: &str| {
+        config.database(name).unwrap().roots()[0]
+            .scan_path()
+            .to_owned()
+    };
+    assert!(scan("database").ends_with("docs") && scan("docs").ends_with("new"));
+}
+
+/// Two Databases with equal Roots and options hand a name on while a third is
+/// added under the freed one: a file as it was before all that takes none of
+/// them away.
+#[test]
+fn a_name_handed_on_between_equal_databases_loses_none_when_no_write_landed() {
+    let root = "[[databases.NAME.roots]]\nscan_path = \"/data/same\"\n";
+    let doc = format!(
+        "[databases.a]\n\n{}\n[databases.b]\n\n{}",
+        root.replace("NAME", "a"),
+        root.replace("NAME", "b")
+    );
+    let mut w = SettingsWindow::new(&portable_roots(&doc), Platform::default()).unwrap();
+    let (a, b) = (db(&w, "a"), db(&w, "b"));
+    edit(&mut w, FieldId::DatabaseName(a), "z");
+    let first = one_write(&mut w);
+    edit(&mut w, FieldId::DatabaseName(b), "a");
+    one_write(&mut w);
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].id;
+    edit(&mut w, FieldId::DatabaseName(new), "b");
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: common::root("/data/same"),
+    });
+    one_write(&mut w);
+    refuse(
+        &mut w,
+        first.0,
+        &format!("# other\n{}", portable_roots(&doc)),
+    );
+    let shown: Vec<(DatabaseRowId, String)> = w
+        .view()
+        .databases
+        .into_iter()
+        .map(|d| (d.id, d.name))
+        .collect();
+    assert_eq!(
+        shown,
+        [(a, "z".into()), (b, "a".into()), (new, "b".to_string())]
+    );
+    let text = one_write(&mut w).2;
+    let config = Config::parse(&text).unwrap();
+    for name in ["z", "a", "b"] {
+        assert!(config.database(name).is_some(), "{text}");
+    }
+}
+
+/// Our rename is in the file with a change by hand on top, and a new Database
+/// has the old name: the renamed row follows its rename, and does not take the
+/// new one's entry.
+#[test]
+fn a_renamed_database_changed_by_hand_does_not_take_the_new_one_under_its_old_name() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "films");
+    one_write(&mut w);
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].id;
+    edit(&mut w, FieldId::DatabaseName(new), "docs");
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: common::root("/srv/new"),
+    });
+    let added = one_write(&mut w);
+    let by_hand = format!(
+        "{}\n[[databases.films.roots]]\nscan_path = \"/home/me/more\"\n",
+        added.2
+    );
+    reloaded(&mut w, &by_hand);
+    let view = w.view().databases;
+    let shown: Vec<(DatabaseRowId, &str)> = view.iter().map(|d| (d.id, d.name.as_str())).collect();
+    assert_eq!(shown[1..], [(docs, "films"), (new, "docs")]);
+    assert_eq!(view[1].roots.len(), 2);
+}
+
+/// The renamed Database is removed by hand, and a new one has its old name:
+/// the file looks as if the rename had not landed and the entry was edited
+/// (the test above), so the renamed one comes back for the User to see. No row
+/// goes without a word.
+#[test]
+fn a_renamed_database_removed_by_hand_comes_back_beside_the_new_one_under_its_old_name() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "films");
+    one_write(&mut w);
+    w.send(Ev::AddDatabase);
+    let new = w.view().databases[2].id;
+    edit(&mut w, FieldId::DatabaseName(new), "docs");
+    w.send(Ev::FolderPicked {
+        target: PickTarget::NewRoot(new),
+        path: common::root("/srv/new"),
+    });
+    let added = one_write(&mut w);
+    let mut by_hand: toml_edit::DocumentMut = added.2.parse().unwrap();
+    by_hand["databases"]
+        .as_table_like_mut()
+        .unwrap()
+        .remove("films");
+    reloaded(&mut w, &by_hand.to_string());
+    let view = w.view().databases;
+    let shown: Vec<(DatabaseRowId, &str)> = view.iter().map(|d| (d.id, d.name.as_str())).collect();
+    assert_eq!(shown[1..], [(docs, "films"), (new, "docs")]);
 }

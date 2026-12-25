@@ -196,6 +196,27 @@ struct Model {
     mark_seq: u64,
     /// The last write id the window had issued at the last reload.
     issued_at_reload: u64,
+    /// The names and Scan paths each Database row has shown.
+    rows: BTreeMap<DatabaseRowId, (BTreeSet<String>, BTreeSet<String>)>,
+    /// Rows whose removal the User confirmed and that were not shown again
+    /// since, each with the Databases changed by hand while the removal was
+    /// not in the file (or before, unknown to the window): it may be back.
+    confirmed: BTreeMap<DatabaseRowId, BTreeSet<String>>,
+    /// Rows of `confirmed` whose removal the file has had.
+    removal_landed: BTreeSet<DatabaseRowId>,
+    /// Databases changed or removed by hand that the window has not been
+    /// told of.
+    unseen_hand_edits: BTreeSet<String>,
+    /// Values set by hand while no write was in flight, by Database and, for
+    /// a Root's, its Scan path. They stay until the User or another hand edit
+    /// touches that Database.
+    hand_values: BTreeMap<(String, Option<String>), Option<String>>,
+    /// Databases removed by hand that the file has not had again since.
+    removed_by_hand: BTreeSet<String>,
+    /// Rows the User ever confirmed removing.
+    removed_rows: BTreeSet<DatabaseRowId>,
+    /// Every name of the rows whose Index the User chose to delete.
+    index_names: BTreeSet<String>,
 }
 
 impl Model {
@@ -263,6 +284,15 @@ impl Model {
         });
         w.drain_commands();
         let text_known = text.clone();
+        let rows = w
+            .view()
+            .databases
+            .iter()
+            .map(|d| {
+                let scans = d.roots.iter().map(|r| r.scan_path.clone()).collect();
+                (d.id, (BTreeSet::from([d.name.clone()]), scans))
+            })
+            .collect();
         Model {
             w,
             rng,
@@ -305,6 +335,14 @@ impl Model {
             written: BTreeSet::new(),
             mark_seq: 0,
             issued_at_reload: 0,
+            rows,
+            confirmed: BTreeMap::new(),
+            unseen_hand_edits: BTreeSet::new(),
+            removal_landed: BTreeSet::new(),
+            hand_values: BTreeMap::new(),
+            removed_by_hand: BTreeSet::new(),
+            removed_rows: BTreeSet::new(),
+            index_names: BTreeSet::new(),
         }
     }
 
@@ -328,7 +366,11 @@ impl Model {
             }
             Ev::ConfigReloaded { text } => {
                 self.known = text.clone();
-                self.issued_at_reload = self.texts.keys().max().copied().unwrap_or(0);
+                // as in the window: only news moves it, not one of our own
+                // texts coming back or a file that cannot be read
+                if text.parse::<DocumentMut>().is_ok() && !self.texts.values().any(|t| t == text) {
+                    self.issued_at_reload = self.texts.keys().max().copied().unwrap_or(0);
+                }
             }
             Ev::ConfigObserved { text } => self.known = text.clone(),
             // what the host found for a write made before the last reload may
@@ -342,8 +384,18 @@ impl Model {
         self.reloading = matches!(ev, Ev::ConfigReloaded { .. });
         match &ev {
             Ev::RemoveDatabaseRequested { database } => self.removal_asked = Some(*database),
-            Ev::RemoveDatabaseConfirmed { delete_index: true } => {
-                self.deleted_rows.extend(self.removal_asked);
+            Ev::RemoveDatabaseConfirmed { delete_index } => {
+                if let Some(row) = self.removal_asked {
+                    self.confirmed.insert(row, self.unseen_hand_edits.clone());
+                    self.removal_landed.remove(&row);
+                    self.removed_rows.insert(row);
+                    if *delete_index {
+                        self.deleted_rows.insert(row);
+                        if let Some((names, _)) = self.rows.get(&row) {
+                            self.index_names.extend(names.iter().cloned());
+                        }
+                    }
+                }
             }
             Ev::FieldEdited { field, value } => {
                 if matches!(field, FieldId::DatabaseName(_)) {
@@ -380,9 +432,73 @@ impl Model {
         let written_so_far = self.texts.len();
         // a second close request stops waiting for the writes
         self.escaping = matches!(ev, Ev::CloseRequested) && self.w.view().footer.saving.is_some();
+        // keeping ours in a conflict removes the glob the file has
+        if let Ev::FieldMineKept {
+            field: FieldId::Exclude(root, k),
+        } = &ev
+        {
+            let theirs = self
+                .w
+                .view()
+                .databases
+                .iter()
+                .flat_map(|d| &d.roots)
+                .filter(|r| r.id == *root)
+                .find_map(|r| r.exclude.get(*k)?.conflict.clone());
+            self.removed_globs.extend(theirs);
+        }
+        self.forget_hand_values(&ev);
         let sent = ev.clone();
+        let before: Vec<(DatabaseRowId, String)> = self
+            .w
+            .view()
+            .databases
+            .iter()
+            .map(|d| (d.id, d.name.clone()))
+            .collect();
         self.w.send(ev);
         self.check_marks(&sent);
+        // (one that was never written goes without a question)
+        let asked = match sent {
+            Ev::RemoveDatabaseRequested { database } => Some(database),
+            _ => None,
+        };
+        let view = self.w.view();
+        let shown: BTreeSet<DatabaseRowId> = view.databases.iter().map(|d| d.id).collect();
+        // what the User did not remove stays, unless someone else removed it
+        // (a row whose Database was changed by hand may be read anew)
+        // (an unreadable file has what it had before)
+        let file = doc_of(self.broken.as_deref().unwrap_or(&self.file)).unwrap_or_default();
+        self.removed_by_hand.retain(|n| !file.contains_key(n));
+        for (row, name) in before.iter().filter(|(row, _)| !shown.contains(row)) {
+            let by_hand = self.rows.get(row).is_some_and(|(names, _)| {
+                !names.is_disjoint(&self.unseen_hand_edits)
+                    || !names.is_disjoint(&self.removed_by_hand)
+            });
+            assert!(
+                discards
+                    || by_hand
+                    || asked == Some(*row)
+                    || self.confirmed.contains_key(row)
+                    // a removal the view took back, that the file has all the same
+                    || self.removed_rows.contains(row)
+                        && self.rows.get(row).is_some_and(|(names, _)| {
+                            names.iter().all(|n| !file.contains_key(n))
+                        }),
+                "{name} is gone though nobody removed it"
+            );
+        }
+        // a removed row that is shown again is visibly undone
+        self.confirmed.retain(|row, _| !shown.contains(row));
+        // (an unreadable file tells it nothing)
+        if self.known == self.file && self.broken.is_none() {
+            self.unseen_hand_edits.clear();
+        }
+        for d in self.w.view().databases {
+            let (names, scans) = self.rows.entry(d.id).or_default();
+            names.insert(d.name.clone());
+            scans.extend(d.roots.iter().map(|r| r.scan_path.clone()));
+        }
         for root in self.w.view().databases.iter().flat_map(|d| &d.roots) {
             let shown = self.scan_paths.entry(root.id).or_default();
             shown.insert(root.scan_path.clone());
@@ -426,6 +542,15 @@ impl Model {
     /// A new "Saved" mark is true: the answer just handled says so, and what
     /// it marks is in a text the file took.
     fn check_marks(&mut self, ev: &Ev) {
+        // as in the window: a refusal of a write whose text the file holds is
+        // that write done
+        let landed = match ev {
+            Ev::ConfigWriteRefused { id, current } if self.texts.get(id) == Some(current) => {
+                Some(Ev::ConfigWritten { id: *id })
+            }
+            _ => None,
+        };
+        let ev = landed.as_ref().unwrap_or(ev);
         if let Ev::ConfigWritten { id } = ev {
             self.written.insert(*id);
         }
@@ -687,9 +812,11 @@ impl Model {
     }
 
     /// The user gave up what could not be written: what is expected of the
-    /// file is what the file has.
+    /// file is what the file has, or had before an edit left it unreadable (it
+    /// is mended to that).
     fn forget_given_up(&mut self) {
-        let Ok(doc) = self.file.parse::<DocumentMut>() else {
+        let text = self.broken.clone().unwrap_or_else(|| self.file.clone());
+        let Ok(doc) = text.parse::<DocumentMut>() else {
             return;
         };
         self.theme = None;
@@ -708,7 +835,7 @@ impl Model {
         self.servers.clear();
         self.servers_removed
             .retain(|url| servers.and_then(|s| s.get(url)).is_none());
-        if let Some(databases) = doc_of(&self.file) {
+        if let Some(databases) = doc_of(&text) {
             self.deletions.retain(|n| !databases.contains_key(n));
         }
     }
@@ -771,6 +898,10 @@ impl Model {
                     assert!(
                         !shown,
                         "the Index of {database} is deleted while the view shows it again"
+                    );
+                    assert!(
+                        self.index_names.contains(&database),
+                        "the Index of {database} is deleted though the User never chose that"
                     );
                     self.deletions.remove(&database);
                 }
@@ -1318,7 +1449,12 @@ impl Model {
                     });
                 }
             }
-            9 => self.send(Ev::AddDatabase),
+            9 => {
+                self.send(Ev::AddDatabase);
+                if self.rng.chance(60) {
+                    self.take_a_name_given_up();
+                }
+            }
             10 => {
                 if let Some(dv) = dv {
                     self.send(Ev::RemoveDatabaseRequested { database: dv.id });
@@ -1851,6 +1987,44 @@ impl Model {
         }
     }
 
+    /// The Database just added gets the name another row was renamed from,
+    /// and that row's Roots and options: in the file it may look like that
+    /// row's Database did.
+    fn take_a_name_given_up(&mut self) {
+        let view = self.w.view();
+        let Some(new) = view.databases.last().map(|d| d.id) else {
+            return;
+        };
+        let held = |name: &String| view.databases.iter().any(|d| d.name == *name);
+        let Some((twin, name)) = view.databases.iter().find_map(|d| {
+            let (names, _) = self.rows.get(&d.id)?;
+            let name = names.iter().find(|n| !held(n))?;
+            Some((d.clone(), name.clone()))
+        }) else {
+            return;
+        };
+        let field = FieldId::DatabaseName(new);
+        self.send(Ev::FieldEdited {
+            field: field.clone(),
+            value: name,
+        });
+        self.send(Ev::FieldCommitted { field });
+        self.send(Ev::OneFilesystemSet {
+            database: new,
+            value: twin.one_filesystem,
+        });
+        self.send(Ev::TransformChosen {
+            database: new,
+            choice: twin.transform,
+        });
+        for root in twin.roots {
+            self.send(Ev::FolderPicked {
+                target: PickTarget::NewRoot(new),
+                path: root.scan_path,
+            });
+        }
+    }
+
     /// The unreadable file is mended by hand (the markers keep it from being
     /// a text the window has written).
     fn repair(&mut self) {
@@ -1866,6 +2040,111 @@ impl Model {
         }
     }
 
+    /// No row of that name has anything typed, refused or in conflict, and no
+    /// write error stands.
+    fn untouched(&self, name: &str) -> bool {
+        let view = self.w.view();
+        view.config_write_error.is_none()
+            && self.typed_text.is_empty()
+            && view.databases.iter().filter(|d| d.name == name).all(|d| {
+                d.error.is_none()
+                    && d.name_conflict.is_none()
+                    && d.transform_error.is_none()
+                    && d.roots.iter().all(|r| {
+                        r.scan_path_error.is_none()
+                            && r.published_path_error.is_none()
+                            && r.published_path_conflict.is_none()
+                            && r.exclude.iter().all(|g| g.error.is_none())
+                    })
+            })
+    }
+
+    /// What the User does to a Database may replace what was set by hand.
+    fn forget_hand_values(&mut self, ev: &Ev) {
+        let view = self.w.view();
+        let of_root = |root: RootRowId| {
+            view.databases
+                .iter()
+                .find(|d| d.roots.iter().any(|r| r.id == root))
+                .map(|d| d.id)
+        };
+        let row = match ev {
+            Ev::OneFilesystemSet { database, .. }
+            | Ev::TransformChosen { database, .. }
+            | Ev::AddRoot { database }
+            | Ev::AddRootByPickingRequested { database } => Some(*database),
+            Ev::FolderPicked {
+                target: PickTarget::NewRoot(database),
+                ..
+            } => Some(*database),
+            Ev::RemoveDatabaseConfirmed { .. } => self.removal_asked,
+            Ev::RemoveRoot { root } => of_root(*root),
+            Ev::FieldEdited { field, .. }
+            | Ev::FieldCommitted { field }
+            | Ev::FieldMineKept { field }
+            | Ev::FieldFileValueUsed { field } => match field {
+                FieldId::DatabaseName(database) => Some(*database),
+                FieldId::ScanPath(root) | FieldId::PublishedPath(root) => of_root(*root),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut names = row
+            .and_then(|row| self.rows.get(&row))
+            .map(|(names, _)| names.clone())
+            .unwrap_or_default();
+        // a name given to another row is that row's from then on
+        if let Ev::FieldEdited {
+            field: FieldId::DatabaseName(_),
+            value,
+        } = ev
+        {
+            names.insert(value.clone());
+        }
+        self.hand_values.retain(|(n, _), _| !names.contains(n));
+    }
+
+    /// A write that replaces the file has what was set by hand.
+    fn check_hand_values(&self, text: &str) {
+        let Ok(doc) = text.parse::<DocumentMut>() else {
+            return;
+        };
+        for ((name, scan), want) in &self.hand_values {
+            let Some(db) = doc
+                .get("databases")
+                .and_then(|d| d.get(name))
+                .and_then(Item::as_table_like)
+            else {
+                continue;
+            };
+            let have = match scan {
+                None => Some(
+                    db.get("one_filesystem")
+                        .and_then(Item::as_bool)
+                        .unwrap_or(true)
+                        .to_string(),
+                ),
+                Some(scan) => {
+                    let Some(root) =
+                        db.get("roots")
+                            .and_then(Item::as_array_of_tables)
+                            .and_then(|a| {
+                                a.iter().find(|r| {
+                                    r.get("scan_path").and_then(Item::as_str) == Some(scan)
+                                })
+                            })
+                    else {
+                        continue;
+                    };
+                    root.get("published_path")
+                        .and_then(Item::as_str)
+                        .map(String::from)
+                }
+            };
+            assert_eq!(have, *want, "what was set by hand in {name} is overwritten");
+        }
+    }
+
     /// Changes the file by hand: one edit that leaves it loadable.
     fn outside_edit(&mut self) -> Option<String> {
         let mut doc: DocumentMut = self.file.parse().ok()?;
@@ -1876,10 +2155,21 @@ impl Model {
             .map(|(k, _)| k.to_string())
             .collect();
         let name = names.get(self.rng.below(names.len()))?.clone();
-        let op = self.rng.below(10);
+        let op = self.rng.below(11);
+        // nothing of ours is on its way, and nothing of the User's is waiting
+        let quiet = self.queue.is_empty() && self.answers.is_empty() && self.untouched(&name);
         let fresh = self.fresh("**/o");
         let scan = common::root(&self.fresh("/o"));
         let dbs = doc.get_mut("databases")?.as_table_like_mut()?;
+        if matches!(op, 0..=3 | 6 | 7 | 10) {
+            self.unseen_hand_edits.insert(name.clone());
+            for (row, edited) in &mut self.confirmed {
+                if !self.removal_landed.contains(row) {
+                    edited.insert(name.clone());
+                }
+            }
+            self.hand_values.retain(|(n, _), _| *n != name);
+        }
         match op {
             8 | 9 => {
                 self.markers += 1;
@@ -1908,7 +2198,34 @@ impl Model {
                 dbs.remove(&name);
                 // the file's own removal is not one of ours to finish
                 self.deletions.remove(&name);
+                self.removed_by_hand.insert(name.clone());
                 self.removed_databases.insert(name);
+            }
+            10 => {
+                // a Published path one of our writes had before, set again
+                let roots = dbs
+                    .get_mut(&name)?
+                    .as_table_like_mut()?
+                    .get_mut("roots")?
+                    .as_array_of_tables_mut()?;
+                let i = self.rng.below(roots.len());
+                let r = roots.get_mut(i)?;
+                let scan = r.get("scan_path")?.as_str()?.to_string();
+                let now = r.get("published_path").and_then(Item::as_str);
+                let was: BTreeSet<String> = self
+                    .texts
+                    .values()
+                    .filter_map(|t| doc_of(t))
+                    .flat_map(|d| d.into_values().flat_map(|(_, roots)| roots))
+                    .filter(|root| root.0 == scan && !root.1.is_empty() && Some(&*root.1) != now)
+                    .map(|root| root.1)
+                    .collect();
+                let back = was.iter().nth(self.rng.below(was.len().max(1)))?.clone();
+                r.insert("published_path", value(back.clone()));
+                if quiet {
+                    self.hand_values
+                        .insert((name.clone(), Some(scan)), Some(back));
+                }
             }
             _ => {
                 let db = dbs.get_mut(&name)?.as_table_like_mut()?;
@@ -1918,6 +2235,10 @@ impl Model {
                         .and_then(Item::as_bool)
                         .unwrap_or(true);
                     db.insert("one_filesystem", value(!cur));
+                    if quiet {
+                        self.hand_values
+                            .insert((name.clone(), None), Some((!cur).to_string()));
+                    }
                 } else {
                     let roots = db.get_mut("roots")?.as_array_of_tables_mut()?;
                     let i = self.rng.below(roots.len());
@@ -1981,7 +2302,16 @@ impl Model {
         } else {
             self.steps.push(format!("  (host: write #{id} done)"));
             self.check_write(&text);
+            self.check_hand_values(&text);
             self.file = text;
+            let databases = doc_of(&self.file).unwrap_or_default();
+            for row in self.confirmed.keys() {
+                if let Some((names, _)) = self.rows.get(row)
+                    && names.iter().all(|n| !databases.contains_key(n))
+                {
+                    self.removal_landed.insert(*row);
+                }
+            }
             self.answers.push_back((id, Answer::Written));
         }
     }
@@ -2096,6 +2426,30 @@ impl Model {
                     !have.contains(&g.as_str()),
                     "the global pattern {g} the user removed is in the file"
                 );
+            }
+            let databases = doc_of(&self.file).unwrap_or_default();
+            for (row, edited_by_hand) in &self.confirmed {
+                let Some((names, scans)) = self.rows.get(row) else {
+                    continue;
+                };
+                // changed by hand under any of its names: it may be back
+                if !names.is_disjoint(edited_by_hand) {
+                    continue;
+                }
+                // another row that took the name may be what the file has
+                let taken = |name: &String| {
+                    self.rows
+                        .iter()
+                        .any(|(r, (n, _))| !self.confirmed.contains_key(r) && n.contains(name))
+                };
+                for name in names.iter().filter(|n| !taken(n)) {
+                    assert!(
+                        !databases.get(name).is_some_and(|(_, roots)| {
+                            !roots.is_empty() && roots.iter().all(|r| scans.contains(&r.0))
+                        }),
+                        "the removal of {name} is neither written nor shown as undone"
+                    );
+                }
             }
             let servers = doc.get("servers").and_then(Item::as_table_like);
             let entry = |url: &str| servers.and_then(|s| s.get(url));

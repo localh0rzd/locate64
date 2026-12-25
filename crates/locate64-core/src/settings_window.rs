@@ -2796,7 +2796,33 @@ struct DatabaseDraft {
     removal: Option<Removal>,
 }
 
+/// A Database as a text of ours has it.
+#[derive(Clone, PartialEq, Eq)]
+struct OurState {
+    row: DatabaseRowId,
+    state: DbState,
+    /// The row of each Root of `state`, in order.
+    roots: Vec<Option<RootRowId>>,
+}
+
+/// The Databases of a text the file may hold by our doing.
+#[derive(Clone)]
+struct OurText {
+    /// The write that gave the file this text, or was planned on it.
+    write: u64,
+    databases: Vec<OurState>,
+}
+
 impl RootDraft {
+    /// Takes the Root at `index` of `base` as the one written for this draft.
+    fn line_up(&mut self, index: Option<usize>, base: Option<&DbState>) {
+        self.applied_index = index;
+        self.exclude_at = match index.and_then(|i| base?.roots.get(i)) {
+            Some(b) => align_globs(&b.exclude, &self.state.exclude),
+            None => vec![None; self.state.exclude.len()],
+        };
+    }
+
     /// A Root as the config has it.
     fn written(id: RootRowId, index: usize, state: RootState) -> RootDraft {
         RootDraft {
@@ -2928,6 +2954,11 @@ pub struct SettingsWindow {
     /// The close question lists commits still queued: Discard drops them.
     asked_queued: bool,
     next_write_id: u64,
+    /// Oldest first, the Databases of the newest text a confirmed write left
+    /// and of those the writes not answered yet were planned on and made.
+    /// When the file turns out to hold something else, only those of writes
+    /// planned on that are left. Empty once none is in flight.
+    our_unconfirmed_texts: Vec<OurText>,
     /// Writes with a lower id were issued before, or by, the last reported
     /// change.
     first_write_since_reload: u64,
@@ -3053,6 +3084,14 @@ struct PendingWrite {
 struct Snapshot {
     applied: DocumentMut,
     databases: Vec<DatabaseDraft>,
+}
+
+/// What is known of the file besides what it holds now.
+struct Known<'a> {
+    /// The text before the writes in flight.
+    before: &'a str,
+    /// The texts of the writes it may hold without their answer.
+    unconfirmed: &'a [String],
 }
 
 #[derive(Clone, Copy)]
@@ -3251,6 +3290,7 @@ impl SettingsWindow {
             close_question: None,
             asked_queued: false,
             next_write_id: 1,
+            our_unconfirmed_texts: Vec::new(),
             first_write_since_reload: 1,
             write_error: None,
             disk: config_text.to_string(),
@@ -3290,6 +3330,10 @@ impl SettingsWindow {
         let reloads = matches!(event, SettingsWindowEvent::ConfigReloaded { .. });
         let before = self.marks_before(&event);
         self.handle(event);
+        // with no write in flight the file has none of our texts to come
+        if self.pending_writes.is_empty() {
+            self.our_unconfirmed_texts.clear();
+        }
         // an edit typed for a rule goes with the rule
         let rules = self.remap_servers();
         self.remap.retain_typed(&rules);
@@ -4268,7 +4312,18 @@ impl SettingsWindow {
                 } else {
                     // never written: there is no Index file to ask about
                     self.databases.retain(|d| d.id != database);
+                    // no write carries this removal: going back to the state
+                    // before an unanswered one must not bring the row back
+                    for s in self
+                        .pending_writes
+                        .iter_mut()
+                        .flat_map(|w| &mut w.before_apply)
+                    {
+                        s.databases.retain(|d| d.id != database);
+                    }
                     self.forget_fields();
+                    // another one may have been waiting for its name
+                    self.save();
                 }
             }
             SettingsWindowEvent::RemoveDatabaseConfirmed { delete_index } => {
@@ -4857,6 +4912,15 @@ impl SettingsWindow {
                 // when the last of them is answered, if the name is free
                 self.landed_deletions
                     .extend(done.into_iter().flat_map(|w| w.delete_indexes));
+                // the file has had this write: what was there before it is
+                // history
+                if let Some(newest) = self
+                    .our_unconfirmed_texts
+                    .iter()
+                    .rposition(|t| t.write <= id)
+                {
+                    self.our_unconfirmed_texts.drain(..newest);
+                }
                 // edits whose own write failed were not in this one: they
                 // are written again now, and the error stands if that fails
                 self.unsaved = ConfigPatch::default();
@@ -5513,7 +5577,22 @@ impl SettingsWindow {
                 r.exclude_at = globs_as_written(r, written.map(|x| &w.roots[x]));
             }
         }
+        if let Some(write) = self.pending_writes.last().map(|p| p.id) {
+            self.remember_text(write, databases_of(&self.databases));
+        }
         self.forget_fields();
+    }
+
+    /// Keeps the Databases of a text of ours, unless they are the newest kept.
+    fn remember_text(&mut self, write: u64, databases: Vec<OurState>) {
+        if self
+            .our_unconfirmed_texts
+            .last()
+            .is_none_or(|t| t.databases != databases)
+        {
+            self.our_unconfirmed_texts
+                .push(OurText { write, databases });
+        }
     }
 
     /// Drafts for the Databases of `doc`; rows of Databases whose name is in
@@ -5578,7 +5657,7 @@ impl SettingsWindow {
         // a limit the unsaved edits set and the file changed too is the file's
         let known = self.disk.clone();
         let limit_conflicts =
-            self.limits_in_conflict(text, &known, &doc, std::slice::from_ref(&unsaved));
+            self.limits_in_conflict(text, &known, &doc, std::slice::from_ref(&unsaved), &[]);
         for (field, _) in &limit_conflicts {
             unsaved = self.preferences.without_limit(field, &unsaved);
         }
@@ -5612,7 +5691,23 @@ impl SettingsWindow {
             .first()
             .map_or_else(|| self.disk.clone(), |w| w.disk_before.clone());
         self.supersede_pending(&mut patches, &mut before);
-        self.rebase_with(current, &known, doc, patches, before, true);
+        let unconfirmed = self.pending_texts();
+        self.rebase_with(
+            current,
+            Known {
+                before: &known,
+                unconfirmed: &unconfirmed,
+            },
+            doc,
+            patches,
+            before,
+            true,
+        );
+    }
+
+    /// The texts of the writes not answered yet.
+    fn pending_texts(&self) -> Vec<String> {
+        self.pending_writes.iter().map(|w| w.text.clone()).collect()
     }
 
     /// The writes in flight stay (their answers are stale news) but their
@@ -5631,7 +5726,7 @@ impl SettingsWindow {
     fn rebase_with(
         &mut self,
         current: &str,
-        known: &str,
+        known: Known<'_>,
         doc: DocumentMut,
         mut patches: Vec<ConfigPatch>,
         before: Vec<Snapshot>,
@@ -5661,7 +5756,8 @@ impl SettingsWindow {
         }
         // a limit that both we and the file changed, to different values: the
         // file's stays, ours is back as typed text, in conflict
-        let limit_conflicts = self.limits_in_conflict(current, known, &doc, &patches);
+        let limit_conflicts =
+            self.limits_in_conflict(current, known.before, &doc, &patches, known.unconfirmed);
         // our changes go on the file's text first: the sections that follow
         // the document (Servers, their listings) must see them. A limit in
         // conflict is taken out of them, so that it is not written over the file's
@@ -5677,6 +5773,14 @@ impl SettingsWindow {
             patch.apply(&mut merged);
         }
         self.load(merged);
+        // the file is `current` now: of our texts it can only still get those
+        // of the writes planned on that
+        let next = self
+            .pending_writes
+            .iter()
+            .find(|w| w.disk_before == current)
+            .map_or(u64::MAX, |w| w.id);
+        self.our_unconfirmed_texts.retain(|t| t.write >= next);
         for (field, text) in limit_conflicts {
             self.put_limit_back(field, text);
         }
@@ -5742,6 +5846,7 @@ impl SettingsWindow {
                 &answered.disk_before,
                 &doc,
                 std::slice::from_ref(&patch),
+                &self.pending_texts(),
             );
             for (field, _) in &limit_conflicts {
                 patch = self.preferences.without_limit(field, &patch);
@@ -5760,7 +5865,7 @@ impl SettingsWindow {
     /// A write is refused when the text it was based on is not the file's, but
     /// the file may hold what it wanted all the same (an earlier write left it
     /// there, and the later ones are planned on it): that is a write done.
-    fn refused_but_landed(&self, event: SettingsWindowEvent) -> SettingsWindowEvent {
+    fn refused_but_landed(&mut self, event: SettingsWindowEvent) -> SettingsWindowEvent {
         match event {
             SettingsWindowEvent::ConfigWriteRefused { id, current }
                 if self
@@ -5768,6 +5873,8 @@ impl SettingsWindow {
                     .iter()
                     .any(|w| w.id == id && !w.superseded && w.text == current) =>
             {
+                // the file is our text: it can be read
+                self.external_error = None;
                 SettingsWindowEvent::ConfigWritten { id }
             }
             event => event,
@@ -5813,6 +5920,13 @@ impl SettingsWindow {
         }
         let mut patches = Vec::new();
         let mut before = Vec::new();
+        // the writes before the refused one may have landed, and so may those
+        // still pending
+        let mut unconfirmed: Vec<String> = gone[..gone.len() - 1]
+            .iter()
+            .map(|w| w.text.clone())
+            .collect();
+        unconfirmed.extend(self.pending_texts());
         // the file the writes are rebased on: an Index file whose Database it
         // still (or again) has is not deleted
         let has: Vec<String> = read_databases(&doc)
@@ -5830,7 +5944,17 @@ impl SettingsWindow {
         self.supersede_pending(&mut patches, &mut before);
         self.refused_in_a_row += 1;
         let again = self.refused_in_a_row <= MAX_REFUSED_WRITES_IN_A_ROW;
-        self.rebase_with(current, &known, doc, patches, before, again);
+        self.rebase_with(
+            current,
+            Known {
+                before: &known,
+                unconfirmed: &unconfirmed,
+            },
+            doc,
+            patches,
+            before,
+            again,
+        );
         self.finish_close();
     }
 
@@ -5841,7 +5965,8 @@ impl SettingsWindow {
     fn load(&mut self, doc: DocumentMut) {
         let limits_before = self.preferences.limits(&self.applied);
         let ext = read_databases(&doc);
-        let old = std::mem::take(&mut self.databases);
+        let mut old = std::mem::take(&mut self.databases);
+        self.compare_with_our_texts(&mut old, &ext);
         let matches = match_databases(&old, &ext);
         let mut taken: Vec<Option<DatabaseDraft>> = old.into_iter().map(Some).collect();
         let mut rows = Vec::new();
@@ -5903,6 +6028,57 @@ impl SettingsWindow {
         self.connections.retain(|(u, _)| urls.contains(u));
     }
 
+    /// Our own writes are not outside changes. The file (`ext`) is held
+    /// against the one of our texts it is closest to, all rows against the
+    /// same one, so that no two of them claim a name: a row whose Database
+    /// the file has exactly as that text does is compared with that, its
+    /// Roots lined up with it. So is one changed by hand on top of ours when
+    /// the name it was last compared under is gone or another row's.
+    fn compare_with_our_texts(&self, old: &mut [DatabaseDraft], ext: &[DbState]) {
+        // the Databases the text has and the file lacks or has differently,
+        // and the names only the file has
+        let distance = |text: &&OurText| {
+            let ours = text.databases.iter().filter(|o| !ext.contains(&o.state));
+            let theirs = ext.iter().filter(|e| {
+                let same_name = |o: &OurState| o.state.settings.name == e.settings.name;
+                !text.databases.iter().any(same_name)
+            });
+            ours.count() + theirs.count()
+        };
+        // of equally close ones the oldest: a row that comes back is seen, one
+        // that goes is not
+        let Some(text) = self.our_unconfirmed_texts.iter().min_by_key(distance) else {
+            return;
+        };
+        let exact: Vec<&str> = text
+            .databases
+            .iter()
+            .filter(|o| ext.contains(&o.state))
+            .map(|o| o.state.settings.name.as_str())
+            .collect();
+        // an entry of that name that no row has exactly
+        let free =
+            |name: &str| ext.iter().any(|e| e.settings.name == name) && !exact.contains(&name);
+        for ours in &text.databases {
+            let Some(d) = old.iter_mut().find(|d| d.id == ours.row) else {
+                continue;
+            };
+            // changed by hand on top of ours: the row stays with what it was
+            // last compared with, unless that name is not there for it
+            let current = d.applied.as_ref().map(|a| a.settings.name.as_str());
+            let keeps_its_name = current.is_some_and(free);
+            let as_renamed = free(&ours.state.settings.name);
+            if !ext.contains(&ours.state) && (keeps_its_name || !as_renamed) {
+                continue;
+            }
+            for r in &mut d.roots {
+                let index = ours.roots.iter().position(|id| *id == Some(r.id));
+                r.line_up(index, Some(&ours.state));
+            }
+            d.applied = Some(ours.state.clone());
+        }
+    }
+
     /// The limits our `patches` change that the file (`current`, `doc`) changed
     /// too since the text we knew, to another value: with our value as text.
     fn limits_in_conflict(
@@ -5911,6 +6087,7 @@ impl SettingsWindow {
         known: &str,
         doc: &DocumentMut,
         patches: &[ConfigPatch],
+        unconfirmed: &[String],
     ) -> Vec<(FieldId, String)> {
         let Ok(known_doc) = known.parse::<DocumentMut>() else {
             return Vec::new();
@@ -5925,13 +6102,33 @@ impl SettingsWindow {
         let base = self.preferences.limits(&known_doc);
         let file = self.preferences.limits(doc);
         let ours = self.preferences.limits(&ours_doc);
+        // a limit one of our writes not yet confirmed gave the file is ours
+        let written: Vec<(u32, u32)> = unconfirmed
+            .iter()
+            .filter_map(|t| t.parse().ok())
+            .map(|d| self.preferences.limits(&d))
+            .collect();
         [
-            (FieldId::HistoryLimit, base.0, file.0, ours.0),
-            (FieldId::NetworkLimit, base.1, file.1, ours.1),
+            (
+                FieldId::HistoryLimit,
+                base.0,
+                file.0,
+                ours.0,
+                written.iter().any(|w| w.0 == file.0),
+            ),
+            (
+                FieldId::NetworkLimit,
+                base.1,
+                file.1,
+                ours.1,
+                written.iter().any(|w| w.1 == file.1),
+            ),
         ]
         .into_iter()
-        .filter(|(_, base, file, ours)| ours != base && file != base && ours != file)
-        .map(|(field, _, _, ours)| (field, ours.to_string()))
+        .filter(|(_, base, file, ours, written)| {
+            !written && ours != base && file != base && ours != file
+        })
+        .map(|(field, _, _, ours, _)| (field, ours.to_string()))
         .collect()
     }
 
@@ -6987,16 +7184,12 @@ impl SettingsWindow {
                     d.applied = old.applied;
                     let applied = d.applied.clone();
                     for r in &mut d.roots {
-                        r.applied_index = old
+                        let index = old
                             .roots
                             .iter()
                             .find(|o| o.id == r.id)
                             .and_then(|o| o.applied_index);
-                        let base = r.applied_index.and_then(|i| applied.as_ref()?.roots.get(i));
-                        r.exclude_at = match base {
-                            Some(b) => align_globs(&b.exclude, &r.state.exclude),
-                            None => vec![None; r.state.exclude.len()],
-                        };
+                        r.line_up(index, applied.as_ref());
                     }
                 }
                 None => {
@@ -7016,6 +7209,9 @@ impl SettingsWindow {
         let before_apply: Vec<Snapshot> = before_apply.into_iter().collect();
         let id = self.next_write_id;
         self.next_write_id += 1;
+        if let Some(before) = before_apply.first() {
+            self.remember_text(id, databases_of(&before.databases));
+        }
         // the watcher reports a write after the next one is made, too
         self.echoes.push(text.clone());
         if self.echoes.len() > ECHOES_KEPT {
@@ -7056,9 +7252,9 @@ impl SettingsWindow {
     }
 
     /// Deletes the Index files owed to removals that landed, once nothing is
-    /// in flight: a name the file has again is kept. One only the window has
-    /// again (a failed write put an older state back over what has landed
-    /// since) stays owed until the file shows which it is.
+    /// in flight: a name both the window and the file have again is kept. One
+    /// that only one of them has (a failed write put an older state back over
+    /// what has landed since) stays owed until they agree.
     fn flush_landed_deletions(&mut self) {
         if !self.pending_writes.is_empty() {
             return;
@@ -7072,11 +7268,17 @@ impl SettingsWindow {
         let present = names(&self.applied);
         let told = self.told.parse().map(|d| names(&d)).unwrap_or_default();
         for name in std::mem::take(&mut self.landed_deletions) {
-            if !present.contains(&name) {
-                self.commands
-                    .push(SettingsWindowCommand::DeleteIndex { database: name });
-            } else if !told.contains(&name) {
-                self.landed_deletions.insert(name);
+            match (present.contains(&name), told.contains(&name)) {
+                // gone from both: the Index goes
+                (false, false) => self
+                    .commands
+                    .push(SettingsWindowCommand::DeleteIndex { database: name }),
+                // in both: a Database has the name again, the Index is kept
+                (true, true) => {}
+                // they differ: owed until they agree
+                _ => {
+                    self.landed_deletions.insert(name);
+                }
             }
         }
     }
@@ -8365,6 +8567,26 @@ fn record_fault(
     }
 }
 
+/// The Databases of the text the rows were written as.
+fn databases_of(rows: &[DatabaseDraft]) -> Vec<OurState> {
+    rows.iter()
+        .filter_map(|d| {
+            let state = d.applied.clone()?;
+            let roots = (0..state.roots.len())
+                .map(|i| {
+                    let root = d.roots.iter().find(|r| r.applied_index == Some(i));
+                    root.map(|r| r.id)
+                })
+                .collect();
+            Some(OurState {
+                row: d.id,
+                state,
+                roots,
+            })
+        })
+        .collect()
+}
+
 /// Where the globs of `draft` are in the Root as written (`written`, the
 /// draft's copy that went into the config): by their origin, and new ones by
 /// their text.
@@ -8592,15 +8814,23 @@ pub fn refused_write(applied: &str, planned: &str) -> Option<String> {
 /// exactly its Roots.
 fn match_databases(old: &[DatabaseDraft], ext: &[DbState]) -> Vec<Option<usize>> {
     let mut used = vec![false; ext.len()];
-    let mut pairs: Vec<Option<usize>> = old
-        .iter()
-        .map(|d| {
-            let name = &d.applied.as_ref()?.settings.name;
-            let j = ext.iter().position(|e| e.settings.name == *name)?;
-            used[j] = true;
-            Some(j)
-        })
-        .collect();
+    let mut pairs: Vec<Option<usize>> = vec![None; old.len()];
+    // an entry is one row's: first of a row that has it exactly, then of one
+    // that had its name
+    for exactly in [true, false] {
+        for (i, d) in old.iter().enumerate() {
+            let Some(a) = d.applied.as_ref().filter(|_| pairs[i].is_none()) else {
+                continue;
+            };
+            let found = (0..ext.len()).find(|j| {
+                !used[*j] && ext[*j].settings.name == a.settings.name && (!exactly || ext[*j] == *a)
+            });
+            if let Some(j) = found {
+                used[j] = true;
+                pairs[i] = Some(j);
+            }
+        }
+    }
     for (i, d) in old.iter().enumerate() {
         let Some(a) = d.applied.as_ref().filter(|_| pairs[i].is_none()) else {
             continue;

@@ -20,9 +20,10 @@
 //! ends empty, and keeps the file's kind (an inline array or `[[tables]]`). A
 //! change inside an entry of a table of tables (a Server) that the write found
 //! there is applied only if the file still has the entry: a Server someone
-//! removed is not made again out of one of its settings. Applying a patch twice, or to a text that
-//! already has its changes, does nothing more. The top-level `databases` table
-//! is not part of it: the Database drafts merge by their own rules.
+//! removed is not made again out of one of its settings. Applying a patch
+//! twice, or to a text that already has its changes, does nothing more. The
+//! top-level `databases` table is not part of it: the Database drafts merge by
+//! their own rules.
 
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
@@ -607,32 +608,31 @@ fn apply_elements(table: &mut dyn TableLike, key: &str, change: &ListChange) {
         _ => Vec::new(),
     };
     positions.sort_unstable();
-    // where each removed element was: an edit's new one goes there
-    let mut places_of_removed: Vec<(String, usize)> = Vec::new();
-    for r in &change.removed {
+    // an edit's new element takes the place of the old one
+    let mut removed: Vec<&Element> = change.removed.iter().collect();
+    for (old, new) in &change.edits {
+        let gone = removed.iter().position(|r| r.key == *old);
+        let added = change.added.iter().find(|a| a.key == *new);
+        let at = have.iter().position(|h| h.key == *old);
+        let (Some(gone), Some(added), Some(at)) = (gone, added, at) else {
+            continue;
+        };
+        removed.remove(gone);
+        if have.iter().any(|h| h.key == *new) {
+            have.remove(at);
+        } else {
+            have[at] = added.clone();
+        }
+    }
+    for r in removed {
         if let Some(i) = have.iter().position(|h| h.key == r.key) {
             have.remove(i);
-            for (_, at) in &mut places_of_removed {
-                *at -= usize::from(*at > i);
-            }
-            places_of_removed.push((r.key.clone(), i));
         }
     }
     for a in &change.added {
-        if have.iter().any(|h| h.key == a.key) {
-            continue;
+        if !have.iter().any(|h| h.key == a.key) {
+            have.insert(place_of(&have, a, change), a.clone());
         }
-        let edited = change
-            .edits
-            .iter()
-            .filter(|(_, new)| *new == a.key)
-            .find_map(|(old, _)| places_of_removed.iter().find(|(k, _)| k == old))
-            .map(|(_, at)| *at);
-        let at = edited.unwrap_or_else(|| place_of(&have, a, change));
-        for (_, p) in &mut places_of_removed {
-            *p += usize::from(*p >= at);
-        }
-        have.insert(at, a.clone());
     }
     let have = if change.moved {
         arrange(have, &change.target)
@@ -953,6 +953,22 @@ mod tests {
             out,
             format!("o = 5\n{}", after.replace("'M:\\t'", "\"M:\\\\t\""))
         );
+    }
+
+    #[test]
+    fn two_edits_in_one_patch_each_keep_their_place_in_a_reordered_list() {
+        let p = patch(
+            "x = [\"a\", \"b\", \"c\"]\n",
+            "x = [\"a\", \"b2\", \"c2\"]\n",
+        );
+        let out = applied(&p, "x = [\"c\", \"b\", \"a\"]\n");
+        let got: Vec<_> = doc(&out)["x"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert_eq!(got, ["c2", "b2", "a"]);
     }
 
     #[test]

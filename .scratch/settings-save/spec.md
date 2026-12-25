@@ -1,6 +1,6 @@
 # Spec: Settings save each change; one footer button; one button style rule
 
-Status: ready-for-agent
+Status: done
 
 Vocabulary follows CONTEXT.md (no new terms). Settled in a grilling session on 2026-12-15; the decision and the rejected window-wide Save / Cancel are in ADR-0019. Builds on native-ui-overhaul/08 ("Settings save every change at once"): read its section "Saving Settings" in `.scratch/native-ui-overhaul/spec.md` first.
 

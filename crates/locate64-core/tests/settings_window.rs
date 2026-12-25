@@ -1812,32 +1812,36 @@ fn discarding_a_refused_published_path_leaves_the_default_following_the_scan_pat
     assert_eq!(root.published_path, root.scan_path);
 }
 
+/// The file holding what our own write put there is no conflict with what is
+/// typed past it; what someone else put there is one.
 #[test]
-fn a_glob_typed_on_past_our_own_write_stays_one_row_in_conflict() {
-    let mut w = window(
-        "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\nexclude = [\"**/a\"]\n",
-    );
-    let root = w.view().databases[0].roots[0].id;
-    let field = FieldId::Exclude(root, 0);
-    w.send(Ev::FieldEdited {
-        field: field.clone(),
-        value: "**/g".into(),
-    });
-    w.send(Ev::FieldCommitted {
-        field: field.clone(),
-    });
-    let file = config_text(&w.drain_commands());
-    w.send(Ev::FieldEdited {
-        field,
-        value: "**/gt".into(),
-    });
-    w.send(Ev::ConfigReloaded {
-        text: format!("outside = 1\n{file}"),
-    });
-    let globs = w.view().databases[0].roots[0].exclude.clone();
-    let shown: Vec<&str> = globs.iter().map(|g| g.glob.as_str()).collect();
-    assert_eq!(shown, ["**/gt"]);
-    assert_eq!(globs[0].conflict.as_deref(), Some("**/g"));
+fn a_glob_typed_on_past_our_own_write_stays_one_row() {
+    for (theirs, conflict) in [("**/g", None), ("**/h", Some("**/h"))] {
+        let mut w = window(
+            "[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\nexclude = [\"**/a\"]\n",
+        );
+        let root = w.view().databases[0].roots[0].id;
+        let field = FieldId::Exclude(root, 0);
+        w.send(Ev::FieldEdited {
+            field: field.clone(),
+            value: "**/g".into(),
+        });
+        w.send(Ev::FieldCommitted {
+            field: field.clone(),
+        });
+        let file = config_text(&w.drain_commands());
+        w.send(Ev::FieldEdited {
+            field,
+            value: "**/gt".into(),
+        });
+        w.send(Ev::ConfigReloaded {
+            text: format!("outside = 1\n{}", file.replace("**/g", theirs)),
+        });
+        let globs = w.view().databases[0].roots[0].exclude.clone();
+        let shown: Vec<&str> = globs.iter().map(|g| g.glob.as_str()).collect();
+        assert_eq!(shown, ["**/gt"]);
+        assert_eq!(globs[0].conflict.as_deref(), conflict);
+    }
 }
 
 #[test]
@@ -2246,4 +2250,18 @@ fn a_removed_last_key_of_a_table_leaves_no_empty_header() {
     let text = config_text(&cmds);
     assert!(!text.contains("language"), "{text}");
     assert!(!text.contains("[appearance]"), "{text}");
+}
+
+#[test]
+fn a_refusal_with_exactly_our_text_clears_the_unreadable_file_error() {
+    let mut w = window(DOC);
+    add_global(&mut w, "**/gx");
+    let cmds = w.drain_commands();
+    let (id, ours) = (write_id(&cmds), config_text(&cmds));
+    w.send(Ev::ConfigReloaded {
+        text: "[not toml\n".into(),
+    });
+    assert!(w.view().external_config_error.is_some());
+    w.send(Ev::ConfigWriteRefused { id, current: ours });
+    assert_eq!(w.view().external_config_error, None);
 }

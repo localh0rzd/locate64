@@ -2222,3 +2222,35 @@ fn certificate_changes(w: &mut SettingsWindow) {
         presented: pin("bb"),
     });
 }
+
+/// A choice made while the file cannot be read is not written: the error is
+/// shown, the close question lists the change, and Discard gives it up.
+#[test]
+fn a_theme_that_could_not_be_written_to_an_unreadable_file_is_listed_and_discarded() {
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let write = w.drain_commands().into_iter().find_map(|c| match c {
+        Cmd::WriteConfig { id, .. } => Some(id),
+        _ => None,
+    });
+    w.send(Ev::ConfigWriteRefused {
+        id: write.unwrap(),
+        current: "[not toml\n".into(),
+    });
+    assert!(w.view().config_write_error.is_some());
+    w.send(Ev::CloseRequested);
+    let listed: Vec<&str> = w
+        .view()
+        .close_question
+        .unwrap()
+        .pending
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(listed, ["settings-pending-unwritten"]);
+    w.send(Ev::CloseQuestionAnswered {
+        answer: CloseAnswer::Discard,
+    });
+    assert_eq!(w.view().appearance.theme, Theme::System);
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+}
