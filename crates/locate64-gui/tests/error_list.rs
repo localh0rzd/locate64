@@ -174,9 +174,19 @@ fn counts_are_written_with_thousands_separators() {
 
 mod stored_lists {
     use super::loading::file;
+    use crate::support::until;
+    use locate64_core::settings_window::{
+        FieldId, Platform, SettingsWindow, SettingsWindowEvent as Ev, UpdateResult,
+    };
+    use locate64_core::{ErrorListHeader, PathError};
     use locate64_core::{error_list_path, index_path};
-    use locate64_gui::error_list_view::{ListScanner, StoredLists};
+    use locate64_gui::error_list_view::{ListScanner, Stored, StoredLists, watch_lists};
+    use locate64_gui::error_list_view::{error_list_of_row, offer_error_lists};
+    use locate64_gui::settings_rows::{RowRef, lines};
+    use std::collections::{BTreeMap, HashSet};
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, SystemTime};
 
     /// A list file of `count` errors (only the header is read), written
@@ -194,8 +204,36 @@ mod stored_lists {
         file.set_modified(time).unwrap();
     }
 
-    fn lists(expected: &[(&str, u64)]) -> StoredLists {
+    /// The Databases a scan found a list of, with its count.
+    fn counts(scan: BTreeMap<String, Stored>) -> BTreeMap<String, u64> {
+        scan.into_iter()
+            .filter_map(|(name, stored)| Some((name, stored.list?.error_count)))
+            .collect()
+    }
+
+    fn lists(expected: &[(&str, u64)]) -> BTreeMap<String, u64> {
         expected.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    /// A report on "docs" alone, as a scan asked for by request `epoch`.
+    fn report(epoch: u64, index: u64, list: Option<(u64, u64)>) -> StoredLists {
+        let list = list.map(|(index_version, error_count)| ErrorListHeader {
+            index_version,
+            error_count,
+        });
+        let index = Some(index);
+        StoredLists {
+            epoch,
+            databases: [("docs".to_string(), Stored { index, list })].into(),
+        }
+    }
+
+    /// What the files in `dir` report.
+    fn scanned(dir: &Path) -> StoredLists {
+        StoredLists {
+            epoch: 0,
+            databases: ListScanner::new(dir.into()).scan(),
+        }
     }
 
     /// An Index of `version` with no entries.
@@ -207,18 +245,204 @@ mod stored_lists {
         std::fs::write(index_path(dir, database), bytes).unwrap();
     }
 
+    /// A window on a Database "docs" whose last Update, of Index `version`,
+    /// this run saw with one error, or none.
+    fn watched(version: u64, errors: usize) -> SettingsWindow {
+        let doc = "[databases.docs]\n[[databases.docs.roots]]\nscan_path = \"/data/docs\"\n";
+        let mut w = SettingsWindow::new(doc, Platform::default()).unwrap();
+        w.send(Ev::LastUpdateReported {
+            database: "docs".into(),
+            result: UpdateResult {
+                finished_at: 1_700_000_000,
+                entries: 10,
+                duration_ms: 1000,
+                errors: vec![
+                    PathError {
+                        path: "/p".into(),
+                        message: "denied".into(),
+                    };
+                    errors
+                ],
+                omitted_errors: 0,
+                transform_id: None,
+                index_version: Some(version),
+            },
+        });
+        w
+    }
+
+    /// What the Update block shows: whether its summary, its lines, the link.
+    fn shown(w: &SettingsWindow, stored: &StoredLists, requested: u64) -> (bool, String, bool) {
+        shown_after(w, stored, requested, &mut HashSet::new())
+    }
+
+    /// The same, in a window that has dropped the lines of `left_behind`.
+    fn shown_after(
+        w: &SettingsWindow,
+        stored: &StoredLists,
+        requested: u64,
+        left_behind: &mut HashSet<u64>,
+    ) -> (bool, String, bool) {
+        let view = w.view();
+        let mut shown = lines(&view);
+        offer_error_lists(&mut shown, &view, stored, requested, left_behind);
+        let update = shown.into_iter().find_map(|(_, l)| l.update).unwrap();
+        (
+            !update.last.is_empty(),
+            update.last_errors,
+            update.show_errors,
+        )
+    }
+
+    fn kept(link: bool) -> (bool, String, bool) {
+        (true, "/p: denied".to_string(), link)
+    }
+
+    fn gone() -> (bool, String, bool) {
+        (false, String::new(), false)
+    }
+
+    #[test]
+    fn lines_of_an_update_the_index_has_left_behind_give_way_to_the_stored_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = watched(7, 1);
+        let now = |dir: &Path| shown(&w, &scanned(dir), 0);
+        write(dir.path(), "docs", 7, 1, 0);
+        assert_eq!(now(dir.path()), kept(true), "no Index to tell by");
+        index(dir.path(), "docs", 7);
+        assert_eq!(now(dir.path()), kept(true), "the same Update");
+        index(dir.path(), "docs", 8);
+        write(dir.path(), "docs", 8, 3, 1);
+        assert_eq!(now(dir.path()), (false, "3 errors".to_string(), true));
+        std::fs::remove_file(error_list_path(dir.path(), "docs")).unwrap();
+        assert_eq!(now(dir.path()), gone(), "newer, without errors");
+        std::fs::write(error_list_path(dir.path(), "docs"), b"not a list").unwrap();
+        assert_eq!(now(dir.path()), gone(), "unreadable");
+    }
+
+    #[test]
+    fn a_stored_count_is_only_that_of_the_update_on_screen() {
+        // Update 8 ended clean; the report is still of the Index before
+        let w = watched(8, 0);
+        let old = report(0, 7, Some((7, 3)));
+        assert_eq!(shown(&w, &old, 1), (true, String::new(), false));
+    }
+
+    #[test]
+    fn watched_lines_stay_until_a_scan_asked_for_after_their_update_reports() {
+        let w = watched(8, 1);
+        // the scan of request 0 began before Update 8 ended
+        let behind = report(0, 7, Some((7, 3)));
+        assert_eq!(shown(&w, &behind, 1), kept(false));
+        assert_eq!(shown(&w, &report(1, 8, Some((8, 1))), 1), kept(true));
+        assert_eq!(shown(&w, &report(1, 9, None), 1), gone());
+    }
+
+    #[test]
+    fn a_name_being_typed_does_not_hide_the_databases_files() {
+        let mut w = watched(7, 1);
+        let database = w.view().databases[0].id;
+        w.send(Ev::FieldEdited {
+            field: FieldId::DatabaseName(database),
+            value: "docs2".into(),
+        });
+        assert_eq!(shown(&w, &report(0, 7, Some((7, 1))), 0), kept(true));
+        assert_eq!(shown(&w, &report(0, 8, None), 0), gone());
+        let view = w.view();
+        let all = lines(&view);
+        let at = all
+            .iter()
+            .position(|(r, _)| matches!(r, RowRef::UpdateTools(_)))
+            .unwrap();
+        assert_eq!(
+            error_list_of_row(&view, &all, at),
+            Some((None, "docs".into()))
+        );
+    }
+
+    #[test]
+    fn a_running_update_keeps_the_lines_of_the_one_before() {
+        let mut w = watched(7, 1);
+        let view = w.view();
+        let start = lines(&view)
+            .into_iter()
+            .find_map(|(row, _)| row.update_now())
+            .expect("Update now is offered");
+        w.send(start);
+        // the running Update has written its Index, and has not ended yet
+        let (_, errors, _) = shown(&w, &report(0, 8, Some((8, 3))), 0);
+        assert_eq!(errors, "/p: denied");
+    }
+
+    #[test]
+    fn lines_once_left_behind_stay_gone() {
+        let mut w = watched(7, 1);
+        let mut left = HashSet::new();
+        let newer = report(0, 8, None);
+        assert_eq!(shown_after(&w, &newer, 0, &mut left), gone());
+        // another Database's Update has ended, and the next scan is awaited
+        assert_eq!(shown_after(&w, &newer, 1, &mut left), gone());
+        // "Update now": the lines of Update 7 are not those of the running one
+        let start = lines(&w.view())
+            .into_iter()
+            .find_map(|(row, _)| row.update_now())
+            .expect("Update now is offered");
+        w.send(start);
+        assert_eq!(shown_after(&w, &newer, 0, &mut left), gone());
+    }
+
+    #[test]
+    fn a_scan_reports_the_index_of_a_database_without_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        index(dir.path(), "docs", 7);
+        let mut scanner = ListScanner::new(dir.path().into());
+        let of = |scan: BTreeMap<String, Stored>| scan["docs"];
+        let (first, list) = (Some(7), None);
+        assert_eq!(of(scanner.scan()), Stored { index: first, list });
+    }
+
+    #[test]
+    fn a_new_index_and_a_request_are_reported_even_when_no_list_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        index(dir.path(), "docs", 7);
+        let (ask, requests) = std::sync::mpsc::channel();
+        let scans = std::cell::Cell::new(0);
+        let seen = std::cell::RefCell::new(Vec::new());
+        watch_lists(
+            ListScanner::new(dir.path().into()),
+            Duration::from_millis(200),
+            || {
+                match scans.replace(scans.get() + 1) {
+                    1 => index(dir.path(), "docs", 8),
+                    2 => ask.send(1).unwrap(),
+                    _ => {}
+                }
+                scans.get() <= 4
+            },
+            requests,
+            |lists| {
+                seen.borrow_mut()
+                    .push((lists.epoch, lists.databases["docs"].index))
+            },
+        );
+        assert_eq!(*seen.borrow(), [(0, Some(7)), (0, Some(8)), (1, Some(8))]);
+    }
+
     #[test]
     fn a_scan_finds_the_stored_lists_and_their_counts() {
         let dir = tempfile::tempdir().unwrap();
         let mut scanner = ListScanner::new(dir.path().into());
-        assert_eq!(scanner.scan(), lists(&[]));
+        assert_eq!(counts(scanner.scan()), lists(&[]));
         write(dir.path(), "docs", 7, 171_701, 0);
         write(dir.path(), "my.media", 7, 2, 0);
         std::fs::write(dir.path().join("broken.errors.zst"), b"text").unwrap();
         std::fs::write(dir.path().join("docs.lock"), b"").unwrap();
-        assert_eq!(scanner.scan(), lists(&[("docs", 171_701), ("my.media", 2)]));
+        assert_eq!(
+            counts(scanner.scan()),
+            lists(&[("docs", 171_701), ("my.media", 2)])
+        );
         std::fs::remove_file(error_list_path(dir.path(), "docs")).unwrap();
-        assert_eq!(scanner.scan(), lists(&[("my.media", 2)]));
+        assert_eq!(counts(scanner.scan()), lists(&[("my.media", 2)]));
     }
 
     #[test]
@@ -226,12 +450,12 @@ mod stored_lists {
         let dir = tempfile::tempdir().unwrap();
         let mut scanner = ListScanner::new(dir.path().into());
         write(dir.path(), "docs", 7, 3, 0);
-        assert_eq!(scanner.scan(), lists(&[("docs", 3)]));
+        assert_eq!(counts(scanner.scan()), lists(&[("docs", 3)]));
         // the same length and time: not read
         write(dir.path(), "docs", 7, 4, 0);
-        assert_eq!(scanner.scan(), lists(&[("docs", 3)]));
+        assert_eq!(counts(scanner.scan()), lists(&[("docs", 3)]));
         write(dir.path(), "docs", 7, 4, 1);
-        assert_eq!(scanner.scan(), lists(&[("docs", 4)]));
+        assert_eq!(counts(scanner.scan()), lists(&[("docs", 4)]));
     }
 
     #[test]
@@ -240,10 +464,40 @@ mod stored_lists {
         let mut scanner = ListScanner::new(dir.path().into());
         write(dir.path(), "docs", 7, 3, 0);
         index(dir.path(), "docs", 8);
-        assert_eq!(scanner.scan(), lists(&[]));
+        assert_eq!(counts(scanner.scan()), lists(&[]));
         // only the Index changed: the list counts again
         index(dir.path(), "docs", 7);
-        assert_eq!(scanner.scan(), lists(&[("docs", 3)]));
+        assert_eq!(counts(scanner.scan()), lists(&[("docs", 3)]));
+    }
+
+    #[test]
+    fn a_request_wakes_the_watch_before_its_interval_has_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        index(dir.path(), "docs", 7);
+        let path = dir.path().to_path_buf();
+        let answered = Arc::new(AtomicBool::new(false));
+        let seen = answered.clone();
+        let (ask, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let done = AtomicBool::new(false);
+            watch_lists(
+                ListScanner::new(path),
+                Duration::from_secs(3600),
+                || !done.load(Ordering::SeqCst),
+                requests,
+                |found| {
+                    if found.epoch == 1 {
+                        done.store(true, Ordering::SeqCst);
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                    // the first asks; the second only ends the wait, to stop
+                    let _ = ask.send(found.epoch + 1);
+                },
+            )
+        });
+        until("the request is answered", || {
+            answered.load(Ordering::SeqCst)
+        });
     }
 
     #[test]
@@ -263,7 +517,8 @@ mod stored_lists {
                 }
                 round.get() < 7
             },
-            |lists| seen.borrow_mut().push(lists),
+            std::sync::mpsc::channel().1,
+            |found| seen.borrow_mut().push(counts(found.databases)),
         );
         assert_eq!(seen.into_inner(), [lists(&[("docs", 3)]), lists(&[])]);
     }

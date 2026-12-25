@@ -13,52 +13,79 @@ use locate64_core::{
     read_error_list, read_error_list_header, read_index_version,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
 
-/// The local Databases that have a stored Error list of their current Index,
-/// each with the number of its errors.
-pub type StoredLists = BTreeMap<String, u64>;
+/// What a scan found of one local Database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stored {
+    /// The version of its Index, if there is a readable one.
+    pub index: Option<u64>,
+    /// The header of its stored Error list, if that list is of this Index.
+    pub list: Option<ErrorListHeader>,
+}
+
+/// What the last scan reported.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredLists {
+    /// The latest request for a scan that had been made when it began.
+    pub epoch: u64,
+    /// By name, every Database that has an Index or a list.
+    pub databases: BTreeMap<String, Stored>,
+}
+
+/// The version of the Index `database` has now, if there is a readable one.
+fn current_index(data_dir: &Path, database: &str) -> Option<u64> {
+    let index = File::open(index_path(data_dir, database)).ok();
+    index.and_then(read_index_version)
+}
 
 /// Whether a list of `version` is of the Index `database` has now. Without a
 /// readable Index there is nothing to tell it apart by.
 fn belongs_to_index(data_dir: &Path, database: &str, version: u64) -> bool {
-    let index = File::open(index_path(data_dir, database)).ok();
-    index
-        .and_then(read_index_version)
-        .is_none_or(|current| current == version)
+    current_index(data_dir, database).is_none_or(|current| current == version)
 }
 
 /// The modification time and length of a file.
 type Stamp = (Option<SystemTime>, u64);
 
-/// Looks for the stored Error lists in a data directory, reading only their
-/// headers, and each header only when its file changed.
+/// Looks at the Indexes and stored Error lists in a data directory, reading
+/// only their headers, and a list's only when its file changed.
 pub struct ListScanner {
     data_dir: PathBuf,
-    /// Database name to what was read at which stamp.
-    headers: HashMap<String, (Stamp, Option<ErrorListHeader>)>,
+    /// Database name to what was read of its list at which stamp.
+    lists: HashMap<String, (Stamp, Option<ErrorListHeader>)>,
 }
 
 impl ListScanner {
     pub fn new(data_dir: PathBuf) -> ListScanner {
         ListScanner {
             data_dir,
-            headers: HashMap::new(),
+            lists: HashMap::new(),
         }
     }
 
-    pub fn scan(&mut self) -> StoredLists {
-        let [_, _, suffix] = index_file_suffixes();
-        let mut read = std::mem::take(&mut self.headers);
-        let mut lists = StoredLists::new();
+    pub fn scan(&mut self) -> BTreeMap<String, Stored> {
+        let [index_suffix, _, list_suffix] = index_file_suffixes();
+        let mut read = std::mem::take(&mut self.lists);
+        let mut found = BTreeMap::<String, Stored>::new();
+        let mut listed = Vec::new();
         let entries = std::fs::read_dir(&self.data_dir);
         for entry in entries.into_iter().flatten().flatten() {
             let file_name = entry.file_name();
-            let Some(database) = file_name.to_str().and_then(|n| n.strip_suffix(&suffix)) else {
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(database) = name.strip_suffix(&index_suffix) {
+                found.entry(database.into()).or_default().index =
+                    current_index(&self.data_dir, database);
+                continue;
+            }
+            let Some(database) = name.strip_suffix(&list_suffix) else {
                 continue;
             };
             let Ok(metadata) = std::fs::metadata(entry.path()) else {
@@ -71,53 +98,99 @@ impl ListScanner {
                     .ok()
                     .and_then(|file| read_error_list_header(file).ok()),
             };
-            self.headers.insert(database.into(), (stamp, header));
-            if let Some(header) = header
-                && belongs_to_index(&self.data_dir, database, header.index_version)
-            {
-                lists.insert(database.into(), header.error_count);
+            self.lists.insert(database.into(), (stamp, header));
+            if let Some(header) = header {
+                listed.push((database.to_string(), header));
             }
         }
-        lists
+        for (database, list) in listed {
+            let stored = found.entry(database).or_default();
+            if stored.index.is_none_or(|index| index == list.index_version) {
+                stored.list = Some(list);
+            }
+        }
+        found
     }
 }
 
-/// Scans at once and then every `interval` while `alive()` holds, passing the
-/// lists to `on_change` when they are not what was passed last (at first:
-/// none). Blocks; run it on its own thread.
+/// Scans at once, then every `interval` and whenever `requests` brings the
+/// number of a new request, while `alive()` holds. Passes what it finds to
+/// `on_change` when it is not what was passed last (at first: nothing), or
+/// answers a new request. Blocks; run it on its own thread.
 pub fn watch_lists(
     mut scanner: ListScanner,
     interval: Duration,
     alive: impl Fn() -> bool,
+    requests: Receiver<u64>,
     on_change: impl Fn(StoredLists),
 ) {
-    let mut reported = StoredLists::new();
+    let mut reported = StoredLists::default();
+    let mut epoch = 0;
     while alive() {
-        let lists = scanner.scan();
-        if lists != reported {
-            reported = lists.clone();
-            on_change(lists);
+        epoch = requests.try_iter().last().unwrap_or(epoch);
+        let found = StoredLists {
+            epoch,
+            databases: scanner.scan(),
+        };
+        if found != reported {
+            reported = found.clone();
+            on_change(found);
         }
-        std::thread::sleep(interval);
+        match requests.recv_timeout(interval) {
+            Ok(request) => epoch = request,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(interval),
+        }
     }
 }
 
-/// Offers "Show all…" under each local Database whose Error list `stored`
-/// names. Where this run saw no errors of a last Update (it was started since,
-/// or the schedule or the command line ran it), the stored count stands for
-/// them.
-pub fn offer_error_lists(lines: &mut [(RowRef, Line)], view: &ViewState, stored: &StoredLists) {
+/// Offers "Show all…" under each local Database that has a stored list of the
+/// Update on screen, and fills in its count where no lines do. The lines of an
+/// Update the Index has left behind go, and its version is added to
+/// `left_behind` to keep them gone. Nothing is added while `stored` answers an
+/// earlier request for a scan than `requested`, or an Update is running.
+pub fn offer_error_lists(
+    lines: &mut [(RowRef, Line)],
+    view: &ViewState,
+    stored: &StoredLists,
+    requested: u64,
+    left_behind: &mut HashSet<u64>,
+) {
     for (row, line) in lines {
         let (RowRef::UpdateTools(id), Some(update)) = (*row, line.update.as_mut()) else {
             continue;
         };
-        let count = view
-            .databases
-            .iter()
-            .find(|d| d.id == id)
-            .and_then(|d| stored.get(&d.name));
+        let Some(database) = view.databases.iter().find(|d| d.id == id) else {
+            continue;
+        };
+        let name = database.applied_name.as_ref();
+        let found = name.and_then(|name| stored.databases.get(name)).copied();
+        let found = found.unwrap_or_default();
+        let watched = database.update.last.as_ref().and_then(|r| r.index_version);
+        let settled = stored.epoch >= requested && database.update.row.line.is_none();
+        // an Index version is never used again: once left behind, for good
+        if let Some(watched) = watched
+            && settled
+            && found.index.is_some_and(|index| index != watched)
+        {
+            left_behind.insert(watched);
+        }
+        let dropped = watched.is_some_and(|version| left_behind.contains(&version));
+        if dropped {
+            update.last.clear();
+            update.last_errors.clear();
+        }
+        let on_screen = if dropped {
+            found.index
+        } else {
+            watched.or(found.index)
+        };
+        let count = found
+            .list
+            .filter(|list| on_screen.is_none_or(|version| version == list.index_version))
+            .map(|list| list.error_count);
         update.show_errors = count.is_some();
-        if let Some(&count) = count
+        if let Some(count) = count
             && update.last_errors.is_empty()
         {
             update.last_errors = count_label(usize::try_from(count).unwrap_or(usize::MAX));
@@ -138,7 +211,7 @@ pub fn error_list_of_row(
         return None;
     };
     let database = view.databases.iter().find(|d| d.id == *id)?;
-    Some((None, database.name.clone()))
+    Some((None, database.applied_name.clone()?))
 }
 
 /// The same for a line of the Server administration: an Update's or an Update

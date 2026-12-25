@@ -82,11 +82,11 @@ use locate64_gui::window_placement::Over;
 use locate64_gui::window_size::{SETTINGS_WINDOW, WIZARD_WINDOW};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -128,6 +128,13 @@ struct Open {
     errors: error_list_app::Context,
     /// The local Databases with a stored Error list, as [`watch_error_lists`] last found them.
     stored_lists: StoredLists,
+    /// Asks [`watch_error_lists`] for a scan at once, by the request's number.
+    scan_requests: Sender<u64>,
+    /// The number of the latest such request.
+    scan_requested: u64,
+    /// The Index versions of watched Updates whose lines a later Index has
+    /// replaced.
+    left_behind: HashSet<u64>,
     lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
     admin_lines: Rc<VecModel<AdminLineData>>,
@@ -498,6 +505,7 @@ pub fn open(env: &Environment) {
         Duration::from_secs(1),
         move || progress_tick(generation),
     );
+    let (scan_requests, requested_scans) = channel();
     OPEN.with(|o| {
         *o.borrow_mut() = Some(Open {
             history: HistoryFile::in_dir(&env.config_dir),
@@ -516,7 +524,10 @@ pub fn open(env: &Environment) {
                 config_dir: env.config_dir.clone(),
                 secrets: env.secrets.clone(),
             },
-            stored_lists: StoredLists::new(),
+            stored_lists: StoredLists::default(),
+            scan_requests,
+            scan_requested: 0,
+            left_behind: HashSet::new(),
             lines,
             servers,
             admin_lines,
@@ -576,17 +587,18 @@ pub fn open(env: &Environment) {
     dispatch(Some(Ev::Opened));
     dispatch(Some(Ev::ScheduleStatusRequested));
     watch_config(generation, env.config_path.clone(), text);
-    watch_error_lists(generation, env.data_dir.clone());
+    watch_error_lists(generation, env.data_dir.clone(), requested_scans);
 }
 
 /// Keeps the window's "Show all…" links as the data directory is: an Update
 /// may be run by the schedule or the command line, or before the window opened.
-fn watch_error_lists(generation: u64, data_dir: PathBuf) {
+fn watch_error_lists(generation: u64, data_dir: PathBuf, requests: Receiver<u64>) {
     std::thread::spawn(move || {
         watch_lists(
             ListScanner::new(data_dir),
             Duration::from_secs(2),
             move || CURRENT.load(Ordering::SeqCst) == generation,
+            requests,
             move |lists| {
                 let _ = slint::invoke_from_event_loop(move || {
                     if CURRENT.load(Ordering::SeqCst) == generation {
@@ -1246,6 +1258,15 @@ fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
 /// Hands an Update event of the host to the open Settings window, if any.
 /// Must run on the UI thread.
 pub fn deliver_update_event(event: Ev) {
+    // the last scan may be from before what this Update wrote
+    if matches!(event, Ev::UpdateFinished { .. }) {
+        OPEN.with(|o| {
+            if let Some(open) = o.borrow_mut().as_mut() {
+                open.scan_requested += 1;
+                let _ = open.scan_requests.send(open.scan_requested);
+            }
+        });
+    }
     dispatch(Some(event));
 }
 
@@ -1471,7 +1492,13 @@ fn render(open: &mut Open, view: &model::ViewState) {
     } else {
         Vec::new()
     };
-    offer_error_lists(&mut shown, view, &open.stored_lists);
+    offer_error_lists(
+        &mut shown,
+        view,
+        &open.stored_lists,
+        open.scan_requested,
+        &mut open.left_behind,
+    );
     let old_keys: Vec<RowRef> = open.shown.iter().map(|(r, _)| *r).collect();
     sync_keyed_rows(
         &open.lines,
@@ -3017,6 +3044,9 @@ fn prompt_answer(answer: Answer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use locate64_core::PathError;
+    use locate64_core::settings_window::UpdateResult;
+    use locate64_gui::error_list_view::Stored;
     use slint::Model;
     use slint::platform::software_renderer::MinimalSoftwareWindow;
     use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
@@ -3165,5 +3195,65 @@ mod tests {
         prompt_answer(Answer::Alt);
         finish_queued_work(Duration::from_secs(10));
         assert_eq!(std::fs::read_to_string(config).unwrap(), "");
+    }
+
+    /// The summary and error lines of the Update block, as the window has them.
+    fn update_block(ui: &SettingsWindow) -> (String, String) {
+        let model = ui.get_lines();
+        let mut lines = model.iter();
+        let line = lines.find(|l| l.kind == UiKind::UpdateTools).unwrap();
+        (line.last.into(), line.last_errors.into())
+    }
+
+    /// A scan's report on "docs", which has no stored list.
+    fn report(epoch: u64, index: u64) {
+        let stored = Stored {
+            index: Some(index),
+            list: None,
+        };
+        OPEN.with(|o| {
+            o.borrow_mut().as_mut().unwrap().stored_lists = StoredLists {
+                epoch,
+                databases: [("docs".to_string(), stored)].into(),
+            };
+        });
+    }
+
+    #[test]
+    fn a_finished_update_keeps_its_lines_until_the_scan_it_asks_for_has_reported() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[databases.docs]\n[[databases.docs.roots]]\nscan_path = \"/data/docs\"\n";
+        let (ui, _) = settings(dir.path(), config);
+        dispatch(Some(Ev::SettingsOpened {
+            category: Some(SettingsCategory::IndexedFolders),
+        }));
+        let (ask, requests) = channel();
+        OPEN.with(|o| o.borrow_mut().as_mut().unwrap().scan_requests = ask);
+        report(0, 7);
+        // only a running Update can finish; no update service runs it here
+        let database = OPEN.with(|o| o.borrow().as_ref().unwrap().model.view().databases[0].id);
+        dispatch(Some(Ev::UpdateNowRequested { database }));
+        deliver_update_event(Ev::UpdateFinished {
+            database: "docs".into(),
+            result: Ok(UpdateResult {
+                finished_at: 1_700_000_000,
+                entries: 10,
+                duration_ms: 1000,
+                errors: vec![PathError {
+                    path: "/p".into(),
+                    message: "denied".into(),
+                }],
+                omitted_errors: 0,
+                transform_id: None,
+                index_version: Some(8),
+            }),
+            now: SystemTime::now(),
+        });
+        assert_eq!(requests.try_recv(), Ok(1));
+        assert_eq!(update_block(&ui).1, "/p: denied");
+        report(1, 9);
+        dispatch(None);
+        assert_eq!(update_block(&ui), (String::new(), String::new()));
     }
 }

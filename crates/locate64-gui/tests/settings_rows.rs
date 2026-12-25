@@ -415,6 +415,7 @@ mod update_block {
                     message: "denied".into(),
                 }],
                 transform_id: None,
+                index_version: None,
             },
         });
         let u = block(&w).1.update.unwrap();
@@ -481,6 +482,7 @@ mod update_block {
                     .collect(),
                 omitted_errors: 4_800,
                 transform_id: None,
+                index_version: None,
             },
         });
         let u = block(&w).1.update.unwrap();
@@ -491,13 +493,26 @@ mod update_block {
 
     #[test]
     fn show_all_is_offered_wherever_a_list_is_stored() {
-        use locate64_gui::error_list_view::{StoredLists, offer_error_lists};
+        use locate64_core::ErrorListHeader;
+        use locate64_gui::error_list_view::{Stored, StoredLists, offer_error_lists};
         // the lines and the link of the Update block, `stored` naming the lists
         let offered = |w: &SettingsWindow, stored: &[(&str, u64)]| {
             let view = w.view();
             let mut shown = lines(&view);
-            let stored: StoredLists = stored.iter().map(|(n, c)| (n.to_string(), *c)).collect();
-            offer_error_lists(&mut shown, &view, &stored);
+            let stored = StoredLists {
+                epoch: 0,
+                databases: stored
+                    .iter()
+                    .map(|(n, c)| {
+                        let list = Some(ErrorListHeader {
+                            index_version: 1,
+                            error_count: *c,
+                        });
+                        (n.to_string(), Stored { index: None, list })
+                    })
+                    .collect(),
+            };
+            offer_error_lists(&mut shown, &view, &stored, 0, &mut Default::default());
             let update = shown.into_iter().find_map(|(_, l)| l.update).unwrap();
             (update.last_errors, update.show_errors)
         };
@@ -522,6 +537,7 @@ mod update_block {
                 }],
                 omitted_errors: 0,
                 transform_id: None,
+                index_version: None,
             },
         });
         // the listed errors stay as they are

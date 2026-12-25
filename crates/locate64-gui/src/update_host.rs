@@ -628,6 +628,7 @@ impl UpdateHost {
                 .map_or(0, |d| d.as_millis() as u64),
             errors: errors.listed,
             omitted_errors: errors.omitted,
+            index_version: index.as_ref().map(|i| i.version()),
             transform_id: index.and_then(|i| i.transform_id().map(str::to_string)),
         }
     }

@@ -523,6 +523,13 @@ pub struct UpdateResult {
     pub omitted_errors: u64,
     /// The ID of the Transform the Index was built with (`Index::transform_id`).
     pub transform_id: Option<String>,
+    /// The version of the Index found when the Update had ended
+    /// (`Index::version`): an opaque number that says whether two are of the
+    /// same Update, not which is later. `None` if no Index could be read.
+    // Not serialised: it is a random u64, which a JavaScript number cannot
+    // hold, and the web has no local Databases to compare it for.
+    #[cfg_attr(feature = "json", serde(default, skip_serializing))]
+    pub index_version: Option<u64>,
 }
 
 impl UpdateResult {
@@ -2536,6 +2543,12 @@ pub struct DatabaseView {
     pub id: DatabaseRowId,
     /// The name as currently edited.
     pub name: String,
+    /// The name the config file holds it under, which its files are named by;
+    /// `None` for a Database that is not written yet.
+    // Not serialised: only a host that reads the files itself looks them up by
+    // it, and the web shows `name`.
+    #[cfg_attr(feature = "json", serde(skip))]
+    pub applied_name: Option<String>,
     /// The file's name, while the one being edited is in conflict with it.
     pub name_conflict: Option<String>,
     /// What is wrong with this Database as a whole (its name, its Roots
@@ -5214,6 +5227,7 @@ impl SettingsWindow {
         DatabaseView {
             id: d.id,
             name: text(FieldId::DatabaseName(d.id), &d.state.name),
+            applied_name: applied.map(|a| a.name.clone()),
             name_conflict: conflict(FieldId::DatabaseName(d.id), &d.state.name),
             error: p.database,
             roots: d

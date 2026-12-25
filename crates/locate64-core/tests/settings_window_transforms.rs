@@ -86,6 +86,7 @@ fn result(entries: u64, errors: &[(&str, &str)]) -> UpdateResult {
 
 fn result_with(entries: u64, errors: &[(&str, &str)], transform_id: Option<&str>) -> UpdateResult {
     UpdateResult {
+        index_version: None,
         transform_id: transform_id.map(Into::into),
         finished_at: 1_700_000_000,
         entries,
