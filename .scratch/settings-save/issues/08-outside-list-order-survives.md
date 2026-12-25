@@ -1,0 +1,20 @@
+# 08: A list change keeps an order set outside
+
+**What to build:** When a config write that changes a list (Global exclusions, Remap rules and the other lists `config_patch.rs` handles by element) is planned again on a text another program wrote, the other program's order stays unless the User changed the order themself.
+
+Today the patch of any list-changing write carries our whole order (`ListChange.target`), and `rebase_with` puts it back over the newly reported text. Example: the file has `[a, b]`, our add of `c` is on its way, and the watcher reports `[b, a]`. The write planned again is `[a, b, c]`; it should be `[b, a, c]`. For Remap rules the order decides which rule wins.
+
+An edited element must keep its place (an edit is a removal and an addition at the same index), and a move the User made must still win.
+
+Found while working on 07; older than settings-save.
+
+**Blocked by:** 07
+
+**Status:** ready-for-agent
+
+- [ ] Core tests, for Global exclusions and Remap rules:
+  - an add, a removal and an edit on their way keep an order set outside;
+  - an edited rule keeps its place;
+  - a move by the User still wins
+- [ ] The random model (`tests/settings_window_model.rs`) reorders the Global exclusions outside and checks that no write undoes it (seeds 56, 105, 108, 167, 213 and 245 failed when this was tried)
+- [ ] A sweep of seeds 1–20000 is clean
