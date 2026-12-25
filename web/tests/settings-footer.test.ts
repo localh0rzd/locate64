@@ -111,6 +111,32 @@ describe.skipIf(!built)("the close question", () => {
     expect(host.view().history.limit).toBe(77);
   });
 
+  it("sends a held commit also when the field is left because it is being removed", async () => {
+    const { host } = await ask();
+    await fireEvent.change(limit());
+    await answer("Keep editing");
+    await settle();
+    // as a browser does and jsdom does not: what has the focus is blurred while it is taken out of the page
+    const field = limit();
+    const failed = vi.fn((e: ErrorEvent) => e.preventDefault());
+    window.addEventListener("error", failed);
+    const removals = [Element.prototype, CharacterData.prototype].map((proto) => {
+      const remove = proto.remove;
+      return vi.spyOn(proto, "remove").mockImplementation(function (this: Element) {
+        if (this.contains?.(field) && document.activeElement === field) field.dispatchEvent(new FocusEvent("blur"));
+        remove.call(this);
+      });
+    });
+    // a script's click: the focus is not moved first
+    (within(screen.getByRole("navigation", { name: "Settings categories" })).getByRole("button", { name: "Account" }) as HTMLButtonElement).click();
+    await settle();
+    removals.forEach((r) => r.mockRestore());
+    window.removeEventListener("error", failed);
+    expect(field.isConnected).toBe(false);
+    expect(failed).not.toHaveBeenCalled();
+    expect(host.view().history.limit).toBe(77);
+  });
+
   it("gives the focus back to the field after a Save that the window stays open for", async () => {
     const { back } = await openSettings({ admin: false, route });
     limit().focus();

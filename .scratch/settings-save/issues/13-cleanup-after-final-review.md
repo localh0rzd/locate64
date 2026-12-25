@@ -20,9 +20,15 @@ Smaller:
 - `settle_form`/`form_report` and `settle_forms`/`form_reports` do the same job: one name.
 - Tests that sleep a fixed time (`idle()` in `settings_app.rs`, 300 ms in `settings-marks.test.ts`): wait for the condition (docs/agents/test-seams.md).
 
-**Blocked by:** 09, 12, update-error-list/07
+**Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core tests for the moved rules; both apps use them, and no second copy is left
-- [ ] All suites pass
+- [x] Core tests for the moved rules; both apps use them, and no second copy is left
+- [x] All suites pass
+
+## Comments
+
+- A long label with right-to-left characters is not cut in two, so both apps elide it at its end, not in the middle as `update-error-list` says (two boxes would put the pieces in the wrong order). The tooltip has the full path.
+- The core says which commits are held back while the close question is up. What happens to them differs on purpose: the desktop drops them, because what is typed stays in the model and the field commits it again when the keyboard next leaves it; the web queues them and sends them when the field is left, because a browser raises no new `change` for a text that did not change.
+- A label is cut 20 characters before its end when its last name is longer. That counts characters, so it may split a grapheme cluster, as the cuts in both apps did before.

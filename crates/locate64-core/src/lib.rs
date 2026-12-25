@@ -133,7 +133,7 @@ pub use synced_storage::{
 #[cfg(feature = "native")]
 pub use update::{
     LockRetry, UpdateError, UpdateOptions, UpdateReport, default_data_dir, error_list_path,
-    index_file_suffixes, index_files, index_path, load_error_list, lock_path, update, update_with,
+    index_file_suffixes, index_files, index_path, lock_path, update, update_with,
 };
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
 pub use update_progress::{

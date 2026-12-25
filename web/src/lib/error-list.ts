@@ -2,12 +2,15 @@ import { apiUrl } from "./base";
 import type { ServerApi } from "./server-api";
 import init, { ErrorListModel } from "./wasm/locate64_wasm.js";
 
-/** One row of the model's visible list (the core's `ErrorRow`). */
+/** One row of the model's visible list (the core's `ErrorRow`: its texts are one line each). */
 export interface ErrorRow {
   id: number;
   depth: number;
   kind: "Group" | "Folder" | "Path";
   label: string;
+  /** `label` cut for shortening in the middle: `head` gives way, `tail` stays. */
+  head: string;
+  tail: string;
   path: string;
   message: string;
   count: number;
@@ -92,21 +95,4 @@ export function rowWindow(at: Scroll & { scrollTop: number }): { height: number;
 /** The scroll position that puts row `index` at the top. */
 export function scrollTopOf(index: number, at: Scroll): number {
   return scrollTopAt(index * at.rowH, at);
-}
-
-/** Right-to-left letters: Hebrew, Arabic and their neighbours. */
-const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
-
-/**
- * A path in two parts, so that a long one can be cut in the middle: its end
- * (the last name, or that name's end) stays. One with right-to-left characters
- * stays whole, as two boxes would put its parts in the wrong order.
- */
-export function splitPath(path: string): [string, string] {
-  if (RIGHT_TO_LEFT.test(path)) return [path, ""];
-  let at = Math.max(0, path.length - 20, path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  // not between the halves of a surrogate pair
-  const code = path.charCodeAt(at);
-  if (code >= 0xdc00 && code <= 0xdfff) at--;
-  return [path.slice(0, at), path.slice(at)];
 }

@@ -41,7 +41,7 @@ use locate64_gui::settings_certificates::{
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredDialogData, CredKind, CredLine, CredRef, CredentialsUi, nearest_action,
 };
-use locate64_gui::settings_footer::{footer, held_back, sync_forms};
+use locate64_gui::settings_footer::{footer, sync_forms};
 use locate64_gui::settings_marks::{
     SaveMarks, admin_line_keys, local_line_keys, remap_rule_keys, sync_line_keys, user_line_keys,
 };
@@ -721,21 +721,16 @@ fn show_errors(index: i32, server: bool) {
         let o = o.borrow();
         let open = o.as_ref()?;
         let index = usize::try_from(index).ok()?;
-        let (server, database) = if server {
+        let database = if server {
             error_list_of_admin_row(&open.admin_shown.get(index)?.0)?
         } else {
             error_list_of_row(&open.model.view(), &open.shown, index)?
         };
-        Some((
-            open.errors.clone(),
-            server,
-            database,
-            open.ui.clone_strong(),
-        ))
+        Some((open.errors.clone(), database, open.ui.clone_strong()))
     });
     // opened with the window let go of
-    if let Some((context, server, database, ui)) = found {
-        error_list_app::open(&context, server, database, &ui);
+    if let Some((context, database, ui)) = found {
+        error_list_app::open(&context, database, &ui);
     }
 }
 
@@ -1327,7 +1322,9 @@ fn dispatch(event: Option<Ev>) {
             return (false, Vec::new());
         }
         let mut close = false;
-        if let Some(event) = event.filter(|e| !held_back(&open.model.view(), e)) {
+        // a commit held back behind the close question is dropped: what is typed stays in the
+        // model, and the field commits it again when the keyboard next leaves it
+        if let Some(event) = event.filter(|e| !open.model.holds_back(e)) {
             open.admin.observe(&event);
             open.users.observe(&event);
             open.access.observe(&event);
@@ -2172,7 +2169,6 @@ fn remap_act(i: i32, act: RemapAct) {
     dispatch(event);
 }
 
-/// Sends the model event the control of Web links line `i` stands for.
 /// A control of a row, which hands back the row's number.
 fn web_link_row_act(row: i32, act: WebLinkAct) {
     let event = OPEN.with(|o| {
@@ -2184,6 +2180,7 @@ fn web_link_row_act(row: i32, act: WebLinkAct) {
     dispatch(event);
 }
 
+/// Sends the model event the control of Web links line `i` stands for.
 fn web_link_act(i: i32, act: WebLinkAct) {
     let event = OPEN.with(|o| {
         let o = o.borrow();
@@ -3137,10 +3134,13 @@ mod tests {
         })
     }
 
-    /// Lets the timers that are due run.
-    fn idle() {
-        std::thread::sleep(Duration::from_millis(2));
-        slint::platform::update_timers_and_animations();
+    /// The integration tests' `until` (docs/agents/test-seams.md), out of reach of this binary.
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -3159,15 +3159,18 @@ mod tests {
         dispatch(Some(Ev::ConfigReloaded {
             text: String::new(),
         }));
-        idle();
         let heard = Rc::new(std::cell::Cell::new(false));
         let sink = heard.clone();
         ui.on_close_requested(move || sink.set(true));
-        key(
-            &ui,
-            &slint::SharedString::from(slint::platform::Key::Escape),
-        );
-        assert!(heard.get(), "Esc reached the window");
+        // the keyboard is taken back by a timer, so Esc is tried until it is heard
+        until("Esc reaches the window", || {
+            slint::platform::update_timers_and_animations();
+            key(
+                &ui,
+                &slint::SharedString::from(slint::platform::Key::Escape),
+            );
+            heard.get()
+        });
     }
 
     #[test]

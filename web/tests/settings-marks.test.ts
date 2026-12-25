@@ -1,6 +1,7 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/svelte";
-import { describe, expect, it } from "vitest";
-import { SavedTracker } from "../src/lib/save-marks.svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { describe, expect, it, vi } from "vitest";
+import SaveMark from "../src/components/SaveMark.svelte";
+import { SAVE_MARKS, SavedTracker } from "../src/lib/save-marks.svelte";
 import { built, json, openSettings, settle, type Request, type Route } from "./settings-support";
 
 const marks = () => [...document.querySelectorAll(".save-mark")].map((e) => e.textContent!.trim()).filter(Boolean);
@@ -17,6 +18,21 @@ describe("the Saved marks' bookkeeping", () => {
     tracker.observe({ theme: saved(5), language: saved(3), "history-limit": saved(6) });
     expect(Object.keys(tracker.shown).sort()).toEqual(["history-limit", "theme"]);
     tracker.close();
+  });
+});
+
+describe("a Saved mark's control", () => {
+  it("shows the save it is drawn with, not one from before it was drawn", () => {
+    vi.useFakeTimers();
+    const tracker = new SavedTracker();
+    const mark = { state: "saved" as const, seq: 1 };
+    tracker.observe({ theme: mark });
+    const draw = () => render(SaveMark, { props: { parts: ["theme"] }, context: new Map([[SAVE_MARKS, { tracker, of: () => mark }]]) }).container.textContent!.trim();
+    expect(draw()).toBe("✓ Saved");
+    vi.advanceTimersByTime(300);
+    expect(draw()).toBe("");
+    tracker.close();
+    vi.useRealTimers();
   });
 });
 
@@ -41,7 +57,6 @@ describe.skipIf(!built)("the Saved and Saving marks", () => {
     expect(marks()).toEqual(["✓ Saved"]);
     await nav("Account");
     await settle();
-    await new Promise((r) => setTimeout(r, 300));
     await nav("General");
     await settle();
     expect(marks()).toEqual([]);

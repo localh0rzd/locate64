@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import ErrorListDialog from "../src/components/admin/ErrorListDialog.svelte";
-import { createErrorListModel, offsetAt, rowWindow, scrollTopAt, scrollTopOf, splitPath } from "../src/lib/error-list";
+import { createErrorListModel, offsetAt, rowWindow, scrollTopAt, scrollTopOf } from "../src/lib/error-list";
 import { setLanguage } from "../src/lib/i18n.svelte";
 import { toast } from "../src/lib/toast.svelte";
 import { BASE, built, json, openSettings, settle, wasmFile } from "./settings-support";
@@ -112,25 +112,6 @@ describe("a list higher than an element may be", () => {
   });
 });
 
-describe("a path cut in two, to be shortened in the middle", () => {
-  it("is cut before its last name, or inside a long one", () => {
-    expect(splitPath("photos/raw")).toEqual(["photos", "/raw"]);
-    expect(splitPath("a/" + "x".repeat(30))).toEqual(["a/" + "x".repeat(10), "x".repeat(20)]);
-  });
-
-  it("is not cut between the two halves of one character", () => {
-    const [head, tail] = splitPath("aaaa\u{1F4C1}" + "b".repeat(19));
-    expect(head + tail).toBe("aaaa\u{1F4C1}" + "b".repeat(19));
-    expect([head, tail]).toEqual(["aaaa", "\u{1F4C1}" + "b".repeat(19)]);
-  });
-
-  it("is left whole when it has right-to-left characters", () => {
-    for (const label of ["docs/\u05de\u05e1\u05de\u05da-" + "x".repeat(30), "\u0645\u0644\u0641/a"]) {
-      expect(splitPath(label)).toEqual([label, ""]);
-    }
-  });
-});
-
 describe.skipIf(!built)("the Error list dialog", () => {
   beforeAll(async () => {
     const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
@@ -194,6 +175,13 @@ describe.skipIf(!built)("the Error list dialog", () => {
     await fireEvent.input(within(dialog()).getByRole("searchbox", { name: "Filter" }), { target: { value: "dead" } });
     answer(new Response(listBytes(SOME)));
     await waitFor(() => expect(within(dialog()).getByText("1 error")).toBeTruthy());
+  });
+
+  it("cuts a row's label at a backslash in a Windows path only", async () => {
+    show(answering([["C:\\\\Users\\\\ann", "Denied"], ["/srv/odd\\\\name", "Denied"]]));
+    await loaded();
+    const pieces = () => [...dialog().querySelectorAll(".path")].map((p) => [...p.children].map((c) => c.textContent));
+    await waitFor(() => expect(pieces()).toEqual([["/srv", "/odd\\name"], ["C:\\Users", "\\ann"]]));
   });
 
   it("has only the rows on screen in the page, and draws the next ones on scrolling", async () => {
@@ -272,6 +260,19 @@ describe.skipIf(!built)("the Error list dialog", () => {
     await fireEvent.pointerDown(backdrop);
     await fireEvent.click(backdrop);
     expect(onclose).toHaveBeenCalledTimes(3);
+  });
+
+  it("takes a scroll that reaches it after it has closed", async () => {
+    const open = show(answering(MANY));
+    await loaded();
+    const scroller = tree();
+    const failed = vi.fn((e: ErrorEvent) => e.preventDefault());
+    window.addEventListener("error", failed);
+    open.unmount();
+    await settle();
+    scroller.dispatchEvent(new Event("scroll"));
+    window.removeEventListener("error", failed);
+    expect(failed).not.toHaveBeenCalled();
   });
 
   it("frees the model when it closes, also when it closes while loading", async () => {

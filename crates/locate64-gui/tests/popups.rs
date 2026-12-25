@@ -5372,3 +5372,39 @@ fn the_list_view_shows_the_name() {
     );
     assert!(one != other, "a long path leaves the name its room");
 }
+
+mod error_list_row {
+    use super::{Headless, LAST_WINDOW, ui};
+    use slint::platform::software_renderer::Rgb565Pixel;
+    use slint::{ComponentHandle, ModelRc, PhysicalSize, VecModel};
+    use std::rc::Rc;
+
+    /// The Error list window drawn with one path row of these two pieces.
+    fn drawn(head: &str, tail: &str) -> Vec<u16> {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let window = ui::ErrorListWindow::new().unwrap();
+        let row = ui::ErrorRowData {
+            depth: 1,
+            head: head.into(),
+            tail: tail.into(),
+            ..Default::default()
+        };
+        window.set_rows(ModelRc::from(Rc::new(VecModel::from(vec![row]))));
+        window.set_row_count(1);
+        window.window().set_size(PhysicalSize::new(760, 560));
+        window.show().unwrap();
+        let adapter = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buffer = vec![Rgb565Pixel(0); 760 * 560];
+        adapter.request_redraw();
+        adapter.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, 760);
+        });
+        buffer.into_iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn a_head_narrower_than_the_room_it_is_squeezed_to_is_drawn() {
+        // `e/f` cut before its last name: the head is a few pixels wide
+        assert!(drawn("e", "/f") != drawn("", "/f"));
+    }
+}

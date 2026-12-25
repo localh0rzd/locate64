@@ -605,7 +605,7 @@ impl AdminUi {
     /// The report of the form, if it changed since the last one: the form
     /// while something was typed in it, `None` once it was closed or is as it
     /// was opened.
-    pub fn form_report(&mut self) -> Option<Ev> {
+    pub fn form_reports(&mut self) -> Option<Ev> {
         let now = self.draft.as_ref().and_then(|d| {
             let form = d.form();
             (d.opened_as.as_ref() != Some(&form)).then(|| (d.server.clone(), form))
@@ -621,7 +621,7 @@ impl AdminUi {
 
     /// Closes the form the model was told of and has no more: it was saved,
     /// or discarded with the rest.
-    pub fn settle_form(&mut self, view: &ViewState) {
+    pub fn settle_forms(&mut self, view: &ViewState) {
         self.settle(view);
         let Some((server, _)) = &self.reported else {
             return;

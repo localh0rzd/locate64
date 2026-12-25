@@ -8,7 +8,7 @@ pub fn run(env: &Env, args: &ErrorsArgs) -> Result<u8, Failure> {
     if env.config.database(name).is_none() {
         return Err(Failure(format!("unknown database `{name}`")));
     }
-    // not `load_error_list`: an unreadable list must not read as no errors
+    // an unreadable list must not read as no errors
     let path = error_list_path(&env.data_dir, name);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,

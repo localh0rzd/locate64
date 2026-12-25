@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { trapTab } from "../lib/dialog";
   import type { Snippet } from "svelte";
   import { t } from "../lib/i18n.svelte";
 
@@ -20,22 +21,7 @@
 
   // Tab stays inside the sheet while it is open.
   function trap(e: KeyboardEvent) {
-    if (e.key !== "Tab" || !element) return;
-    const items = [...element.querySelectorAll<HTMLElement>("button, input, select, a[href], [tabindex]:not([tabindex='-1'])")].filter((el) => !el.hasAttribute("disabled"));
-    if (items.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = items[0]!;
-    const last = items[items.length - 1]!;
-    const active = document.activeElement;
-    if (e.shiftKey && (active === first || active === element)) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    if (e.key === "Tab" && element) trapTab(e, element);
   }
 </script>
 

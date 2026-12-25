@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRawSnippet } from "svelte";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import InlineConfirm from "../src/components/InlineConfirm.svelte";
 import Setup from "../src/components/Setup.svelte";
 import SignIn from "../src/components/SignIn.svelte";
@@ -48,5 +48,22 @@ describe.skipIf(!built)("the folder wizard's one accent button", () => {
     const wizard = screen.getByRole("dialog", { name: /folder/i });
     expect([...wizard.querySelectorAll("button.accent")].map((b) => b.textContent!.trim())).toEqual(["Next"]);
     expect(wizard.querySelectorAll("button.danger")).toHaveLength(0);
+  });
+});
+
+describe("the sign-in link's keys, with the focus on the page", () => {
+  it("are the dialog's: Tab comes back into it, and the page under it hears neither", async () => {
+    const ondismiss = vi.fn();
+    const under = vi.fn();
+    render(SignInLinkDialog, { user: "alice", url: "https://x", expires: 1, ondismiss });
+    window.addEventListener("keydown", under);
+    await fireEvent.keyDown(document.body, { key: "Tab" });
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    (document.activeElement as HTMLElement).blur();
+    await fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(ondismiss).toHaveBeenCalledOnce();
+    expect(under).not.toHaveBeenCalled();
+    window.removeEventListener("keydown", under);
+    cleanup();
   });
 });

@@ -1,7 +1,7 @@
 //! The model of the Error list window: no I/O, driven by the desktop GUI and,
 //! through wasm, the web app.
 
-use super::{ErrorList, PathError};
+use super::{ErrorList, PathError, one_line};
 use crate::text::case_fold_into;
 use memchr::memmem;
 use std::cmp::Ordering;
@@ -20,7 +20,8 @@ pub enum ErrorRowKind {
     Path,
 }
 
-/// One row of the visible list.
+/// One row of the visible list. Its texts are each one line: a newline or
+/// carriage return is written `\n` or `\r`, as "Copy all" writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ErrorRow {
@@ -33,6 +34,11 @@ pub struct ErrorRow {
     /// folder, with a chain of single folders written as one; a folder's own
     /// error, listed inside it, shows its path in full.
     pub label: String,
+    /// `label` in two pieces, for a host that cuts it in the middle: `head`
+    /// gives way, `tail` (the last name, or the end of a long one) stays. A
+    /// group's is all `head`.
+    pub head: String,
+    pub tail: String,
     /// The folder or the error's path in full; empty for a group.
     pub path: String,
     pub message: String,
@@ -130,6 +136,29 @@ fn separator(path: &str) -> impl Fn(char) -> bool + Copy {
         && b.get(2).is_none_or(|&c| c == b'/' || c == b'\\');
     let windows = drive || path.starts_with(r"\\") || path.starts_with("//");
     move |c| c == '/' || (windows && c == '\\')
+}
+
+/// The characters a label keeps at its end.
+const TAIL: usize = 20;
+
+/// Right-to-left letters: Hebrew, Arabic and their neighbours.
+fn right_to_left(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
+        | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+}
+
+/// Where the tail of `label`, a part of `path`, starts: at its last separator
+/// if the name after it is short, else [`TAIL`] characters before the end. A
+/// label with right-to-left characters is not cut (0 tail: the whole label is
+/// the head), as two boxes would put its pieces in the wrong order.
+fn tail_start(label: &str, path: &str) -> usize {
+    if label.contains(right_to_left) {
+        return label.len();
+    }
+    let nth_last = label.char_indices().nth_back(TAIL - 1);
+    let long = nth_last.map_or(0, |(i, _)| i);
+    let last = label.rfind(separator(path));
+    last.map_or(long, |i| i.max(long))
 }
 
 /// The byte lengths of the folder prefixes of `path`, ending with the path
@@ -642,6 +671,12 @@ impl ErrorListModel {
             .sum()
     }
 
+    /// The row that row `at` is in: `None` for a group, or past the end.
+    pub fn parent_row(&self, at: usize) -> Option<usize> {
+        let depth = self.visible.get(at)?.depth;
+        self.visible[..at].iter().rposition(|v| v.depth < depth)
+    }
+
     /// The errors the filter keeps, one [`PathError`] line each, in the
     /// list's order, for the host to put on the clipboard.
     pub fn copy_all(&self) -> String {
@@ -675,13 +710,21 @@ impl ErrorListModel {
                 (id, ErrorRowKind::Path, 1, false, error, label, path)
             }
         };
+        // cut before the line breaks are written out: their `\` separates nothing
+        let at = match kind {
+            ErrorRowKind::Group => label.len(),
+            _ => tail_start(label, path),
+        };
+        let (head, tail) = label.split_at(at);
         ErrorRow {
             id: self.first_id.wrapping_add(id),
             depth: v.depth,
             kind,
-            label: label.into(),
-            path: path.into(),
-            message: error.message.clone(),
+            label: one_line(label).into(),
+            head: one_line(head).into(),
+            tail: one_line(tail).into(),
+            path: one_line(path).into(),
+            message: one_line(&error.message).into(),
             count,
             open,
         }

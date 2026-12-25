@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { trapTab } from "../../lib/dialog";
   import { tick } from "svelte";
   import { copyText } from "../../lib/clipboard";
   import { formatDate } from "../../lib/format";
@@ -23,28 +24,24 @@
     showCopyToast(await copyText(url));
   }
 
-  /** Keeps Tab inside the dialog; Escape closes it. */
+  // Keeps Tab inside the dialog; Escape closes it. Caught on the way down, also with the focus on the page: the
+  // Settings dialog under this one listens on the window too, and must not see these keys.
   function keydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       ondismiss();
     } else if (e.key === "Tab" && dialog) {
-      const items = [...dialog.querySelectorAll<HTMLElement>("button, input")];
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last?.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first?.focus();
-      }
+      e.stopPropagation();
+      trapTab(e, dialog);
     }
   }
 </script>
 
+<svelte:window onkeydowncapture={keydown} />
+
 <div class="modal-backdrop">
-  <div bind:this={dialog} class="modal" role="dialog" aria-modal="true" aria-labelledby="sign-in-link-title" tabindex="-1" onkeydown={keydown}>
+  <div bind:this={dialog} class="modal" role="dialog" aria-modal="true" aria-labelledby="sign-in-link-title" tabindex="-1">
     <h3 id="sign-in-link-title">{t("ui-admin-link-title", { name: user })}</h3>
     <label>
       {t("ui-admin-link-url")}

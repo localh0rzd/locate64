@@ -39,8 +39,9 @@
 //! | A Server's Global exclusions (the add field) | `server-exclusions`, server |
 //! | A Server Database's suggested Remap rules | `server-remap`, server, database |
 //!
-//! Slint: the Rust host asks `view.mark(&SavedKey::Theme)` while it builds a
-//! row and hands the row a `saving: bool` and a `saved-seq: int` (0: none).
+//! Slint: the Rust host reads [`ViewState::marks`](super::ViewState::marks)
+//! under [`SavedKey::id`] and hands each control a `saving: bool` and a
+//! `saved: bool`, the latter only for a moment (`SaveMarks` in locate64-gui).
 //!
 //! TypeScript: `view.marks[["scan-path", root.id].join("\n")]`.
 //!

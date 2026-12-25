@@ -2,7 +2,7 @@
 //! how it loads a list.
 
 use locate64_core::{ErrorList, ErrorListModel, ErrorRowKind, PathError};
-use locate64_gui::error_list_view::{ErrorRows, ListKey, RowsModel, count_label, split_label};
+use locate64_gui::error_list_view::{ErrorRows, ListKey, RowsModel, count_label};
 use slint::Model;
 
 fn error(path: impl Into<String>, message: &str) -> PathError {
@@ -150,22 +150,6 @@ fn an_empty_list_has_no_current_row() {
 }
 
 #[test]
-fn a_long_label_is_split_so_that_its_end_stays_readable() {
-    assert_eq!(split_label("d000"), ("d000".into(), String::new()));
-    let (head, tail) = split_label("/home/x/.cache/thumbnails/large/failed/gnome");
-    assert_eq!(head, "/home/x/.cache/thumbnails/large/failed");
-    assert_eq!(tail, "/gnome");
-    let (head, tail) = split_label(r"C:\Users\somebody\AppData\Local\Temp\a folder");
-    assert_eq!((head.len() + tail.len(), tail.as_str()), (45, r"\a folder"));
-    // a name longer than the row keeps its end
-    let name = "\u{e4}".repeat(300);
-    let label = format!("/r/{name}");
-    let (head, tail) = split_label(&label);
-    assert_eq!(format!("{head}{tail}"), label);
-    assert_eq!(tail.chars().count(), 24);
-}
-
-#[test]
 fn counts_are_written_with_thousands_separators() {
     assert_eq!(count_label(1), "1 error");
     assert_eq!(count_label(171_701), "171,701 errors");
@@ -181,7 +165,7 @@ mod stored_lists {
     use locate64_core::{ErrorListHeader, PathError};
     use locate64_core::{error_list_path, index_path};
     use locate64_gui::error_list_view::{ListScanner, Stored, StoredLists, watch_lists};
-    use locate64_gui::error_list_view::{error_list_of_row, offer_error_lists};
+    use locate64_gui::error_list_view::{ListedDatabase, error_list_of_row, offer_error_lists};
     use locate64_gui::settings_rows::{RowRef, lines};
     use std::collections::{BTreeMap, HashSet};
     use std::path::Path;
@@ -356,7 +340,10 @@ mod stored_lists {
             .unwrap();
         assert_eq!(
             error_list_of_row(&view, &all, at),
-            Some((None, "docs".into()))
+            Some(ListedDatabase {
+                server: None,
+                name: "docs".into(),
+            })
         );
     }
 
@@ -712,7 +699,9 @@ mod loading {
 #[test]
 fn a_show_all_link_opens_the_list_of_the_database_it_is_under() {
     use locate64_core::settings_window::{Platform, SettingsWindow};
-    use locate64_gui::error_list_view::{error_list_of_admin_row, error_list_of_row};
+    use locate64_gui::error_list_view::{
+        ListedDatabase, error_list_of_admin_row, error_list_of_row,
+    };
     use locate64_gui::settings_admin_rows::{AdminRef, AdminRow};
     use locate64_gui::settings_rows::{LineKind, lines};
     let config = "[[databases.docs.roots]]\nscan_path = '/a'\n\
@@ -729,7 +718,13 @@ fn a_show_all_link_opens_the_list_of_the_database_it_is_under() {
         })
         .map(|i| error_list_of_row(&view, &shown, i))
         .collect();
-    let local = |name: &str| Some((None, name.to_string()));
+    let listed = |server: Option<&str>, name: &str| {
+        Some(ListedDatabase {
+            server: server.map(str::to_string),
+            name: name.to_string(),
+        })
+    };
+    let local = |name| listed(None, name);
     assert_eq!(opened, [local("docs"), local("media"), None]);
 
     let of = |row| {
@@ -738,7 +733,7 @@ fn a_show_all_link_opens_the_list_of_the_database_it_is_under() {
             row,
         })
     };
-    let remote = Some((Some("https://nas".to_string()), "docs".to_string()));
+    let remote = listed(Some("https://nas"), "docs");
     assert_eq!(of(AdminRow::Update("docs".into())), remote);
     assert_eq!(of(AdminRow::History("docs".into())), remote);
     assert_eq!(of(AdminRow::Database("docs".into())), None);

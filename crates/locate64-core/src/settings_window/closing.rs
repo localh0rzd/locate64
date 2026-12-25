@@ -58,6 +58,37 @@ pub enum CloseAnswer {
     KeepEditing,
 }
 
+impl SettingsWindowEvent {
+    /// A commit a field makes by itself when the keyboard leaves it. A new
+    /// field that commits this way is listed here, once, for both apps.
+    pub fn is_field_commit(&self) -> bool {
+        matches!(
+            self,
+            Self::FieldCommitted { .. }
+                | Self::HistoryLimitCommitted
+                | Self::ThumbnailNetworkLimitCommitted
+                | Self::ThumbnailMountLimitSet { .. }
+                | Self::ScheduleSetRequested { .. }
+                | Self::AdminPublicUrlSet { .. }
+                | Self::WebLinkEdited { .. }
+                | Self::RemapRuleEdited { .. }
+        )
+    }
+}
+
+impl SettingsWindow {
+    /// Whether `event` must not reach the model now. A field loses the
+    /// keyboard to the close question, which is not the user leaving it: its
+    /// commit would write what Discard then has to drop. What was typed stays
+    /// pending.
+    ///
+    /// What a host does with such a commit is its own matter: the desktop
+    /// drops it, the web keeps it and sends it when the field is left again.
+    pub fn holds_back(&self, event: &SettingsWindowEvent) -> bool {
+        self.close_question.is_some() && event.is_field_commit()
+    }
+}
+
 /// An inline form the window holds for its host, and the call it was last
 /// sent as (until it is edited again or answered).
 pub(super) struct FormDraft<F, A> {

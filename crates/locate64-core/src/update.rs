@@ -6,7 +6,7 @@
 //! never takes the lock.
 
 use crate::config::DatabaseDef;
-use crate::error_list::{ErrorList, PathError, encode_error_list, read_error_list};
+use crate::error_list::{PathError, encode_error_list};
 use crate::index::{BuildError, IndexBuilder};
 use crate::scanner::{ErrorReport, ScanError, ScanStop, scan_tracked};
 use crate::update_progress::Tracker;
@@ -101,13 +101,6 @@ pub fn index_path(data_dir: &Path, database: &str) -> PathBuf {
 /// Where a Database's Error list lives inside `data_dir`.
 pub fn error_list_path(data_dir: &Path, database: &str) -> PathBuf {
     data_dir.join(format!("{database}.errors.zst"))
-}
-
-/// The stored Error list of a Database: `None` if there is none, or it cannot
-/// be read.
-pub fn load_error_list(data_dir: &Path, database: &str) -> Option<ErrorList> {
-    let bytes = std::fs::read(error_list_path(data_dir, database)).ok()?;
-    read_error_list(&bytes).ok()
 }
 
 /// The files that make up a Database's stored Index: the Index file, the

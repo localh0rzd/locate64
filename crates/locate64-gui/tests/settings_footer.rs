@@ -1,14 +1,13 @@
-//! The Settings window's footer, the commits that must not happen behind the close question, and
-//! the reports of the inline forms the window holds for the model.
+//! The Settings window's footer, and the reports of the inline forms the window holds for the model.
 
 use locate64_core::settings_window::{
     AccessAction, AccessRuleForm, AdminAction, AdminCall, AdminOutcome, CloseAnswer, FieldId,
     ListedUser, Platform, ServerDatabaseAction, ServerDatabaseForm, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    SettingsWindowEvent as Ev,
 };
 use locate64_gui::settings_access_rows::{AccessAct, AccessRow, AccessUi};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminRow, AdminUi};
-use locate64_gui::settings_footer::{footer, held_back, sync_forms};
+use locate64_gui::settings_footer::{footer, sync_forms};
 
 const SRV: &str = "http://srv.test";
 const DOC: &str = "[servers.\"http://srv.test\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n\n[databases.media]\n\n[[databases.media.roots]]\nscan_path = \"/data/media\"\n";
@@ -171,55 +170,6 @@ fn the_footer_says_that_a_save_is_waiting() {
     assert_eq!(
         footer(&app.model.view()).status,
         "Saving, then closing\u{2026}"
-    );
-}
-
-#[test]
-fn a_field_left_behind_the_close_question_is_not_committed() {
-    let mut app = App::new();
-    let database = app.model.view().databases[0].id;
-    let field = FieldId::DatabaseName(database);
-    app.send(Ev::FieldEdited {
-        field: field.clone(),
-        value: "music".into(),
-    });
-    let commit = Ev::FieldCommitted { field };
-    assert!(!held_back(&app.model.view(), &commit));
-    app.send(Ev::CloseRequested);
-    for commit in [
-        commit,
-        Ev::HistoryLimitCommitted,
-        Ev::ThumbnailNetworkLimitCommitted,
-        Ev::ThumbnailMountLimitSet {
-            mount: "/mnt/a".into(),
-            limit: "5".into(),
-        },
-        Ev::AdminPublicUrlSet {
-            server: SRV.into(),
-            url: "https://a.test".into(),
-        },
-    ] {
-        assert!(held_back(&app.model.view(), &commit), "{commit:?}");
-    }
-    // what is typed is still heard, and the answer is
-    for heard in [
-        Ev::HistoryLimitEdited("4".into()),
-        Ev::CloseQuestionAnswered {
-            answer: CloseAnswer::Discard,
-        },
-        Ev::CloseRequested,
-    ] {
-        assert!(!held_back(&app.model.view(), &heard), "{heard:?}");
-    }
-    app.send(Ev::CloseQuestionAnswered {
-        answer: CloseAnswer::Discard,
-    });
-    let commands = app.model.drain_commands();
-    assert!(
-        !commands
-            .iter()
-            .any(|c| matches!(c, Cmd::WriteConfig { .. })),
-        "{commands:?}"
     );
 }
 

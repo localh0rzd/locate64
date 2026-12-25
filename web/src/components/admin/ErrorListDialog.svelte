@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { copyText } from "../../lib/clipboard";
-  import { createErrorListModel, fetchErrorList, offsetAt, rowWindow, scrollTopAt, scrollTopOf, splitPath, type ErrorRow } from "../../lib/error-list";
+  import { closeOnBackdrop, trapTab } from "../../lib/dialog";
+  import { createErrorListModel, fetchErrorList, offsetAt, rowWindow, scrollTopAt, scrollTopOf, type ErrorRow } from "../../lib/error-list";
   import { page, t } from "../../lib/i18n.svelte";
   import type { ServerApi } from "../../lib/server-api";
   import { showCopyToast } from "../../lib/toast.svelte";
@@ -155,16 +156,6 @@
     await tick();
   }
 
-  /** The nearest row above `index` that is less deep. */
-  function parentOf(index: number, depth: number): number {
-    for (let end = index; end > 0; end -= 500) {
-      const start = Math.max(0, end - 500);
-      const above = rowsOf(start, end);
-      for (let i = above.length - 1; i >= 0; i--) if (above[i]!.depth < depth) return start + i;
-    }
-    return index;
-  }
-
   function treeKeys(e: KeyboardEvent) {
     if (!model || counts.rows === 0 || e.altKey || e.ctrlKey || e.metaKey) return;
     const row = rowsOf(active, active + 1)[0]!;
@@ -179,7 +170,7 @@
         if (openable(row) && !row.open) void toggle(row, active);
         else if (row.open) void goTo(active + 1);
       } else if (row.open) void toggle(row, active);
-      else void goTo(parentOf(active, row.depth));
+      else void goTo(model.parent_row(active) ?? active);
     } else return;
     e.preventDefault();
   }
@@ -196,44 +187,17 @@
       onclose();
     } else if (e.key === "Tab" && dialog) {
       e.stopPropagation();
-      const items = [...dialog.querySelectorAll<HTMLElement>("button, input, [tabindex='0']")].filter((el) => !el.hasAttribute("disabled"));
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
-      const at = document.activeElement;
-      const inside = !!at && dialog.contains(at);
-      if (e.shiftKey && (!inside || at === first || at === dialog)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (!inside || at === last)) {
-        e.preventDefault();
-        first.focus();
-      }
+      trapTab(e, dialog);
     }
   }
 
-  /** A line break in a name is written out, as "Copy all" does: a row is one line. */
-  const oneLine = (text: string) => text.replaceAll("\n", "\\n").replaceAll("\r", "\\r");
-
   const rowName = (row: ErrorRow) =>
-    row.kind === "Path" ? oneLine(`${row.path}: ${row.message}`) : `${oneLine(row.label)}, ${t("ui-error-list-count", { count: row.count })}`;
-
-  /** A click closes only when it began on the backdrop too: a drag from the filter ending there does not. */
-  let downOnBackdrop = false;
+    row.kind === "Path" ? `${row.path}: ${row.message}` : `${row.label}, ${t("ui-error-list-count", { count: row.count })}`;
 </script>
 
 <svelte:window onkeydowncapture={keys} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events: Escape closes it -->
-<div
-  class="modal-backdrop"
-  role="presentation"
-  onpointerdown={(e) => (downOnBackdrop = e.target === e.currentTarget)}
-  onclick={(e) => {
-    const close = downOnBackdrop && e.target === e.currentTarget;
-    downOnBackdrop = false;
-    if (close) onclose();
-  }}
->
+<div class="modal-backdrop" role="presentation" use:closeOnBackdrop={onclose}>
   <div bind:this={dialog} class="error-list" role="dialog" aria-modal="true" aria-labelledby="{id}-title" tabindex="-1">
     <header class="settings-bar">
       <h1 id="{id}-title">{t("ui-error-list-title", { database })}</h1>
@@ -261,7 +225,7 @@
           tabindex="0"
           aria-label={t("ui-error-list-title", { database })}
           aria-activedescendant={activeShown ? `${id}-row-${active}` : undefined}
-          onscroll={() => (scrollTop = scroller!.scrollTop)}
+          onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
           onkeydown={treeKeys}
         >
           <div role="presentation" class="error-list-spacer" style:height="{drawn.height}px">
@@ -286,10 +250,9 @@
                 >
                   <span class="arrow" aria-hidden="true">{openable(row) ? (row.open ? "▾" : "▸") : ""}</span>
                   {#if row.kind === "Group"}
-                    <strong class="label">{oneLine(row.label)}</strong>
+                    <strong class="label">{row.label}</strong>
                   {:else}
-                    {@const [head, tail] = splitPath(oneLine(row.label))}
-                    <span class="label path"><span class="head" class:long={head.length > 6}>{head}</span><span class="tail">{tail}</span></span>
+                    <span class="label path"><span class="head" class:long={row.head.length > 6}>{row.head}</span><span class="tail">{row.tail}</span></span>
                   {/if}
                   {#if openable(row)}<span class="count">{new Intl.NumberFormat(page.language).format(row.count)}</span>{/if}
                 </div>

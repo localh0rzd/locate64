@@ -3,6 +3,7 @@
   import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
   import type { TunnelWatch } from "../lib/tunnel.svelte";
   import { SAVE_MARKS, SavedTracker } from "../lib/save-marks.svelte";
+  import { closeOnBackdrop, trapTab } from "../lib/dialog";
   import { formatDate } from "../lib/format";
   import AdminFolders from "./admin/AdminFolders.svelte";
   import AdminServer from "./admin/AdminServer.svelte";
@@ -13,6 +14,7 @@
   import SearchLocallySettings from "./SearchLocallySettings.svelte";
   import WebLinks from "./WebLinks.svelte";
   import { m, page, t } from "../lib/i18n.svelte";
+  import { isFieldCommit } from "../lib/wasm";
   import type { Language, ModelEvent, SettingsSection, SettingsViewState, ViewState, Theme, TransformPresetChoice } from "../lib/types";
 
   let {
@@ -57,8 +59,6 @@
   const titleId = $props.id();
 
   let dialog: HTMLElement | undefined = $state();
-  /** A click closes only when it began on the backdrop too: a drag from a field ending there does not. */
-  let downOnBackdrop = false;
 
   // Focus moves into the dialog and goes back to where it was when the dialog goes.
   onMount(() => {
@@ -69,25 +69,10 @@
     };
   });
 
-  const FOCUSABLE = "button, input, select, textarea, summary, a[href], [tabindex]:not([tabindex='-1'])";
-
-  /** Whether the element is on screen: not hidden, and not inside a closed details (its summary is). */
-  function rendered(el: HTMLElement): boolean {
-    for (let n: HTMLElement | null = el; n && n !== dialog; n = n.parentElement) {
-      if (n.hasAttribute("hidden") || n.hasAttribute("inert")) return false;
-      const style = getComputedStyle(n);
-      if (style.display === "none" || style.visibility === "hidden") return false;
-      const parent: HTMLElement | null = n.parentElement;
-      if (parent instanceof HTMLDetailsElement && !parent.open && !(n.tagName === "SUMMARY" && parent.querySelector(":scope > summary") === n)) return false;
-    }
-    return true;
-  }
-
   // A field is committed when the focus leaves it, but the focus leaving for the close question is not the User
-  // leaving the field: what it commits then is held, and sent when the field is left for real.
-  // A new field that commits on change or blur must have its event listed here, else the question's focus commits it.
-  const COMMITS = new Set(["HistoryLimitCommitted", "RemapRuleEdited", "WebLinkEdited", "AdminPublicUrlSet"]);
-  const commits = (e: ModelEvent) => COMMITS.has(typeof e === "string" ? e : Object.keys(e)[0]!);
+  // leaving the field: the core says which events are such commits (`holds_back`). The desktop drops them; here they
+  // are kept and sent when the field is left for real, because a browser raises "change" only for a text that differs
+  // from the one at the last "change" and would not raise it again.
   let held: ModelEvent[] = [];
   /** Where the focus was when the close question came. */
   let asker: HTMLElement | null = null;
@@ -98,7 +83,7 @@
     } else if (!view.close_question) asker = null;
   });
   function send(e: ModelEvent) {
-    if (view.close_question && commits(e)) held.push(e);
+    if (view.close_question && isFieldCommit(e)) held.push(e);
     else dispatch(e);
   }
 
@@ -114,11 +99,11 @@
       if (!field?.isConnected || !dialog.contains(field)) return dialog.focus();
       field.focus();
       if (choice !== "KeepEditing" || waiting.length === 0) return;
-      // The browser raises "change" on leaving only for a text that differs from the one at the last "change": else
-      // leaving the field sends what was held.
+      // no new "change" for an unchanged text: leaving the field sends what was held
       const leave = () => {
         field.removeEventListener("change", changed);
-        waiting.forEach(send);
+        // not from within the blur: a field being removed is blurred while the page is drawn, and the model is not to change then
+        queueMicrotask(() => waiting.forEach(send));
       };
       const changed = () => field.removeEventListener("blur", leave);
       field.addEventListener("blur", leave, { once: true });
@@ -139,25 +124,7 @@
       else close();
       return;
     }
-    if (e.key !== "Tab" || !dialog) return;
-    const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => !el.hasAttribute("disabled") && rendered(el));
-    if (items.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = items[0]!;
-    const last = items[items.length - 1]!;
-    const active = document.activeElement;
-    if (!active || !dialog.contains(active)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    } else if (e.shiftKey && (active === first || active === dialog)) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    if (e.key === "Tab" && dialog) trapTab(e, dialog);
   }
 
   /** What a rule's fields hold: an edit not saved (typed, or refused), else the rule. */
@@ -181,7 +148,7 @@
 
 <svelte:window onkeydown={keydown} />
 
-<div class="settings-backdrop" role="presentation" onpointerdown={(e) => (downOnBackdrop = e.target === e.currentTarget)} onclick={(e) => { const outside = downOnBackdrop && e.target === e.currentTarget; downOnBackdrop = false; if (outside) close(); }}>
+<div class="settings-backdrop" role="presentation" use:closeOnBackdrop={close}>
   <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={dialog}>
   <header class="settings-bar" inert={view.close_question !== null}>
     <h1 id={titleId}>{t("ui-settings")}</h1>

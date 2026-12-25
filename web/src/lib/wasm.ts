@@ -1,5 +1,5 @@
-import init, { SearchWindowModel, SettingsWindowModel, hitLinkRoute as routeOfHitLink, transformPresets } from "./wasm/locate64_wasm.js";
-import type { FollowedHitLink, Model, SettingsModel, TransformPresetChoice } from "./types";
+import init, { SearchWindowModel, SettingsWindowModel, hitLinkRoute as routeOfHitLink, isFieldCommit as fieldCommitOfJson, transformPresets } from "./wasm/locate64_wasm.js";
+import type { FollowedHitLink, Model, ModelEvent, SettingsModel, TransformPresetChoice } from "./types";
 
 /** Loads the model's module (the .wasm is fetched next to it, hashed by the build) and builds the model. */
 export async function createModel(sources: unknown, platform: unknown): Promise<Model> {
@@ -23,4 +23,9 @@ export async function createSettingsModel(platform: unknown): Promise<SettingsMo
 export async function hitLinkRoute(query: string, access: "signed_out" | "guest" | "user", databases: string[]): Promise<FollowedHitLink> {
   await init();
   return JSON.parse(routeOfHitLink(query, access, JSON.stringify(databases))) as FollowedHitLink;
+}
+
+/** Whether a field sends this event by itself when the keyboard leaves it (decided by the core; the module is loaded once there is a model). */
+export function isFieldCommit(event: ModelEvent): boolean {
+  return fieldCommitOfJson(JSON.stringify(event));
 }

@@ -639,39 +639,6 @@ async fn an_error_list_is_refused_to_users_and_missing_without_one() {
     assert_eq!(get(&up, &h.admin).await, answer(404, "not_found"));
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn the_client_gets_the_error_list_none_or_the_refusal() {
-    let h = harness(Setup::one()).await;
-    let client = locate64_client::Client::new(&h.base, locate64_client::Trust::System).unwrap();
-    let get = async |database: &str, token: &str| {
-        client
-            .error_list(database, Some(token))
-            .await
-            .map_err(|e| e.to_string())
-    };
-
-    assert_eq!(get("main", &h.admin).await, Ok(None));
-    update_with_unreadable(&h, "locked").await;
-    let list = get("main", &h.admin).await.unwrap().unwrap();
-    assert_eq!(
-        list.index_version,
-        h.listed(&h.admin, "main").await["index_version"]
-    );
-    assert!(list.errors[0].path.ends_with("locked"));
-
-    let refused = |status: &str| Err(format!("the Server answered {status}"));
-    assert_eq!(get("main", &h.kid).await, refused("403 (forbidden)"));
-    assert_eq!(get("ghost", &h.admin).await, refused("404 (not_found)"));
-    assert_eq!(
-        get("main", "not-a-token").await,
-        refused("401 (unauthenticated)")
-    );
-
-    std::fs::write(h.state.path().join("main.errors.zst"), b"damaged").unwrap();
-    assert_eq!(get("main", &h.admin).await, Ok(None));
-}
-
 /// The history's `error_list` marks, newest record first.
 async fn error_list_marks(h: &Harness) -> Vec<Value> {
     let history = h.history("main").await;
@@ -736,6 +703,10 @@ async fn a_damaged_error_list_marks_no_record_and_is_a_warning() {
     std::fs::write(h.state.path().join("main.errors.zst"), b"damaged").unwrap();
     assert_eq!(error_list_marks(&h).await, [Value::Null]);
     assert!(warned(&h), "{:?}", h.log.lines());
+    // and it is not served
+    let path = "/api/v1/admin/databases/main/errors";
+    let (status, body) = h.send(Method::GET, path, &h.admin, None).await;
+    assert_eq!((status, &body["code"]), (404, &json!("no_error_list")));
 }
 
 const MINUTE: Duration = Duration::from_secs(60);

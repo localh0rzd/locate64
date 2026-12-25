@@ -725,3 +725,115 @@ mod random {
         (1..=400).for_each(run);
     }
 }
+
+#[test]
+fn a_row_knows_the_row_it_is_in() {
+    let mut m = model(&[
+        ("/r/aa/1", "denied"),
+        ("/r/aa/2", "denied"),
+        ("/r/aa/3", "denied"),
+        ("/r/aa/4", "denied"),
+        ("/r/b", "denied"),
+        ("/q", "io error"),
+    ]);
+    toggle(&mut m, "denied");
+    toggle(&mut m, "/r");
+    toggle(&mut m, "aa");
+    assert_eq!(
+        shown(&m),
+        [
+            "- denied 5",
+            "  - /r 5",
+            "    - aa 4",
+            "      . 1 1",
+            "      . 2 1",
+            "      . 3 1",
+            "      . 4 1",
+            "    . b 1",
+            "+ io error 1",
+        ]
+    );
+    let parents: Vec<_> = (0..m.row_count() + 1).map(|at| m.parent_row(at)).collect();
+    let expected = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(2),
+        Some(2),
+        Some(2),
+        Some(1),
+        None,
+        None,
+    ];
+    assert_eq!(parents, expected);
+}
+
+/// The pieces of the last row's label, once the only group is open.
+fn pieces(path: &str) -> (String, String) {
+    let m = denied(&[path]);
+    let row = all(&m).pop().unwrap();
+    assert_eq!(format!("{}{}", row.head, row.tail), row.label);
+    (row.head, row.tail)
+}
+
+fn split(head: &str, tail: &str) -> (String, String) {
+    (head.into(), tail.into())
+}
+
+#[test]
+fn a_label_is_cut_before_its_last_name_or_inside_a_long_one() {
+    assert_eq!(pieces("photos/raw"), split("photos", "/raw"));
+    assert_eq!(pieces("d000"), split("", "d000"));
+    assert_eq!(pieces("/r"), split("", "/r"));
+    let x = |n| "x".repeat(n);
+    assert_eq!(
+        pieces(&format!("a/{}", x(30))),
+        split(&format!("a/{}", x(10)), &x(20))
+    );
+    // characters are counted, not bytes
+    let name = "\u{e4}".repeat(30);
+    assert_eq!(pieces(&name), split(&name[..20], &name[20..]));
+}
+
+#[test]
+fn a_backslash_cuts_a_label_of_a_windows_path_only() {
+    assert_eq!(pieces(r"C:\Users\x\a b"), split(r"C:\Users\x", r"\a b"));
+    assert_eq!(pieces(r"/srv/odd\name"), split("/srv", r"/odd\name"));
+    // below a folder row, the label alone does not say what kind of path it is
+    let paths = [r"C:\r\one\two", r"C:\r\b", r"C:\r\c", r"C:\r\d"];
+    let mut m = denied(&paths);
+    toggle(&mut m, r"C:\r");
+    let row = all(&m).into_iter().find(|r| r.path == paths[0]).unwrap();
+    assert_eq!((row.head.as_str(), row.tail.as_str()), ("one", r"\two"));
+}
+
+#[test]
+fn a_label_with_right_to_left_characters_is_not_cut() {
+    for label in [
+        format!("docs/\u{5de}\u{5e1}\u{5de}\u{5da}-{}", "x".repeat(30)),
+        "\u{645}\u{644}\u{641}/a".to_string(),
+    ] {
+        assert_eq!(pieces(&label), split(&label, ""));
+    }
+}
+
+#[test]
+fn a_line_break_is_written_out_in_every_text_of_a_row() {
+    let m = model(&[("/a\nb/c\r", "no\nway")]);
+    let rows = all(&m);
+    assert_eq!(rows[0].label, r"no\nway");
+    assert_eq!(rows[0].head, r"no\nway");
+    let row = &rows[1];
+    assert_eq!(
+        (row.label.as_str(), row.path.as_str(), row.message.as_str()),
+        (r"/a\nb/c\r", r"/a\nb/c\r", r"no\nway")
+    );
+    // the written-out break is no separator of a Windows path
+    let m = denied(&["C:\\dir\\a\nb"]);
+    let row = all(&m).pop().unwrap();
+    assert_eq!(
+        (row.head.as_str(), row.tail.as_str()),
+        (r"C:\dir", r"\a\nb")
+    );
+}

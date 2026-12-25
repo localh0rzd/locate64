@@ -17,10 +17,10 @@
     return saving("web-links", url, scopeId(scope)) && !list.rows.some((row) => saving("web-link", url, scopeId(scope), row.id));
   }
 
-  /** A row's field was typed into (nothing is stored), or is done and its list is to be stored. */
   /** Enter, unless the input method is taking it to finish its composition. */
   const entered = (e: KeyboardEvent) => e.key === "Enter" && !e.isComposing && e.keyCode !== 229;
 
+  /** A row's field was typed into (nothing is stored), or is done and its list is to be stored. */
   function row(event: "WebLinkTyped" | "WebLinkEdited", server: string, scope: WebLinkScope, link: WebLinkRowView, change: Partial<WebLinkText>) {
     const { id, prefix, url } = { ...link, ...change };
     send({ [event]: { server, scope, id, prefix, url } } as ModelEvent);

@@ -1,6 +1,7 @@
-//! The search-window, settings and Error list models for the browser.
+//! The browser's side of the core: the search-window, settings and Error list
+//! models, and the sync of Local search.
 //!
-//! All behaviour lives in `locate64_core::search_window`. This crate only
+//! All behaviour lives in `locate64_core`. This crate only
 //! turns JSON into the model's inputs and its outputs back into JSON, so the
 //! Svelte app and the native GUI drive the same model with the same events
 //! and read the same view state. Time and the searcher's zone enter as
@@ -181,6 +182,15 @@ impl SettingsModel {
     }
 }
 
+/// Whether a `SettingsWindowEvent` (JSON) is a commit a field makes by itself
+/// when the keyboard leaves it, which the host keeps from the model while the
+/// close question is up.
+pub fn is_field_commit(event_json: &str) -> Result<bool, String> {
+    let event: SettingsWindowEvent =
+        serde_json::from_str(event_json).map_err(|e| format!("event: {e}"))?;
+    Ok(event.is_field_commit())
+}
+
 /// The Error list model behind a JSON boundary: the same grouping, filter and
 /// rows as the native Error list window.
 pub struct ErrorList {
@@ -217,6 +227,11 @@ impl ErrorList {
     /// The rows `[start, end)`, as a JSON array of `ErrorRow`s.
     pub fn rows(&self, start: usize, end: usize) -> Result<String, String> {
         serde_json::to_string(&self.model.rows(start, end)).map_err(|e| format!("rows: {e}"))
+    }
+
+    /// The row that row `at` is in; `None` for a group, or past the end.
+    pub fn parent_row(&self, at: usize) -> Option<usize> {
+        self.model.parent_row(at)
     }
 
     /// The errors the filter keeps as `path: message` lines.
@@ -324,6 +339,11 @@ pub fn transform_presets() -> Result<String, String> {
     serde_json::to_string(&presets).map_err(|e| format!("presets: {e}"))
 }
 
+#[wasm_bindgen(js_name = isFieldCommit)]
+pub fn is_field_commit_js(event_json: &str) -> Result<bool, JsError> {
+    is_field_commit(event_json).map_err(|e| JsError::new(&e))
+}
+
 /// `transform_presets()` for JavaScript.
 #[wasm_bindgen(js_name = transformPresets)]
 pub fn transform_presets_js() -> Result<String, JsError> {
@@ -394,6 +414,11 @@ impl ErrorListModel {
     /// The rows `[start, end)` (JSON array).
     pub fn rows(&self, start: usize, end: usize) -> Result<String, JsError> {
         self.0.rows(start, end).map_err(|e| JsError::new(&e))
+    }
+
+    /// The row that row `at` is in; `undefined` for a group.
+    pub fn parent_row(&self, at: usize) -> Option<usize> {
+        self.0.parent_row(at)
     }
 
     /// The text of "Copy all".

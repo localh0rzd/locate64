@@ -8,8 +8,8 @@ use crate::{ErrorListKey, ErrorListWindow, ErrorRowData, SettingsWindow};
 use locate64_core::{ErrorList, ErrorListModel, ErrorRow, ErrorRowKind};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform};
 use locate64_gui::error_list_view::{
-    ErrorRows, Failed, ListKey, LoadProblem, RowsModel, copy_text, count_label, load_failed,
-    load_local, load_server, split_label, tooltip_text,
+    ErrorRows, Failed, ListKey, ListedDatabase, LoadProblem, RowsModel, copy_text, count_label,
+    load_failed, load_local, load_server, tooltip_text,
 };
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
@@ -36,8 +36,7 @@ pub struct Context {
 }
 
 struct Open {
-    /// The Server's URL (`None` for a local Database) and the Database.
-    key: (Option<String>, String),
+    key: ListedDatabase,
     context: Context,
     ui: ErrorListWindow,
     rows: Rc<RowsModel<ErrorRowData>>,
@@ -58,17 +57,14 @@ thread_local! {
 /// content lives as long as the program that put it there.
 static CLIPBOARD: OnceLock<NativePlatform> = OnceLock::new();
 
-type Key = (Option<String>, String);
-
 /// Runs `act` on the open window of `key`, if there is one.
-fn with<R>(key: &Key, act: impl FnOnce(&mut Open) -> R) -> Option<R> {
+fn with<R>(key: &ListedDatabase, act: impl FnOnce(&mut Open) -> R) -> Option<R> {
     OPEN.with(|o| o.borrow_mut().iter_mut().find(|w| w.key == *key).map(act))
 }
 
 /// Opens the Error list window of `database`, of the Server at `server` or
 /// local, over the Settings window; an open one is brought forward.
-pub fn open(context: &Context, server: Option<String>, database: String, over: &SettingsWindow) {
-    let key = (server, database);
+pub fn open(context: &Context, key: ListedDatabase, over: &SettingsWindow) {
     if let Some(ui) = with(&key, |w| w.ui.clone_strong()) {
         let _ = ui.show();
         locate64_gui::window_placement::raise(ui.window());
@@ -87,13 +83,16 @@ pub fn open(context: &Context, server: Option<String>, database: String, over: &
     load(&key);
 }
 
-fn create(context: &Context, key: &Key) -> Result<ErrorListWindow, slint::PlatformError> {
+fn create(
+    context: &Context,
+    key: &ListedDatabase,
+) -> Result<ErrorListWindow, slint::PlatformError> {
     let ui = ErrorListWindow::new()?;
     locate64_gui::app_icon::set_app_id();
     let rows = Rc::new(RowsModel::new(row_data));
     ui.set_rows(rows.clone().into());
-    ui.set_database(key.1.as_str().into());
-    ui.set_server(key.0.clone().unwrap_or_default().into());
+    ui.set_database(key.name.as_str().into());
+    ui.set_server(key.server.clone().unwrap_or_default().into());
     ui.set_dark(crate::appearance_app::is_dark());
     wire(&ui, key);
     ERROR_LIST_WINDOW.place(&ui, window_bounds!(ui), &context.config_dir);
@@ -111,7 +110,7 @@ fn create(context: &Context, key: &Key) -> Result<ErrorListWindow, slint::Platfo
     Ok(ui)
 }
 
-fn wire(ui: &ErrorListWindow, key: &Key) {
+fn wire(ui: &ErrorListWindow, key: &ListedDatabase) {
     let owned = key.clone();
     ui.on_dismiss(move || close(&owned));
     let owned = key.clone();
@@ -142,7 +141,7 @@ fn wire(ui: &ErrorListWindow, key: &Key) {
 
 /// Reads the list on a thread of its own and groups it there. A list of the
 /// version already shown is left alone, with what is open in it.
-fn load(key: &Key) {
+fn load(key: &ListedDatabase) {
     let load = LOADS.with(|l| {
         l.set(l.get() + 1);
         l.get()
@@ -177,8 +176,9 @@ fn load(key: &Key) {
     });
 }
 
-fn read(context: &Context, (server, database): &Key) -> Result<ErrorList, LoadProblem> {
-    match server {
+fn read(context: &Context, key: &ListedDatabase) -> Result<ErrorList, LoadProblem> {
+    let database = &key.name;
+    match &key.server {
         None => load_local(&context.data_dir, database),
         Some(url) => {
             let config = read_config_text(&context.config_path).map_err(LoadProblem::Unreadable)?;
@@ -193,7 +193,7 @@ fn read(context: &Context, (server, database): &Key) -> Result<ErrorList, LoadPr
     }
 }
 
-fn deliver(key: &Key, load: u64, loaded: Result<Option<(u64, ErrorRows)>, LoadProblem>) {
+fn deliver(key: &ListedDatabase, load: u64, loaded: Result<Option<(u64, ErrorRows)>, LoadProblem>) {
     with(key, |w| {
         if w.load != load {
             return;
@@ -242,7 +242,7 @@ fn render(w: &Open) {
     w.ui.set_row_count(i32::try_from(count).unwrap_or(i32::MAX));
 }
 
-fn filter_edited(key: &Key, text: String) {
+fn filter_edited(key: &ListedDatabase, text: String) {
     with(key, |w| {
         w.filter = Some(text);
         clear_note(w);
@@ -306,7 +306,7 @@ fn copy_all(w: &mut Open) {
         return;
     };
     let platform = CLIPBOARD.get_or_init(NativePlatform::default);
-    let local = w.key.0.is_none().then_some(w.key.1.as_str());
+    let local = w.key.server.is_none().then_some(w.key.name.as_str());
     let note = copy_text(&text, platform.max_copy_text(), local, |text| {
         platform.copy_paths(text)
     });
@@ -314,30 +314,21 @@ fn copy_all(w: &mut Open) {
     w.ui.set_note(note.into());
 }
 
-/// What a row draws. A newline in a path is written `\n`, as "Copy all"
-/// writes it, so that a row stays one line.
+/// What a row draws; the model's texts are each one line.
 fn row_data(row: &ErrorRow) -> ErrorRowData {
-    let line = |text: &str| text.replace('\n', "\\n").replace('\r', "\\r");
     let is_group = row.kind == ErrorRowKind::Group;
-    let label = line(&row.label);
-    // a message is elided at its end, a path in the middle
-    let (head, tail) = if is_group {
-        (label.clone(), String::new())
-    } else {
-        split_label(&label)
-    };
     ErrorRowData {
         depth: i32::try_from(row.depth).unwrap_or(i32::MAX),
         is_group,
         expandable: row.kind != ErrorRowKind::Path,
         open: row.open,
-        head: head.into(),
-        tail: tail.into(),
-        full: tooltip_text(&if is_group { label } else { line(&row.path) }).into(),
+        head: row.head.as_str().into(),
+        tail: row.tail.as_str().into(),
+        full: tooltip_text(if is_group { &row.label } else { &row.path }).into(),
         message: if is_group {
             Default::default()
         } else {
-            line(&row.message).into()
+            row.message.as_str().into()
         },
         count: match row.kind {
             ErrorRowKind::Path => Default::default(),
@@ -347,7 +338,7 @@ fn row_data(row: &ErrorRow) -> ErrorRowData {
 }
 
 /// Closes the window of `key` and frees its list.
-fn close(key: &Key) {
+fn close(key: &ListedDatabase) {
     with(key, |w| {
         ERROR_LIST_WINDOW.remember(w.ui.window(), &w.context.config_dir);
         let _ = w.ui.hide();

@@ -115,7 +115,8 @@ component ErrorRowView inherits Rectangle {
                 x: 0px;
                 width: max(0px, min(self.preferred-width, parent.width - tail.width));
                 height: parent.height;
-                visible: self.width >= 12px;
+                // a sliver of a squeezed head is left out; a head that is short is drawn whole
+                visible: self.width >= min(12px, self.preferred-width);
                 text: root.data.head;
                 vertical-alignment: center;
                 overflow: elide;

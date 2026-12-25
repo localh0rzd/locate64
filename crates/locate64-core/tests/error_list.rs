@@ -1,8 +1,8 @@
 //! The Error list of an Update: the file beside the Index.
 #![cfg(feature = "native")]
 use locate64_core::{
-    Config, ErrorListError, Index, PathError, RuleSet, UpdateError, UpdateOptions, UpdateReport,
-    error_list_path, index_files, load_error_list, read_error_list, update, update_with,
+    Config, ErrorList, ErrorListError, Index, PathError, RuleSet, UpdateError, UpdateOptions,
+    UpdateReport, error_list_path, index_files, read_error_list, update, update_with,
 };
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
@@ -33,6 +33,12 @@ impl Setup {
     }
 }
 
+/// The stored Error list, if there is a readable one.
+fn stored_list(s: &Setup) -> Option<ErrorList> {
+    let bytes = std::fs::read(error_list_path(s.data.path(), "test")).ok()?;
+    read_error_list(&bytes).ok()
+}
+
 /// A directory whose name is not UTF-8: an Update reports it as an error.
 /// False where the filesystem rejects such names.
 #[cfg(target_os = "linux")]
@@ -51,7 +57,7 @@ fn an_update_stores_its_errors_with_the_index_version() {
     }
     let report = s.update();
 
-    let list = load_error_list(s.data.path(), "test").unwrap();
+    let list = stored_list(&s).unwrap();
     assert_eq!(list.index_version, report.index_version());
     assert_eq!(list.errors.len(), 2);
     let root = s.tree.path().display();
@@ -129,7 +135,7 @@ fn an_update_without_errors_removes_the_list_and_temp_debris() {
 
     s.update();
     assert!(!error_list_path(s.data.path(), "test").exists());
-    assert_eq!(load_error_list(s.data.path(), "test"), None);
+    assert_eq!(stored_list(&s), None);
     assert!(!debris.exists());
 }
 
@@ -168,7 +174,7 @@ fn the_list_is_one_of_the_databases_files_and_no_part_of_an_export() {
     for file in index_files(s.data.path(), "test") {
         let _ = std::fs::remove_file(file);
     }
-    assert_eq!(load_error_list(s.data.path(), "test"), None);
+    assert_eq!(stored_list(&s), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -186,5 +192,5 @@ fn a_list_that_cannot_be_stored_is_reported_by_the_update() {
 
     let report = s.update();
     assert!(report.error_list_failure().is_some());
-    assert_eq!(load_error_list(s.data.path(), "test"), None);
+    assert_eq!(stored_list(&s), None);
 }

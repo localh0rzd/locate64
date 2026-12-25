@@ -11,6 +11,7 @@ mod model;
 pub use model::{ErrorListEvent, ErrorListModel, ErrorRow, ErrorRowKind};
 
 use crate::update_progress::parse_path_error_line;
+use std::borrow::Cow;
 use std::io::{BufRead as _, Read as _};
 
 /// One path that could not be scanned, with the reason.
@@ -27,17 +28,17 @@ pub struct PathError {
 /// a newline or carriage return in either is written `\n` or `\r`.
 impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use std::fmt::Write as _;
-        let mut one_line = |text: &str| {
-            text.chars().try_for_each(|c| match c {
-                '\n' => f.write_str("\\n"),
-                '\r' => f.write_str("\\r"),
-                c => f.write_char(c),
-            })
-        };
-        one_line(&self.path)?;
-        one_line(": ")?;
-        one_line(&self.message)
+        let (path, message) = (one_line(&self.path), one_line(&self.message));
+        write!(f, "{path}: {message}")
+    }
+}
+
+/// `text` as one line: a newline or carriage return is written `\n` or `\r`.
+fn one_line(text: &str) -> Cow<'_, str> {
+    if text.contains(['\n', '\r']) {
+        Cow::Owned(text.replace('\n', "\\n").replace('\r', "\\r"))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 

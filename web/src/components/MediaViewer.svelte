@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { trapTab } from "../lib/dialog";
   import { onMount, untrack } from "svelte";
   import { databasePath } from "../lib/base";
   import type { PreviewDescriptor } from "../lib/host";
@@ -91,7 +92,7 @@
   /** A key the Viewer handles itself: those of a video's own controls stay the video's. */
   function keydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing) return;
-    if (e.key === "Tab") return trap(e);
+    if (e.key === "Tab") return element ? trapTab(e, element) : undefined;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const onMedia = (e.target as Element | null)?.closest("video, input, select, textarea");
     let handled = true;
@@ -104,26 +105,6 @@
     if (handled) {
       e.preventDefault();
       e.stopPropagation();
-    }
-  }
-
-  // Tab stays inside the Viewer while it is open.
-  function trap(e: KeyboardEvent) {
-    if (!element) return;
-    const items = [...element.querySelectorAll<HTMLElement>("button, a[href], video[controls], [tabindex]:not([tabindex='-1'])")].filter((el) => !el.hasAttribute("disabled"));
-    if (items.length === 0) return e.preventDefault();
-    const first = items[0]!;
-    const last = items[items.length - 1]!;
-    const active = document.activeElement;
-    if (!element.contains(active)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    } else if (e.shiftKey && (active === first || active === element)) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
     }
   }
 

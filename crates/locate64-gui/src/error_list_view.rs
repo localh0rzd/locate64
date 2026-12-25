@@ -198,8 +198,13 @@ pub fn offer_error_lists(
     }
 }
 
-/// The Server (`None`: local) and name of a Database: whose list a link opens.
-pub type ListedDatabase = (Option<String>, String);
+/// A Database whose list a link opens and a window shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedDatabase {
+    /// The Server's URL; `None` for a local Database.
+    pub server: Option<String>,
+    pub name: String,
+}
 
 /// The Database of line `index` of the local list, if it is an Update's.
 pub fn error_list_of_row(
@@ -211,16 +216,20 @@ pub fn error_list_of_row(
         return None;
     };
     let database = view.databases.iter().find(|d| d.id == *id)?;
-    Some((None, database.applied_name.clone()?))
+    Some(ListedDatabase {
+        server: None,
+        name: database.applied_name.clone()?,
+    })
 }
 
 /// The same for a line of the Server administration: an Update's or an Update
 /// history's.
 pub fn error_list_of_admin_row(row: &AdminRef) -> Option<ListedDatabase> {
     match &row.row {
-        AdminRow::Update(name) | AdminRow::History(name) => {
-            Some((Some(row.server.clone()), name.clone()))
-        }
+        AdminRow::Update(name) | AdminRow::History(name) => Some(ListedDatabase {
+            server: Some(row.server.clone()),
+            name: name.clone(),
+        }),
         _ => None,
     }
 }
@@ -333,21 +342,6 @@ impl ErrorRows {
         self.model.copy_all()
     }
 
-    /// The row the row `at` is in.
-    fn parent(&self, at: usize) -> Option<usize> {
-        let depth = self.row(at)?.depth;
-        let mut end = at;
-        while end > 0 {
-            let start = end.saturating_sub(HELD);
-            let rows = self.model.rows(start, end);
-            if let Some(i) = rows.iter().rposition(|row| row.depth < depth) {
-                return Some(start + i);
-            }
-            end = start;
-        }
-        None
-    }
-
     /// Does what `key` asks with the keyboard on row `current`, `page` rows
     /// being in view.
     pub fn key(&mut self, current: Option<usize>, key: ListKey, page: usize) -> Keyed {
@@ -384,7 +378,7 @@ impl ErrorRows {
                     changed = self.toggle(at);
                     at
                 }
-                _ => self.parent(at).unwrap_or(at),
+                _ => self.model.parent_row(at).unwrap_or(at),
             },
         };
         Keyed {
@@ -454,28 +448,6 @@ impl<T: 'static> slint::Model for RowsModel<T> {
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
         &self.notify
     }
-}
-
-/// The characters a label keeps at its end, however narrow the window.
-const TAIL: usize = 24;
-/// Labels up to this many characters are one piece.
-const SHORT: usize = 32;
-
-/// A folder or path as two pieces, so that it can be elided in the middle:
-/// the first is cut when there is no room, the second is shown whole. The
-/// second is the last name with its separator, or the end of a long one.
-pub fn split_label(label: &str) -> (String, String) {
-    let chars = label.chars().count();
-    if chars <= SHORT {
-        return (label.into(), String::new());
-    }
-    let nth_last = |n: usize| label.char_indices().nth_back(n - 1).map_or(0, |(i, _)| i);
-    let windows = label.starts_with(r"\\") || label.get(1..3) == Some(":\\");
-    let separator = label.rfind(|c| c == '/' || (windows && c == '\\'));
-    let at = separator
-        .filter(|&i| i > 0 && i >= nth_last(TAIL))
-        .unwrap_or_else(|| nth_last(TAIL));
-    (label[..at].into(), label[at..].into())
 }
 
 /// The characters of a line of a row's tooltip.

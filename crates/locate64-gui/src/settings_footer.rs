@@ -32,33 +32,14 @@ pub fn footer(view: &ViewState) -> Footer {
     }
 }
 
-/// A commit a field makes because it lost the keyboard to the close question
-/// (the Settings window is not the active one while the dialog is): it must not
-/// reach the model, or Discard would find the text written already. What was
-/// typed stays pending.
-pub fn held_back(view: &ViewState, event: &Ev) -> bool {
-    view.close_question.is_some()
-        && matches!(
-            event,
-            Ev::FieldCommitted { .. }
-                | Ev::HistoryLimitCommitted
-                | Ev::ThumbnailNetworkLimitCommitted
-                | Ev::ThumbnailMountLimitSet { .. }
-                | Ev::ScheduleSetRequested { .. }
-                | Ev::AdminPublicUrlSet { .. }
-                | Ev::WebLinkEdited { .. }
-                | Ev::RemapRuleEdited { .. }
-        )
-}
-
 /// Keeps the inline forms (Server Database, Access rule), which the window
 /// holds, and the model in step: a form the model dropped closes, and every
 /// change of one is reported. Called after each event and each edit.
 pub fn sync_forms(model: &mut SettingsWindow, admin: &mut AdminUi, access: &mut AccessUi) {
     let view = model.view();
-    admin.settle_form(&view);
+    admin.settle_forms(&view);
     access.settle_forms(&view);
-    let mut reports: Vec<Ev> = admin.form_report().into_iter().collect();
+    let mut reports: Vec<Ev> = admin.form_reports().into_iter().collect();
     reports.extend(access.form_reports(&view));
     for event in reports {
         model.send(event);

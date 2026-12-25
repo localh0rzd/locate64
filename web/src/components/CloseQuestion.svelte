@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { trapTab } from "../lib/dialog";
   import { m, t } from "../lib/i18n.svelte";
   import type { Message } from "../lib/types";
 
@@ -26,13 +27,7 @@
       onanswer("KeepEditing");
     } else if (e.key === "Tab" && dialog) {
       e.stopPropagation();
-      const items = [...dialog.querySelectorAll<HTMLElement>("button")];
-      const at = items.indexOf(document.activeElement as HTMLElement);
-      const next = at + (e.shiftKey ? -1 : 1);
-      if (at < 0 || next < 0 || next >= items.length) {
-        e.preventDefault();
-        items[e.shiftKey ? items.length - 1 : 0]!.focus();
-      }
+      trapTab(e, dialog);
     }
   }
 </script>
