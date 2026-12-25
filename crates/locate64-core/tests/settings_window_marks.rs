@@ -826,5 +826,4 @@ fn a_change_found_while_signing_in_leaves_nothing_saving() {
         presented: Fingerprint::parse(&"02".repeat(32)).unwrap(),
     });
     assert_eq!(w.view().marks.len(), 0);
-    assert!(!w.view().admin.unwrap().servers[0].public_url.saving);
 }

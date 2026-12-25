@@ -150,8 +150,6 @@ pub struct WebLinkListView {
     pub new: WebLinkText,
     /// The removal awaiting the user's confirmation.
     pub removal: Option<WebLinkRemovalView>,
-    /// A store is in flight.
-    pub saving: bool,
     /// Why the last store failed (`settings-web-links-error-store`).
     pub error: Option<Message>,
 }
@@ -903,7 +901,6 @@ impl ListState {
             rows,
             new: self.new.clone(),
             removal,
-            saving: self.sending.is_some(),
             error: self.error.clone(),
         }
     }

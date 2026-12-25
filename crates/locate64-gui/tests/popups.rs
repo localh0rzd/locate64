@@ -2149,6 +2149,7 @@ mod settings_minimum {
         ui.set_form_errors(text.clone());
         ui.set_config_error(text.clone());
         ui.set_mounts(model(vec![MountLimitData {
+            mark: Default::default(),
             mount: text.clone(),
             limit: SharedString::from("100"),
         }]));
@@ -2172,6 +2173,69 @@ mod settings_minimum {
             "the page content is {} px wide in a page of {} px",
             ui.get_page_content_width(),
             ui.get_page_width()
+        );
+    }
+
+    /// The rows with a field and buttons beside it must give way, or their right-hand
+    /// buttons run under the scroll bar.
+    #[test]
+    fn a_roots_paths_fit_the_minimum_width() {
+        let ui = settings_window();
+        ui.set_show_databases(true);
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        for kind in [LineKind::ScanPath, LineKind::PublishedPath] {
+            ui.set_lines(model(vec![SettingsLine {
+                kind,
+                text: "/a".into(),
+                note: "(same as Scan path)".into(),
+                ..Default::default()
+            }]));
+            slint::platform::update_timers_and_animations();
+            draw_last();
+            assert!(
+                ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+                "{kind:?}: {} px in a page of {} px",
+                ui.get_page_content_width(),
+                ui.get_page_width()
+            );
+        }
+    }
+
+    #[test]
+    fn the_mount_row_fits_the_minimum_width() {
+        let ui = settings_window();
+        ui.set_show_databases(false);
+        ui.set_thumbnails_shown(true);
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        slint::platform::update_timers_and_animations();
+        draw_last();
+        assert!(
+            ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+            "{} px in a page of {} px",
+            ui.get_page_content_width(),
+            ui.get_page_width()
+        );
+    }
+
+    #[test]
+    fn a_wrapped_setting_name_keeps_room_for_its_mark() {
+        let ui = settings_window();
+        ui.set_show_databases(false);
+        ui.set_show_history(true);
+        ui.set_thumbnails_shown(true);
+        ui.set_show_appearance(true);
+        let height = |width| {
+            ui.window().set_size(PhysicalSize::new(width, 420));
+            slint::platform::update_timers_and_animations();
+            draw_last();
+            ui.get_page_content_height()
+        };
+        // at 640 the History limit's name takes a second line, and the description
+        // of "Clear History" below it does too: each makes its own row taller
+        let (wide, narrow) = (height(960), height(640));
+        assert!(
+            narrow - wide >= 2.0 * 14.0,
+            "{narrow} px at the minimum width, {wide} px wider"
         );
     }
 
@@ -2726,6 +2790,18 @@ mod settings_fields {
             slint::platform::update_timers_and_animations();
         }
 
+        /// What the window shows.
+        fn frame(&self) -> Vec<u16> {
+            use slint::platform::software_renderer::Rgb565Pixel;
+            let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+            let mut buf = vec![Rgb565Pixel(0); 960 * 680];
+            window.request_redraw();
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, 960);
+            });
+            buf.iter().map(|p| p.0).collect()
+        }
+
         fn key(&self, key: impl Into<SharedString>) {
             let t = key.into();
             let w = self.ui.window();
@@ -2838,6 +2914,224 @@ mod settings_fields {
             Some(at + 1),
             "the same field still has the focus, now one row down"
         );
+    }
+
+    fn counted(set: impl FnOnce(Box<dyn FnMut()>)) -> Rc<std::cell::Cell<u32>> {
+        let count = Rc::new(std::cell::Cell::new(0));
+        let sink = count.clone();
+        set(Box::new(move || sink.set(sink.get() + 1)));
+        count
+    }
+
+    fn close_requests(p: &Page) -> Rc<std::cell::Cell<u32>> {
+        counted(|f| {
+            let f = RefCell::new(f);
+            p.ui.on_close_requested(move || (f.borrow_mut())());
+        })
+    }
+
+    #[test]
+    fn esc_asks_to_close_a_window_just_opened_and_one_with_the_keyboard_in_a_field() {
+        let p = page(vec![line(LineKind::ScanPath, "/a")]);
+        let asked = close_requests(&p);
+        p.key(Key::Escape);
+        assert_eq!(asked.get(), 1, "nothing was clicked yet");
+        p.focus_a_field();
+        p.key(Key::Escape);
+        assert_eq!(asked.get(), 2, "from a field");
+    }
+
+    #[test]
+    fn esc_still_asks_after_the_window_takes_the_keyboard_back_from_a_row_that_is_gone() {
+        let p = page(vec![line(LineKind::ScanPath, "/a")]);
+        let asked = close_requests(&p);
+        p.focus_a_field();
+        p.lines.set_vec(Vec::new());
+        p.settle();
+        p.ui.invoke_take_keyboard();
+        p.key(Key::Escape);
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn the_footer_button_is_pressed_as_close_and_as_save() {
+        let p = page(Vec::new());
+        let pressed = counted(|f| {
+            let f = RefCell::new(f);
+            p.ui.on_footer_pressed(move || (f.borrow_mut())());
+        });
+        for (label, save) in [("Close", false), ("Save", true)] {
+            p.ui.set_footer_label(label.into());
+            p.ui.set_footer_save(save);
+            p.settle();
+            let before = pressed.get();
+            // the footer's button sits at the bottom right of the window
+            let at = LogicalPosition::new(960.0 - 40.0, 680.0 - 24.0);
+            let w = p.ui.window();
+            w.dispatch_event(WindowEvent::PointerMoved { position: at });
+            w.dispatch_event(WindowEvent::PointerPressed {
+                position: at,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            w.dispatch_event(WindowEvent::PointerReleased {
+                position: at,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            p.settle();
+            assert_eq!(pressed.get(), before + 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_refused_save_never_reads_saved() {
+        use ui::MarkData;
+        let row = |saving, saved| SettingsLine {
+            mark: MarkData { saving, saved },
+            ..line(LineKind::ScanPath, "/a")
+        };
+        let p = page(vec![row(false, false)]);
+        let plain = p.frame();
+        p.lines.set_row_data(0, row(true, false));
+        p.settle();
+        assert!(p.frame() != plain, "Saving… is drawn");
+        // refused: the model drops the mark
+        p.lines.set_row_data(0, row(false, false));
+        p.settle();
+        assert!(p.frame() == plain, "nothing is left to read");
+        // a save that did happen fades out
+        p.lines.set_row_data(0, row(false, true));
+        p.settle();
+        p.lines.set_row_data(0, row(false, false));
+        p.settle();
+        assert!(p.frame() != plain, "still fading");
+    }
+
+    #[test]
+    fn the_footer_button_keeps_the_keyboard_when_save_becomes_close() {
+        // how many Tabs it is to the button, which pressing it would give up
+        let at_save = || {
+            let p = page(Vec::new());
+            p.ui.set_footer_label("Save".into());
+            p.ui.set_footer_save(true);
+            p.settle();
+            let pressed = counted(|f| {
+                let f = RefCell::new(f);
+                p.ui.on_footer_pressed(move || (f.borrow_mut())());
+            });
+            (p, pressed)
+        };
+        let tabs = (1..40)
+            .find(|&n| {
+                let (p, pressed) = at_save();
+                (0..n).for_each(|_| p.key(Key::Tab));
+                p.key(Key::Return);
+                pressed.get() == 1
+            })
+            .expect("Tab reaches the footer's button");
+        let (p, pressed) = at_save();
+        let asked = close_requests(&p);
+        (0..tabs).for_each(|_| p.key(Key::Tab));
+        // the field left on the way is written
+        p.ui.set_footer_label("Close".into());
+        p.ui.set_footer_save(false);
+        p.settle();
+        p.key(Key::Return);
+        assert_eq!(pressed.get(), 1, "the button still has the keyboard");
+        let (p, _) = at_save();
+        let asked_after = close_requests(&p);
+        (0..tabs).for_each(|_| p.key(Key::Tab));
+        p.ui.set_footer_save(false);
+        p.settle();
+        p.key(Key::Escape);
+        assert_eq!((asked.get(), asked_after.get()), (0, 1), "Esc is heard");
+    }
+
+    #[test]
+    fn the_close_question_leaves_the_keyboard_in_the_field() {
+        // a field that loses the keyboard commits, and Discard would be too late
+        let p = page(vec![line(LineKind::ScanPath, "/a")]);
+        p.focus_a_field();
+        p.ui.set_close_asked(true);
+        p.ui.set_prompt_open(true);
+        p.settle();
+        assert!(p.commits.borrow().is_empty());
+        p.ui.set_prompt_open(false);
+        p.settle();
+        p.key("k");
+        assert!(!p.edits.borrow().is_empty(), "still in the field");
+    }
+
+    #[test]
+    fn a_click_on_the_page_leaves_the_keyboard_in_the_field() {
+        let p = page(vec![line(LineKind::ScanPath, "/a")]);
+        p.focus_a_field();
+        let at = LogicalPosition::new(100.0, 560.0);
+        let w = p.ui.window();
+        w.dispatch_event(WindowEvent::PointerMoved { position: at });
+        w.dispatch_event(WindowEvent::PointerPressed {
+            position: at,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: at,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        p.settle();
+        assert!(p.commits.borrow().is_empty());
+    }
+
+    #[test]
+    fn marks_and_their_fading_move_nothing() {
+        use ui::MarkData;
+        let rows = |mark: MarkData| {
+            [
+                LineKind::DatabaseName,
+                LineKind::ScanPath,
+                LineKind::PublishedPath,
+                LineKind::Exclude,
+                LineKind::Transform,
+                LineKind::DatabaseTools,
+                LineKind::RootGlobal,
+                LineKind::GlobalHeader,
+            ]
+            .map(|kind| SettingsLine {
+                mark: mark.clone(),
+                ..line(kind, "x")
+            })
+            .to_vec()
+        };
+        let none = MarkData {
+            saving: false,
+            saved: false,
+        };
+        let p = page(rows(none.clone()));
+        p.ui.set_show_schedule(true);
+        p.ui.set_schedule_controls(true);
+        p.ui.set_show_appearance(true);
+        p.ui.set_show_history(true);
+        p.settle();
+        let height = p.ui.get_page_content_height();
+        let width = p.ui.get_page_content_width();
+        for mark in [
+            MarkData {
+                saving: true,
+                saved: false,
+            },
+            MarkData {
+                saving: false,
+                saved: true,
+            },
+            none,
+        ] {
+            p.lines.set_vec(rows(mark.clone()));
+            p.ui.set_theme_mark(mark.clone());
+            p.ui.set_language_mark(mark.clone());
+            p.ui.set_history_mark(mark.clone());
+            p.ui.set_schedule_mark(mark.clone());
+            p.settle();
+            assert_eq!(p.ui.get_page_content_height(), height, "{mark:?}");
+            assert_eq!(p.ui.get_page_content_width(), width, "{mark:?}");
+        }
     }
 }
 

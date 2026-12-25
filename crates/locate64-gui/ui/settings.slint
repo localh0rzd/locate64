@@ -1,5 +1,5 @@
 import { Pal, Spacing, Type } from "pal.slint";
-import { ToggleButton, Panel, DialogButton } from "widgets.slint";
+import { ToggleButton, Panel, DialogButton, DialogAccentButton, AccentButton } from "widgets.slint";
 import { LineEdit, CheckBox, ComboBox, Button, Palette, Spinner } from "std-widgets.slint";
 import { ScrollView } from "scroll.slint";
 import { ShowAllLink } from "error_list.slint";
@@ -20,7 +20,14 @@ export enum UserKind { server, user, delete-confirm, reset, add-name, add-passwo
 // What a button of a Users line asks for.
 export enum UserAct { refresh, delete, open-reset, open-add, open-credentials }
 
+/// What a control draws beside itself after a change (see settings_marks.rs).
+export struct MarkData {
+    saving: bool,
+    saved: bool,
+}
+
 export struct UserLineData {
+    mark: MarkData,
     kind: UserKind,
     text: string,
     // the Admin badge
@@ -50,6 +57,7 @@ export enum SyncKind { server, database, error, loading }
 export enum SyncAct { keep, folded, automatic, refresh }
 
 export struct SyncLineData {
+    mark: MarkData,
     kind: SyncKind,
     text: string,
     size: string,
@@ -69,6 +77,7 @@ export enum WebLinkKind { server, loading, load-error, heading, row, add-form, s
 export enum WebLinkAct { retry }
 
 export struct WebLinkLineData {
+    mark: MarkData,
     kind: WebLinkKind,
     text: string,
     prefix: string,
@@ -91,6 +100,7 @@ export enum RemapKind { intro, draft, server, config-error, row, add-form, error
 export enum RemapAct { remove, move-up, move-down, import, toggle, confirm-import, cancel-import, draft-confirm, draft-cancel }
 
 export struct RemapLineData {
+    mark: MarkData,
     kind: RemapKind,
     text: string,
     from: string,
@@ -174,6 +184,7 @@ export struct UpdateFieldData {
 }
 
 export struct AdminLineData {
+    mark: MarkData,
     kind: AdminKind,
     text: string,
     error: string,
@@ -200,6 +211,7 @@ export struct AdminLineData {
 }
 
 export struct SettingsLine {
+    mark: MarkData,
     kind: LineKind,
     text: string,
     error: string,
@@ -319,6 +331,49 @@ component ConflictRow inherits VerticalLayout {
     }
 }
 
+/// "Saving…" and "✓ Saved" beside a control. Its room is there whether it shows or not, so that
+/// neither it nor its fading moves anything.
+component SaveMark inherits Rectangle {
+    in property <MarkData> mark;
+    min-width: 66px;
+    max-width: 66px;
+    // its room is kept also where the row is tight (a title that wraps)
+    min-height: Type.caption * 1.4;
+    preferred-height: Type.caption * 1.4;
+    // "Saving…" goes at once: a save the Server refused must leave nothing behind.
+    if root.mark.saving : Text {
+        width: parent.width;
+        height: parent.height;
+        text: "Saving\u{2026}";
+        font-size: Type.caption;
+        color: Pal.muted;
+        vertical-alignment: center;
+    }
+    // Only a save that happened reads "Saved", and only that fades.
+    Rectangle {
+        opacity: root.mark.saved ? 1 : 0;
+        animate opacity { duration: root.mark.saved || root.mark.saving ? 0ms : 400ms; }
+        Image {
+            source: @image-url("icons/check.svg");
+            colorize: Pal.ok;
+            x: 0px;
+            y: (parent.height - self.height) / 2;
+            width: 12px;
+            height: 12px;
+        }
+        Text {
+            x: 14px;
+            width: parent.width - self.x;
+            height: parent.height;
+            text: "Saved";
+            font-size: Type.caption;
+            color: Pal.ok;
+            vertical-alignment: center;
+            accessible-label: root.mark.saved ? self.text : "";
+        }
+    }
+}
+
 /// The width of the control column on the right of every settings row: one width for buttons,
 /// choosers and fields alike, so their edges line up down the page.
 global RowControl {
@@ -417,23 +472,37 @@ component SettingsRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
     in property <bool> fill: true;
+    // the setting has a mark: its room is under the name
+    in property <bool> marked;
+    in property <MarkData> mark;
     spacing: Spacing.m;
-    // As tall as a field or button, so a row with a check box keeps the same rhythm.
-    min-height: RowControl.height;
+    // As tall as a field or button, so a row with a check box keeps the same rhythm. And as tall
+    // as what stands under the name at the width it gets: a layout asks a text that wraps for
+    // the height of one line, which would leave the mark under the next row.
+    min-height: max(RowControl.height, name.preferred-height + (about.text == "" ? 0px : about.preferred-height) + (root.marked ? Type.caption * 1.4 : 0px));
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
         spacing: 0px;
-        Text { text: root.title; wrap: word-wrap; }
-        if root.description != "" : Text { text: root.description; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+        name := Text { text: root.title; wrap: word-wrap; }
+        about := Text { text: root.description; visible: self.text != ""; height: self.text != "" ? self.preferred-height : 0px; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+        // (in a layout of its own: the mark's fixed width would be the whole column's)
+        if root.marked : HorizontalLayout {
+            alignment: start;
+            SaveMark { mark: root.mark; }
+        }
     }
-    HorizontalLayout {
-        spacing: Spacing.s;
-        alignment: root.fill ? stretch : end;
+    // a tall name does not make its field or button tall
+    VerticalLayout {
+        alignment: center;
         horizontal-stretch: 0;
         min-width: root.fill ? RowControl.width : 0px;
         max-width: root.fill ? RowControl.width : 100000px;
-        @children
+        HorizontalLayout {
+            spacing: Spacing.s;
+            alignment: root.fill ? stretch : end;
+            @children
+        }
     }
 }
 
@@ -669,8 +738,16 @@ component UpdateControls inherits VerticalLayout {
 component GlobalHeaderView inherits VerticalLayout {
     in property <string> note;
     in property <string> reason;
+    in property <MarkData> mark;
     spacing: Spacing.xs;
-    SubHeader { text: "Global exclusions"; }
+    HorizontalLayout {
+        spacing: Spacing.s;
+        SubHeader { text: "Global exclusions"; }
+        VerticalLayout {
+            alignment: end;
+            SaveMark { mark: root.mark; }
+        }
+    }
     Text { text: root.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
     if root.reason != "" : Text { text: root.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
 }
@@ -712,7 +789,7 @@ component GlobalToolsView inherits VerticalLayout {
             text-changed(t) => { root.edited(t); }
             accepted => { root.add(self.text); }
         }
-        RowButton { text: "Add"; enabled: root.editable; clicked => { root.add(root.value); } }
+        AccentButton { text: "Add"; min-width: RowControl.button; enabled: root.editable; clicked => { root.add(root.value); } }
         MoreSlot {
             MoreButton {
                 width: parent.width;
@@ -741,6 +818,7 @@ component PublicUrlView inherits VerticalLayout {
     in property <string> error;
     in property <bool> editable: true;
     in property <bool> saving;
+    in property <MarkData> mark;
     callback edited(string);
     // Return, or the focus left the field.
     callback accepted(string);
@@ -762,20 +840,26 @@ component PublicUrlView inherits VerticalLayout {
     // not the row's description: a row does not grow for a text that wraps
     Text { text: root.hint; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
     // One line that is there before there is anything to say: what a commit answers moves nothing.
-    status := Text {
-        text: root.error != "" ? root.error : root.reason;
-        font-size: Type.caption;
-        color: root.error != "" ? Pal.error : root.saving ? Pal.muted : Pal.warn;
-        overflow: elide;
-        wrap: no-wrap;
-        min-width: 0px;
-        min-height: Type.caption * 1.4;
-        max-height: Type.caption * 1.4;
-        if status.text != "" : Tooltip { text: @markdown("\{status.text}"); }
+    HorizontalLayout {
+        spacing: Spacing.s;
+        status := Text {
+            text: root.error != "" ? root.error : root.reason;
+            font-size: Type.caption;
+            color: root.error != "" ? Pal.error : root.saving ? Pal.muted : Pal.warn;
+            overflow: elide;
+            wrap: no-wrap;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            min-height: Type.caption * 1.4;
+            max-height: Type.caption * 1.4;
+            if status.text != "" : Tooltip { text: @markdown("\{status.text}"); }
+        }
+        SaveMark { mark: root.mark; }
     }
 }
 
 export struct MountLimitData {
+    mark: MarkData,
     mount: string,
     limit: string,
 }
@@ -846,8 +930,8 @@ export component SignInLinkDialog inherits Window {
                 vertical-stretch: 0;
                 spacing: Spacing.s;
                 alignment: start;
-                Button { text: "Copy"; clicked => { root.copy(); } }
-                close-button := Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
+                AccentButton { text: "Copy"; clicked => { root.copy(); } }
+                close-button := Button { text: "Close"; clicked => { root.dismiss(); } }
             }
             // Its own line, always laid out, so Copy and Close never move when it appears.
             copy-line := Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; overflow: elide; min-width: 0px; }
@@ -977,7 +1061,7 @@ export component SessionsDialog inherits Window {
                 Button { text: "Refresh"; enabled: !root.busy; clicked => { root.press(-1, CredAct.open); } }
                 if root.can-link : Button { text: "Sign-in link"; clicked => { root.press(-1, CredAct.sign-in-link); } }
                 Rectangle { horizontal-stretch: 1; }
-                close-button := Button { text: "Close"; primary: true; clicked => { root.press(-1, CredAct.close); } }
+                close-button := Button { text: "Close"; clicked => { root.press(-1, CredAct.close); } }
             }
         }
     }
@@ -999,6 +1083,10 @@ export struct PromptData {
     title-text: string,
     text: string,
     detail: string,
+    // under the question, one line each (what is pending)
+    items: string,
+    // the action destroys something: red
+    destructive: bool,
     error: string,
     action-text: string,
     // empty: no second way to act (the PromptDialog; the ChoicePromptDialog has one)
@@ -1038,6 +1126,7 @@ component PromptBody inherits FocusScope {
         alignment: start;
         Text { text: root.data.text; wrap: word-wrap; }
         if root.data.detail != "" : Text { text: root.data.detail; font-weight: Type.strong-weight; wrap: char-wrap; }
+        if root.data.items != "" : Text { text: root.data.items; wrap: word-wrap; }
         if root.data.field1-label != "" : HorizontalLayout {
             spacing: Spacing.m;
             Text { text: root.data.field1-label; vertical-alignment: center; min-width: 80px; }
@@ -1106,7 +1195,7 @@ export component PromptDialog inherits Dialog {
         cancel => { root.cancel(); }
         field-edited(i, t) => { root.field-edited(i, t); }
     }
-    accept-button := DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
+    accept-button := DialogAccentButton { text: root.data.action-text; danger: root.data.destructive; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
     cancel-button := DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
 }
 
@@ -1151,7 +1240,7 @@ export component ChoicePromptDialog inherits Dialog {
         cancel => { root.cancel(); }
         field-edited(i, t) => { root.field-edited(i, t); }
     }
-    accept-button := DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
+    accept-button := DialogAccentButton { text: root.data.action-text; danger: root.data.destructive; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
     DialogButton { text: root.data.alt-text; dialog-button-role: action; clicked => { root.alternated(); } escaped => { root.cancel(); } }
     cancel-button := DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
 }
@@ -1296,9 +1385,8 @@ export component AddServerDialog inherits Window {
                 }
                 HorizontalLayout {
                     alignment: end;
-                    Button {
+                    AccentButton {
                         text: root.sign-in-label;
-                        primary: true;
                         enabled: root.can-sign-in;
                         clicked => {
                             root.sign-in(root.user-text, root.password-text);
@@ -1309,13 +1397,16 @@ export component AddServerDialog inherits Window {
             }
             if root.step == 2 && root.sso-offered : HorizontalLayout {
                 spacing: Spacing.s;
-                Button { text: "Sign in with SSO"; enabled: root.can-sign-in; clicked => { root.sso-start(); } }
+                // the main way forward where there is no password
+                if !root.password-offered : AccentButton { text: "Sign in with SSO"; enabled: root.can-sign-in; clicked => { root.sso-start(); } }
+                if root.password-offered : Button { text: "Sign in with SSO"; enabled: root.can-sign-in; clicked => { root.sso-start(); } }
                 if root.sso-waiting : Text { text: root.waiting-text; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; horizontal-stretch: 1; wrap: word-wrap; }
                 if root.sso-waiting : Button { text: "Cancel sign-in"; clicked => { root.sso-cancel(); } }
             }
             if root.step == 2 && root.guest-offered : HorizontalLayout {
                 alignment: start;
-                Button { text: "Continue as guest"; enabled: root.can-sign-in; clicked => { root.continue-as-guest(); } }
+                if !root.password-offered && !root.sso-offered : AccentButton { text: "Continue as guest"; enabled: root.can-sign-in; clicked => { root.continue-as-guest(); } }
+                if root.password-offered || root.sso-offered : Button { text: "Continue as guest"; enabled: root.can-sign-in; clicked => { root.continue-as-guest(); } }
             }
             if root.step == 2 && !root.password-offered && !root.sso-offered && !root.guest-offered : Text {
                 text: "This Server offers no way to sign in.";
@@ -1331,7 +1422,7 @@ export component AddServerDialog inherits Window {
                 if root.step != 0 : Button { text: "Back"; enabled: !root.signing-in; clicked => { root.password-text = ""; root.back(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
-                if root.step == 0 : Button { text: "Connect"; primary: true; clicked => { root.connect(root.url-text); } }
+                if root.step == 0 : AccentButton { text: "Connect"; clicked => { root.connect(root.url-text); } }
             }
         }
     }
@@ -1669,8 +1760,8 @@ export component FolderWizardDialog inherits Window {
                     alignment: end;
                     Button { text: "Cancel"; clicked => { root.cancel(); } }
                     Button { text: "Back"; enabled: root.can-back && !root.finishing; clicked => { root.back(); } }
-                    if root.step < 3 : Button { text: "Next"; primary: true; enabled: root.can-next; clicked => { root.next(); } }
-                    if root.step == 3 : Button { text: root.finishing ? "Saving\u{2026}" : "Finish"; primary: true; enabled: root.can-finish && !root.finishing; clicked => { root.finish(); } }
+                    if root.step < 3 : AccentButton { text: "Next"; enabled: root.can-next; clicked => { root.next(); } }
+                    if root.step == 3 : AccentButton { text: root.finishing ? "Saving\u{2026}" : "Finish"; enabled: root.can-finish && !root.finishing; clicked => { root.finish(); } }
                 }
             }
         }
@@ -1678,6 +1769,22 @@ export component FolderWizardDialog inherits Window {
 }
 
 export component SettingsWindow inherits Window {
+    in property <string> footer-label;
+    in property <bool> footer-save;
+    in property <bool> close-asked;
+    in property <MarkData> theme-mark;
+    in property <MarkData> language-mark;
+    in property <MarkData> history-mark;
+    in property <MarkData> schedule-mark;
+    in property <MarkData> slow-link-mark;
+    in property <MarkData> network-mark;
+    // "Saving, then closing…"
+    in property <string> footer-status;
+    callback close-requested();
+    callback footer-pressed();
+    // The window's scope takes the keyboard: Esc is heard only while something has it, and the
+    // control that had it may be gone.
+    public function take-keyboard() { keys.focus(); }
     icon: @image-url("../../../packaging/linux/locate64.svg");
     default-font-size: Type.body;
     title: "locate64 Settings";
@@ -1846,9 +1953,25 @@ export component SettingsWindow inherits Window {
     callback sign-out(string);
     callback remove-server(string);
 
+    // Esc from wherever the keyboard is closes the window, or asks about what is pending.
+    keys := FocusScope {
+    // by a call only: a click on the page leaves the keyboard where it is
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    init => { self.focus(); }
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.close-requested();
+            return accept;
+        }
+        reject
+    }
+    VerticalLayout {
     HorizontalLayout {
+    vertical-stretch: 1;
     // height floor: a horizontal layout takes the tallest minimum of its children
-    Rectangle { width: 0px; min-height: 420px; }
+    // with the footer under it, 420px
+    Rectangle { width: 0px; min-height: 420px - footer-row.min-height - 1px; }
     VerticalLayout {
         // width floor: a vertical layout takes the widest minimum of its children
         Rectangle { height: 0px; min-width: 640px; }
@@ -1869,7 +1992,11 @@ export component SettingsWindow inherits Window {
                 text: c.label;
                 on: c.selected;
                 description: c.note;
-                clicked => { root.category-chosen(i); }
+                clicked => {
+                    // by the pointer: a field of the page left behind may have the keyboard
+                    if !self.has-focus { keys.focus(); }
+                    root.category-chosen(i);
+                }
             }
             if c.note != "" : HorizontalLayout {
                 padding-left: Spacing.xs;
@@ -1951,6 +2078,9 @@ export component SettingsWindow inherits Window {
                                 Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
                                 SyncedEdit {
                                     value: line.text;
+                                    // gives way, so that the buttons stay clear of the scroll bar
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
                                     edited(t) => { root.line-edited(i, t); }
                                     committed => { root.line-committed(i); }
                                 }
@@ -1978,6 +2108,8 @@ export component SettingsWindow inherits Window {
                                     Text { text: "Published path"; vertical-alignment: center; min-width: 80px; }
                                     SyncedEdit {
                                         value: line.text;
+                                        min-width: 0px;
+                                        horizontal-stretch: 1;
                                         edited(t) => { root.line-edited(i, t); }
                                         committed => { root.line-committed(i); }
                                     }
@@ -1991,10 +2123,10 @@ export component SettingsWindow inherits Window {
                                 }
                                 Text { text: line.note; font-size: Type.caption; wrap: word-wrap; }
                             }
-                            if line.kind == LineKind.global-header : GlobalHeaderView { note: line.note; }
+                            if line.kind == LineKind.global-header : GlobalHeaderView { note: line.note; mark: line.mark; }
                             if line.kind == LineKind.global-pattern : GlobalPatternView {
                                 text: line.text;
-                                remove => { root.remove-global(i); }
+                                remove => { keys.focus(); root.remove-global(i); }
                             }
                             if line.kind == LineKind.global-tools : GlobalToolsView {
                                 value: line.text;
@@ -2005,10 +2137,15 @@ export component SettingsWindow inherits Window {
                                 preset => { root.add-global-preset(i); }
                                 update-all => { root.update-all(i); }
                             }
-                            if line.kind == LineKind.root-global : SyncedCheck {
-                                text: "Use global exclusions";
-                                value: line.global-exclude;
-                                toggled => { root.root-global(i, self.checked); }
+                            if line.kind == LineKind.root-global : HorizontalLayout {
+                                spacing: Spacing.s;
+                                alignment: start;
+                                SyncedCheck {
+                                    text: "Use global exclusions";
+                                    value: line.global-exclude;
+                                    toggled => { root.root-global(i, self.checked); }
+                                }
+                                SaveMark { mark: line.mark; }
                             }
                             if line.kind == LineKind.exclude : HorizontalLayout {
                                 spacing: Spacing.m;
@@ -2018,7 +2155,7 @@ export component SettingsWindow inherits Window {
                                     edited(t) => { root.line-edited(i, t); }
                                     committed => { root.line-committed(i); }
                                 }
-                                RowButton { text: "Remove"; clicked => { root.remove-exclude(i); } }
+                                RowButton { text: "Remove"; clicked => { keys.focus(); root.remove-exclude(i); } }
                             }
                             if line.kind == LineKind.root-tools : VerticalLayout {
                                 spacing: Spacing.xs;
@@ -2067,6 +2204,7 @@ export component SettingsWindow inherits Window {
                                         edited(t) => { root.line-edited(i, t); }
                                         committed => { root.line-committed(i); }
                                     }
+                                    SaveMark { mark: line.mark; }
                                 }
                                 // the note appears when the custom ID is left: its room is there before
                                 // one line whatever the width, so that it never moves the rows below; the full text is the tooltip
@@ -2083,10 +2221,15 @@ export component SettingsWindow inherits Window {
                             }
                             if line.kind == LineKind.database-tools : VerticalLayout {
                                 spacing: Spacing.xs;
-                                SyncedCheck {
-                                    text: "Stay on one filesystem";
-                                    value: line.one-filesystem;
-                                    toggled => { root.one-filesystem(i, self.checked); }
+                                HorizontalLayout {
+                                    spacing: Spacing.s;
+                                    alignment: start;
+                                    SyncedCheck {
+                                        text: "Stay on one filesystem";
+                                        value: line.one-filesystem;
+                                        toggled => { root.one-filesystem(i, self.checked); }
+                                    }
+                                    SaveMark { mark: line.mark; }
                                 }
                                 if line.note != "" : Text { text: line.note; font-size: Type.caption; wrap: word-wrap; }
                                 HorizontalLayout {
@@ -2127,16 +2270,23 @@ export component SettingsWindow inherits Window {
                             }
                             // A text field's error row is there (empty) before there is an error: leaving the field
                             // commits it and shows the error, which must not move the control being pressed.
-                            if (line.error != "" && line.kind != LineKind.global-tools) || line.kind == LineKind.database-name || line.kind == LineKind.scan-path || line.kind == LineKind.published-path || line.kind == LineKind.exclude || (line.kind == LineKind.transform && line.custom-id-shown) : Text {
-                                text: line.error;
-                                color: Pal.error;
-                                // one line whatever the width, so that an error never moves the rows below;
-                                // the full text is the tooltip
-                                overflow: elide;
-                                wrap: no-wrap;
-                                min-height: Type.body * 1.4;
-                                max-height: Type.body * 1.4;
-                                if line.error != "" : Tooltip { text: @markdown("\{line.error}"); }
+                            if (line.error != "" && line.kind != LineKind.global-tools) || line.kind == LineKind.database-name || line.kind == LineKind.scan-path || line.kind == LineKind.published-path || line.kind == LineKind.exclude || (line.kind == LineKind.transform && line.custom-id-shown) : HorizontalLayout {
+                                spacing: Spacing.s;
+                                Text {
+                                    text: line.error;
+                                    color: Pal.error;
+                                    // one line whatever the width, so that an error never moves the rows below;
+                                    // the full text is the tooltip
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    min-height: Type.body * 1.4;
+                                    max-height: Type.body * 1.4;
+                                    if line.error != "" : Tooltip { text: @markdown("\{line.error}"); }
+                                }
+                                // a Transform's mark is beside its chooser
+                                if line.kind != LineKind.transform : SaveMark { mark: line.mark; }
                             }
                             if line.conflicted : ConflictRow {
                                 message: line.conflict != "" ? "Changed in the file to: " + line.conflict : "Changed in the file: it has no value now.";
@@ -2197,15 +2347,20 @@ export component SettingsWindow inherits Window {
                         }
                     }
                     // there before there is an error, as under the Database fields
-                    Text {
-                        text: root.schedule-error;
-                        color: Pal.error;
-                        overflow: elide;
-                        wrap: no-wrap;
-                        min-width: 0px;
-                        min-height: Type.body * 1.4;
-                        max-height: Type.body * 1.4;
-                        if root.schedule-error != "" : Tooltip { text: @markdown("\{root.schedule-error}"); }
+                    HorizontalLayout {
+                        spacing: Spacing.s;
+                        Text {
+                            text: root.schedule-error;
+                            color: Pal.error;
+                            overflow: elide;
+                            wrap: no-wrap;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            min-height: Type.body * 1.4;
+                            max-height: Type.body * 1.4;
+                            if root.schedule-error != "" : Tooltip { text: @markdown("\{root.schedule-error}"); }
+                        }
+                        SaveMark { mark: root.schedule-mark; }
                     }
                     // Below the controls, not a row's description: a row does not grow for several
                     // lines, and a status that grows after a commit then moves no control.
@@ -2289,6 +2444,7 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                             Text { text: line.size; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
+                            SaveMark { mark: line.mark; }
                         }
                         // the three check boxes on a line of their own, so a row fits 640 px
                         HorizontalLayout {
@@ -2348,11 +2504,12 @@ export component SettingsWindow inherits Window {
                                 typed(p, u) => { root.web-link-typed(line.row-id, p, u); }
                                 committed(p, u) => { root.web-link-committed(line.row-id, p, u); }
                             }
+                            if line.editable : SaveMark { mark: line.mark; }
                             if line.editable : FocusButton {
                                 min-width: RowControl.button;
                                 text: "Remove";
                                 focus-key: "weblinks:" + i;
-                                clicked => { root.web-link-remove(line.row-id); }
+                                clicked => { keys.focus(); root.web-link-remove(line.row-id); }
                             }
                             if !line.editable : Text { text: line.prefix; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if !line.editable : Text { text: line.url; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; color: Pal.muted; }
@@ -2371,7 +2528,7 @@ export component SettingsWindow inherits Window {
                             placeholder-url: "New URL https://\u{2026}";
                             typed(p, u) => { root.web-link-new-typed(i, p, u); }
                         }
-                        RowButton {
+                        AccentButton {
                             text: "Add";
                             clicked => { root.web-link-added(i, add.prefix-text, add.url-text); }
                         }
@@ -2416,8 +2573,8 @@ export component SettingsWindow inherits Window {
                                 take-focus: true;
                                 edited(t) => { root.remap-draft-target-edited(i, t); }
                             }
-                            RowButton { text: root.remap-labels.add; clicked => { root.remap-press(i, RemapAct.draft-confirm); } }
-                            RowButton { text: root.remap-labels.cancel; clicked => { root.remap-press(i, RemapAct.draft-cancel); } }
+                            AccentButton { text: root.remap-labels.add; clicked => { keys.focus(); root.remap-press(i, RemapAct.draft-confirm); } }
+                            RowButton { text: root.remap-labels.cancel; clicked => { keys.focus(); root.remap-press(i, RemapAct.draft-cancel); } }
                         }
                         if line.note != "" : Text { text: line.note; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
                     }
@@ -2457,15 +2614,21 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         // The refused edit's reason, or the target's warning: always one line, so nothing below moves when it comes.
-                        note-line := Text {
-                            text: line.note != "" ? line.note : line.warning;
-                            font-size: Type.caption;
-                            color: line.note != "" ? Pal.error : Pal.muted;
-                            overflow: elide;
-                            wrap: no-wrap;
-                            min-height: Type.caption * 1.4;
-                            max-height: Type.caption * 1.4;
-                            if note-line.text != "" : Tooltip { text: @markdown("\{note-line.text}"); }
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            note-line := Text {
+                                text: line.note != "" ? line.note : line.warning;
+                                font-size: Type.caption;
+                                color: line.note != "" ? Pal.error : Pal.muted;
+                                overflow: elide;
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                wrap: no-wrap;
+                                min-height: Type.caption * 1.4;
+                                max-height: Type.caption * 1.4;
+                                if note-line.text != "" : Tooltip { text: @markdown("\{note-line.text}"); }
+                            }
+                            SaveMark { mark: line.mark; }
                         }
                     }
                     if line.kind == RemapKind.add-form : HorizontalLayout {
@@ -2484,7 +2647,7 @@ export component SettingsWindow inherits Window {
                             value: line.to;
                             edited(t) => { root.remap-new-edited(i, new-from.text, t); }
                         }
-                        RowButton { text: root.remap-labels.add; clicked => { root.remap-added(i, new-from.text, new-to.text); } }
+                        AccentButton { text: root.remap-labels.add; clicked => { root.remap-added(i, new-from.text, new-to.text); } }
                     }
                     if line.kind == RemapKind.error : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
                     if line.kind == RemapKind.test-path : HorizontalLayout {
@@ -2524,8 +2687,8 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.s;
                             alignment: start;
-                            RowButton { text: root.remap-labels.import-selected; enabled: line.enabled; clicked => { root.remap-press(i, RemapAct.confirm-import); } }
-                            RowButton { text: root.remap-labels.cancel; clicked => { root.remap-press(i, RemapAct.cancel-import); } }
+                            AccentButton { text: root.remap-labels.import-selected; enabled: line.enabled; clicked => { keys.focus(); root.remap-press(i, RemapAct.confirm-import); } }
+                            RowButton { text: root.remap-labels.cancel; clicked => { keys.focus(); root.remap-press(i, RemapAct.cancel-import); } }
                         }
                         if line.note != "" : Text { text: line.note; color: Pal.muted; wrap: word-wrap; }
                     }
@@ -2557,6 +2720,7 @@ export component SettingsWindow inherits Window {
                             if line.is-admin : Badge { text: "Admin"; }
                             if line.disabled : Badge { text: "Disabled"; warn: true; }
                             Rectangle { horizontal-stretch: 1; }
+                            SaveMark { mark: line.mark; }
                             MoreSlot {
                                 MoreButton {
                                     width: parent.width;
@@ -2658,14 +2822,14 @@ export component SettingsWindow inherits Window {
                     }
                     if line.kind == AccessKind.form-tools : HorizontalLayout {
                         spacing: Spacing.s;
-                        Button { text: line.saves ? "Save rule" : "Add rule"; enabled: line.enabled; primary: true; clicked => { root.access-press(i, AccessAct.submit); } }
-                        if line.saves : Button { text: "Cancel"; clicked => { root.access-press(i, AccessAct.cancel-edit); } }
+                        AccentButton { text: line.saves ? "Save rule" : "Add rule"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.submit); } }
+                        if line.saves : Button { text: "Cancel"; clicked => { keys.focus(); root.access-press(i, AccessAct.cancel-edit); } }
                     }
                     if line.kind == AccessKind.picker-header : HorizontalLayout {
                         spacing: Spacing.s;
                         Text { text: line.database + ": " + line.text; font-weight: Type.strong-weight; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                         if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                        Button { text: "Use this folder"; primary: true; clicked => { root.access-press(i, AccessAct.use); } }
+                        Button { text: "Use this folder"; clicked => { keys.focus(); root.access-press(i, AccessAct.use); } }
                         MoreSlot {
                             MoreButton {
                                 width: parent.width;
@@ -2752,7 +2916,7 @@ export component SettingsWindow inherits Window {
                         }
                         if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                     }
-                    if line.kind == AdminKind.global-header : GlobalHeaderView { note: line.note; reason: line.reason; }
+                    if line.kind == AdminKind.global-header : GlobalHeaderView { note: line.note; reason: line.reason; mark: line.mark; }
                     if line.kind == AdminKind.global-pattern : GlobalPatternView {
                         text: line.text;
                         error: line.error;
@@ -2776,6 +2940,7 @@ export component SettingsWindow inherits Window {
                         error: line.error;
                         editable: line.enabled;
                         saving: line.busy;
+                        mark: line.mark;
                         edited(t) => { root.admin-edited(i, t); }
                         accepted(t) => { root.admin-press(i, AdminAct.add, t); }
                     }
@@ -2925,7 +3090,7 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.m;
                             Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
                             SyncedEdit { enabled: line.enabled; placeholder-text: "a path on the Server, e.g. /srv/files"; value: line.text; edited(t) => { root.admin-edited(i, t); } }
-                            RowButton { text: "Remove Root"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
+                            RowButton { text: "Remove Root"; enabled: line.enabled; clicked => { keys.focus(); root.admin-press(i, AdminAct.remove, ""); } }
                         }
                         if line.error != "" : Text { text: line.error; color: Pal.error; font-size: Type.caption; wrap: word-wrap; }
                     }
@@ -2949,7 +3114,7 @@ export component SettingsWindow inherits Window {
                         spacing: Spacing.m;
                         Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
                         SyncedEdit { enabled: line.enabled; value: line.text; edited(t) => { root.admin-edited(i, t); } }
-                        RowButton { text: "Remove"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.remove, ""); } }
+                        RowButton { text: "Remove"; enabled: line.enabled; clicked => { keys.focus(); root.admin-press(i, AdminAct.remove, ""); } }
                     }
                     if line.kind == AdminKind.form-root-tools : VerticalLayout {
                         spacing: Spacing.xs;
@@ -2977,8 +3142,8 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             spacing: Spacing.s;
                             RowButton { text: "Add Root"; enabled: line.enabled-extra; clicked => { root.admin-press(i, AdminAct.add-root, ""); } }
-                            RowButton { text: "Save"; enabled: line.enabled; primary: true; clicked => { root.admin-press(i, AdminAct.save, ""); } }
-                            RowButton { text: "Cancel"; clicked => { root.admin-press(i, AdminAct.cancel, ""); } }
+                            AccentButton { text: "Save"; enabled: line.enabled; clicked => { keys.focus(); root.admin-press(i, AdminAct.save, ""); } }
+                            RowButton { text: "Cancel"; clicked => { keys.focus(); root.admin-press(i, AdminAct.cancel, ""); } }
                         }
                     }
                 }
@@ -2989,6 +3154,8 @@ export component SettingsWindow inherits Window {
                 SectionHeader { text: "Appearance"; }
                 SettingsRow {
                     title: "Theme";
+                    marked: true;
+                    mark: root.theme-mark;
                     SyncedCombo {
                         horizontal-stretch: 1;
                         model: root.theme-choices;
@@ -2998,6 +3165,8 @@ export component SettingsWindow inherits Window {
                 }
                 SettingsRow {
                     title: "Language";
+                    marked: true;
+                    mark: root.language-mark;
                     SyncedCombo {
                         horizontal-stretch: 1;
                         model: root.language-choices;
@@ -3027,6 +3196,8 @@ export component SettingsWindow inherits Window {
                 SectionHeader { text: "History"; }
                 SettingsRow {
                     title: "Keep at most (Queries)";
+                    marked: true;
+                    mark: root.history-mark;
                     history-limit-field := SyncedEdit {
                         value: root.history-limit;
                         horizontal-stretch: 1;
@@ -3056,6 +3227,8 @@ export component SettingsWindow inherits Window {
                     spacing: Spacing.s;
                     SettingsRow {
                         title: "Do not make thumbnails of files on network shares";
+                        marked: true;
+                        mark: root.slow-link-mark;
                         fill: false;
                         SyncedCheck {
                             accessible-label: "Do not make thumbnails of files on network shares";
@@ -3065,6 +3238,8 @@ export component SettingsWindow inherits Window {
                     }
                     SettingsRow {
                         title: "Size limit for network mounts (MB)";
+                        marked: true;
+                        mark: root.network-mark;
                         SyncedEdit {
                             value: root.network-limit;
                             horizontal-stretch: 1;
@@ -3085,7 +3260,8 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             Text { text: m.mount; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; if m.mount != "" : Tooltip { text: @markdown("\{m.mount}"); } }
                             Text { text: m.limit; vertical-alignment: center; }
-                            RowButton { text: "Remove"; clicked => { root.mount-removed(m.mount); } }
+                            SaveMark { mark: m.mark; }
+                            RowButton { text: "Remove"; clicked => { keys.focus(); root.mount-removed(m.mount); } }
                         }
                     }
                     HorizontalLayout {
@@ -3094,6 +3270,7 @@ export component SettingsWindow inherits Window {
                         mount-field := SyncedEdit {
                             placeholder-text: "mount path, e.g. /mnt/nas";
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             value: root.mount-new;
                             edited(t) => { root.mount-edited(t, mount-limit-field.text); }
                             accepted => { root.mount-set(self.text, mount-limit-field.text); }
@@ -3107,6 +3284,7 @@ export component SettingsWindow inherits Window {
                             min-width: RowControl.width;
                             max-width: RowControl.width;
                             mount-limit-field := SyncedEdit {
+                                min-width: 0px;
                                 placeholder-text: "MB";
                                 horizontal-stretch: 1;
                                 value: root.mount-new-limit;
@@ -3127,11 +3305,40 @@ export component SettingsWindow inherits Window {
     }
     }
     }
+    Rectangle { height: 1px; background: Pal.border; }
+    footer-row := HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: Spacing.l;
+        padding-right: Spacing.l;
+        padding-top: Spacing.s;
+        padding-bottom: Spacing.s;
+        spacing: Spacing.m;
+        Text {
+            text: root.footer-status;
+            color: Pal.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        // One button, never made anew: leaving the last field turns Save into Close under
+        // the keyboard.
+        AccentButton {
+            text: root.footer-label;
+            neutral: !root.footer-save;
+            min-width: 96px;
+            clicked => { keys.focus(); root.footer-pressed(); }
+        }
+    }
+    }
+    }
     // While a question's dialog is up the window takes neither pointer nor keyboard input: this
     // scope holds the focus and swallows every key, the area swallows scrolling, and a click
     // brings the dialog forward (it may have gone behind this window).
     if root.prompt-open : FocusScope {
-        init => { self.focus(); }
+        // Not for the close question: a field that loses the keyboard commits, and Discard
+        // would be too late. The keys go to the dialog's window either way.
+        init => { if !root.close-asked { self.focus(); } }
         key-pressed(event) => { accept }
         key-released(event) => { accept }
         TouchArea {

@@ -1,10 +1,10 @@
 import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
 export { ErrorListWindow, ErrorRowData, ErrorListKey } from "error_list.slint";
-import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton, MoreButton } from "widgets.slint";
+import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton, DialogAccentButton, AccentButton, MoreButton } from "widgets.slint";
 import { LineEdit, Palette, CheckBox, Button, Slider } from "std-widgets.slint";
 import { ListView, ScrollView, ScrollBarSize } from "scroll.slint";
-export { SettingsWindow, AddServerDialog, SignInLinkDialog, SessionsDialog, CredLineData, CredKind, CredAct, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
+export { SettingsWindow, AddServerDialog, SignInLinkDialog, SessionsDialog, CredLineData, CredKind, CredAct, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct, MarkData } from "settings.slint";
 
 export struct SegmentData {
     text: string,
@@ -524,7 +524,7 @@ export component ConfirmWindow inherits Dialog {
             Text { text: root.question; wrap: word-wrap; }
         }
     }
-    confirm-button := DialogButton { text: root.confirm-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancelled(); } }
+    confirm-button := DialogAccentButton { text: root.confirm-text; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancelled(); } }
     DialogButton { text: root.cancel-text; dialog-button-role: reject; clicked => { root.cancelled(); } escaped => { root.cancelled(); } }
 }
 
@@ -563,7 +563,7 @@ export component FirstRunWindow inherits Window {
             alignment: end;
             spacing: Spacing.s;
             Button { text: root.cancel-text; clicked => { root.cancelled(); } }
-            Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(root.offer-protocol && root.protocol-checked, root.offer-schedule && root.schedule-checked); } }
+            AccentButton { text: root.confirm-text; clicked => { root.confirmed(root.offer-protocol && root.protocol-checked, root.offer-schedule && root.schedule-checked); } }
         }
     }
 }

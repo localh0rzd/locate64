@@ -1,6 +1,6 @@
 // Std widgets with the behaviour this app adds to them, shared by its windows.
 import { Button } from "std-widgets.slint";
-import { Pal, Type } from "pal.slint";
+import { Pal, Spacing, Type } from "pal.slint";
 
 /// The `KeyButton` or `SourceCheck` that holds the keyboard (0 for none): Space and Enter then press it, and
 /// are not the model's (TogglePreview, Open, SubmitQuery). A button destroyed while focused (its
@@ -100,6 +100,104 @@ export component ToggleButton inherits KeyButton {
 }
 
 
+/// The one filled button of a window, dialog or form: its main way forward, in our accent colour
+/// (not the style's, so it looks the same in light and dark, as on the web), or red where it
+/// confirms that something is destroyed. The std Button cannot be coloured.
+export component AccentButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    // Not the way forward after all (the footer's Close): the look of a plain button.
+    in property <bool> neutral;
+    in property <bool> enabled: true;
+    out property <bool> has-focus <=> scope.has-focus;
+    callback clicked();
+    property <int> mine;
+    property <brush> fill: root.danger ? Pal.error : Pal.accent;
+    forward-focus: scope;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    min-width: max(80px, label.preferred-width + 2 * Spacing.m);
+    min-height: 32px;
+    preferred-width: self.min-width;
+    preferred-height: self.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    background: !root.enabled ? Pal.panel2 : root.neutral ? (area.pressed || area.has-hover ? Pal.panel2 : Pal.panel) : area.pressed ? root.fill.darker(20%) : area.has-hover ? root.fill.darker(10%) : root.fill;
+    border-width: root.enabled && !root.neutral ? 0px : 1px;
+    border-color: Pal.border;
+    label := Text {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: !root.enabled ? Pal.muted : root.neutral ? Pal.text : Pal.on-accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    // the ring stands off the fill, or it would not be seen on it
+    if scope.has-focus : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: 7px;
+        border-width: 2px;
+        border-color: root.fill;
+    }
+    scope := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks
+        enabled: root.enabled;
+        changed has-focus => {
+            if self.has-focus { root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+/// The accept button of a `Dialog` that also hears Esc while it has the keyboard (see
+/// `DialogButton`), filled: accent, or red where it destroys something.
+export component DialogAccentButton inherits FocusScope {
+    in property <string> text;
+    in property <bool> danger;
+    callback clicked();
+    callback escaped();
+    focus-on-tab-navigation: false;
+    forward-focus: button;
+    preferred-width: button.preferred-width;
+    preferred-height: button.preferred-height;
+    min-width: button.min-width;
+    min-height: button.min-height;
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.escaped();
+            return accept;
+        }
+        reject
+    }
+    button := AccentButton {
+        text: root.text;
+        danger: root.danger;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}
+
 /// A bordered panel on the panel colour: the Save search form, a boxed-list row in Settings.
 export component Panel inherits Rectangle {
     background: Pal.panel;
@@ -113,7 +211,6 @@ export component Panel inherits Rectangle {
 /// where it is used.
 export component DialogButton inherits FocusScope {
     in property <string> text;
-    in property <bool> primary;
     callback clicked();
     callback escaped();
     // only the inner Button is a stop of Tab; the keys it does not use bubble up to this scope
@@ -132,7 +229,6 @@ export component DialogButton inherits FocusScope {
     }
     button := Button {
         text: root.text;
-        primary: root.primary;
         width: parent.width;
         height: parent.height;
         clicked => { root.clicked(); }

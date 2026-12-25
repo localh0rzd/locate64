@@ -7,11 +7,11 @@
 use crate::common::*;
 use locate64_core::settings_window::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, ListedUser, ManagedBy, ManagedUser,
-    Platform, ServerDatabase, ServerDatabaseAction as Action, ServerDatabaseSpec,
-    ServerDatabaseStatus, ServerDatabaseView, ServerFieldProblem, ServerGlobalExclusions,
-    ServerPathProblem, ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome,
-    ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    Platform, SaveMark, SavedKey, ServerDatabase, ServerDatabaseAction as Action,
+    ServerDatabaseSpec, ServerDatabaseStatus, ServerDatabaseView, ServerFieldProblem,
+    ServerGlobalExclusions, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
+    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
 
 const SRV: &str = "http://srv.test";
@@ -1256,7 +1256,7 @@ fn the_global_exclusions_block_lists_the_servers_patterns() {
     let g = view(&w).global_exclusions;
     assert_eq!(g.block.patterns, patterns(&["node_modules/", "*.tmp"]));
     assert_eq!(g.pattern_errors, vec![None, None]);
-    assert!(g.loaded && !g.read_only && !g.saving);
+    assert!(g.loaded && !g.read_only && !exclusions_saving(&w));
     assert_eq!(g.managed_reason, None);
     assert_eq!(g.block.hint.id, "settings-global-exclusions-hint");
     assert!(g.block.update_all_enabled);
@@ -1279,7 +1279,7 @@ fn adding_a_pattern_sends_the_whole_list_and_shows_the_servers_answer() {
     let g = view(&w).global_exclusions;
     assert_eq!(g.block.patterns, patterns(&["a/", "b/"]));
     assert_eq!(g.block.add_text, "");
-    assert!(!g.saving);
+    assert!(!exclusions_saving(&w));
 }
 
 #[test]
@@ -1303,7 +1303,7 @@ fn a_second_edit_before_the_answer_sends_nothing() {
         pattern: "b/".into(),
     });
     assert_eq!(requests(&w.drain_commands()).len(), 1);
-    assert!(view(&w).global_exclusions.saving);
+    assert!(exclusions_saving(&w));
     w.send(Ev::ServerGlobalExcludeAdded {
         server: SRV.into(),
         pattern: "c/".into(),
@@ -1345,7 +1345,7 @@ fn a_pattern_the_core_check_refuses_stays_in_the_field_and_sends_nothing() {
         "settings-error-global-exclusion-invalid"
     );
     assert_eq!(g.block.add_text, "[");
-    assert!(!g.saving);
+    assert!(!exclusions_saving(&w));
 }
 
 #[test]
@@ -1388,7 +1388,7 @@ fn the_servers_400_at_the_added_pattern_is_the_add_fields_error() {
     assert_eq!(g.block.add_text, "b/");
     assert_eq!(g.block.patterns, patterns(&["a/"]));
     assert_eq!(g.pattern_errors, vec![None]);
-    assert!(!g.saving);
+    assert!(!exclusions_saving(&w));
     assert!(view(&w).field_errors.is_empty());
 }
 
@@ -1489,7 +1489,7 @@ fn a_failed_exclusion_call_says_why() {
     // the list is read again, so that a changed `managed_by` shows
     let follow = requests(&w.drain_commands());
     assert_eq!(follow, vec![Action::GetExclude]);
-    assert!(!view(&w).global_exclusions.saving);
+    assert!(!exclusions_saving(&w));
     // the re-read keeps the reason the change failed
     respond(&mut w, Action::GetExclude, Ok(exclusions(&["a/"], None)));
     assert_eq!(
@@ -1557,7 +1557,7 @@ fn a_read_of_the_list_does_not_end_a_change_in_flight() {
     });
     assert_eq!(requests(&w.drain_commands()).len(), 1);
     respond(&mut w, Action::GetExclude, Ok(exclusions(&["a/"], None)));
-    assert!(view(&w).global_exclusions.saving);
+    assert!(exclusions_saving(&w));
     w.send(Ev::ServerGlobalExcludeAdded {
         server: SRV.into(),
         pattern: "c/".into(),
@@ -1841,6 +1841,12 @@ fn a_scheduled_update_that_ends_with_the_row_idle_asks_for_status_and_history() 
 use locate64_core::settings_window::{
     AccessAction, AccessPrincipal, GuestAccessAction, ServerConfigPart,
 };
+
+/// Whether the Global exclusions are marked "Saving…".
+fn exclusions_saving(w: &SettingsWindow) -> bool {
+    let key = SavedKey::ServerExclusions { server: SRV.into() };
+    w.view().mark(&key) == Some(SaveMark::Saving)
+}
 
 fn admin_requests(cmds: &[Cmd]) -> Vec<AdminAction> {
     cmds.iter()

@@ -36,6 +36,8 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "std"] }
 # Pinned: the software renderer on winit needs no GPU or system GL libraries. `unstable-winit-030`: the winit window, for the monitor a new window is capped to (window_size.rs).
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
+# Already in the tree: what has the keyboard in a window (src/keyboard.rs). Pinned with `slint`.
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["std"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 # Unix: decodes the PNG icons of an icon theme. Windows: encodes the shell's thumbnail bitmap (thumbnails/windows_shell.rs). Already in the tree through `image`.

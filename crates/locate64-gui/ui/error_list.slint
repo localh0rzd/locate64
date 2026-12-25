@@ -6,7 +6,7 @@
 import { Pal, Spacing, Type } from "pal.slint";
 import { Button, LineEdit, Palette } from "std-widgets.slint";
 import { ListView, ScrollBarSize } from "scroll.slint";
-import { Panel } from "widgets.slint";
+import { Panel, AccentButton } from "widgets.slint";
 
 /// A link to the whole Error list. Tab reaches it; Space and Enter follow it.
 export component ShowAllLink inherits Rectangle {
@@ -229,7 +229,7 @@ export component ErrorListWindow inherits Window {
                     horizontal-stretch: 1;
                     edited(text) => { root.filter-edited(text); }
                 }
-                Button { text: "Copy all"; enabled: root.has-list && root.row-count > 0; clicked => { root.copy-all(); } }
+                AccentButton { text: "Copy all"; enabled: root.has-list && root.row-count > 0; clicked => { root.copy-all(); } }
             }
             // always laid out, so the list does not move when these fill
             HorizontalLayout {

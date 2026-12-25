@@ -3405,6 +3405,7 @@ dependencies = [
  "fontique",
  "fs4",
  "gethostname",
+ "i-slint-core",
  "keyring-core",
  "libc",
  "locate64-client",

@@ -21,7 +21,7 @@ use crate::settings_prefs_rows::{CLEAR_HISTORY_PROMPT, clear_confirmed_event};
 use crate::settings_sync_rows::DeletionPrompt;
 use crate::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UserRow};
 use locate64_core::settings_window::{
-    SettingsWindowEvent as Ev, ViewState, WebLinkRemovalView, WebLinkScope,
+    CloseAnswer, SettingsWindowEvent as Ev, ViewState, WebLinkRemovalView, WebLinkScope,
 };
 
 /// What a prompt is about; the window maps it, with the [`Answer`], to the
@@ -29,6 +29,8 @@ use locate64_core::settings_window::{
 /// to [`pick`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKey {
+    /// Closing the window with something pending.
+    CloseQuestion,
     /// A Server's certificate awaits trust.
     Certificate,
     /// Removing a Server.
@@ -99,6 +101,10 @@ pub struct Prompt {
     pub action: String,
     pub alt: Option<String>,
     pub cancel: String,
+    /// Under the question, one line each (what is pending).
+    pub items: String,
+    /// The action destroys something: its button is red, not accent.
+    pub destructive: bool,
     pub fields: Vec<Field>,
 }
 
@@ -129,7 +135,17 @@ fn ask(key: PromptKey, title: &str, text: String, action: &str) -> Prompt {
         action: action.into(),
         alt: None,
         cancel: CANCEL.into(),
+        items: String::new(),
+        destructive: false,
         fields: Vec::new(),
+    }
+}
+
+/// A question whose action destroys something.
+fn destroy(key: PromptKey, title: &str, text: String, action: &str) -> Prompt {
+    Prompt {
+        destructive: true,
+        ..ask(key, title, text, action)
     }
 }
 
@@ -154,6 +170,25 @@ pub fn web_link_removal<'a>(
 // TODO(fluent)
 pub fn pick(src: &Sources) -> Option<Prompt> {
     let view = src.view;
+    // the answer to a close comes first: it is what the user just asked for
+    if let Some(q) = &view.close_question {
+        return Some(Prompt {
+            alt: Some("Discard".into()),
+            cancel: "Keep editing".into(),
+            items: q
+                .pending
+                .iter()
+                .map(|line| format!("\u{2022} {}", message_text(line)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..ask(
+                PromptKey::CloseQuestion,
+                "Unsaved changes",
+                message_text(&q.question),
+                "Save",
+            )
+        });
+    }
     if let Some(c) = certificate_prompt(view) {
         return Some(Prompt {
             detail: c.fingerprint,
@@ -168,7 +203,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
     if let Some(url) = &view.pending_server_removal {
         return Some(Prompt {
             alt: Some("Remove Server and Delete Synced Indexes".into()),
-            ..ask(
+            ..destroy(
                 PromptKey::ServerRemoval,
                 "Remove Server",
                 remove_prompt(url),
@@ -177,7 +212,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         });
     }
     if let Some(error) = &view.server_revoke_error {
-        return Some(ask(
+        return Some(destroy(
             PromptKey::RevokeFailed,
             "Remove Server",
             message_text(error),
@@ -190,7 +225,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
     {
         return Some(Prompt {
             alt: Some("Remove Database and Delete its Index".into()),
-            ..ask(
+            ..destroy(
                 PromptKey::DatabaseRemoval,
                 "Remove Database",
                 database_removal_prompt(&d.name),
@@ -207,7 +242,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         } else {
             format!("Remove the Root {path} from its Database?")
         };
-        return Some(ask(
+        return Some(destroy(
             PromptKey::RootRemoval,
             "Remove Root",
             text,
@@ -215,7 +250,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         ));
     }
     if let Some(p) = src.sync {
-        return Some(ask(
+        return Some(destroy(
             PromptKey::SyncDeletion,
             "Delete Synced index",
             p.text.clone(),
@@ -226,7 +261,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         for scope in [WebLinkScope::Admin, WebLinkScope::Own] {
             if let Some(removal) = web_link_removal(view, &server.url, scope) {
                 let confirm = message_text(&removal.confirm);
-                return Some(ask(
+                return Some(destroy(
                     PromptKey::WebLinkRemoval(server.url.clone(), scope),
                     &confirm,
                     message_text(&removal.question),
@@ -236,7 +271,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
         }
     }
     if view.history.clear_pending {
-        return Some(ask(
+        return Some(destroy(
             PromptKey::ClearHistory,
             "Clear History",
             CLEAR_HISTORY_PROMPT.into(),
@@ -246,7 +281,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
     for (i, (_, l)) in src.admin.iter().enumerate() {
         match l.kind {
             AdminKind::DeleteConfirm => {
-                return Some(ask(
+                return Some(destroy(
                     PromptKey::AdminDelete(i),
                     "Delete Database",
                     l.prompt.clone(),
@@ -261,7 +296,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
     }
     for (i, (_, l)) in src.access.iter().enumerate() {
         if l.kind == AccessKind::Rule && l.asking {
-            return Some(ask(
+            return Some(destroy(
                 PromptKey::AccessDelete(i),
                 "Delete Access Rule",
                 format!("Delete the Access rule {}?", l.text),
@@ -272,7 +307,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
     for (i, (r, l)) in src.users.iter().enumerate() {
         match (&r.row, l.kind) {
             (UserRow::DeleteConfirm(_), UserKind::DeleteConfirm) => {
-                return Some(ask(
+                return Some(destroy(
                     PromptKey::UserDelete(i),
                     "Delete User",
                     l.prompt.clone(),
@@ -339,7 +374,7 @@ pub fn pick(src: &Sources) -> Option<Prompt> {
                 ),
             };
             debug_assert!(matches!(l.kind, CredKind::Token | CredKind::Session));
-            return Some(ask(PromptKey::Credential(i), title, text, action));
+            return Some(destroy(PromptKey::Credential(i), title, text, action));
         }
     }
     None
@@ -382,6 +417,13 @@ pub enum Outcome {
 pub fn outcome(key: &PromptKey, answer: Answer) -> Outcome {
     let act = answer == Answer::Action;
     match key {
+        PromptKey::CloseQuestion => Outcome::Event(Ev::CloseQuestionAnswered {
+            answer: match answer {
+                Answer::Action => CloseAnswer::Save,
+                Answer::Alt => CloseAnswer::Discard,
+                Answer::Cancel => CloseAnswer::KeepEditing,
+            },
+        }),
         PromptKey::Certificate => Outcome::Certificate { trust: act },
         PromptKey::ServerRemoval if answer == Answer::Cancel => {
             Outcome::Event(Ev::RemoveServerCancelled)
@@ -472,7 +514,7 @@ impl RowFocus {
 
 /// The control that asked the question `key`, for the rows `src` shows. A
 /// confirmation line sits beside the line whose menu asked, which is the one
-/// named. `None` for a question no row asked (the window's close, a changed
+/// named. `None` for a question no row asked (the close question, a changed
 /// config file), and for those of the local Databases and Roots, which the
 /// window finds in its own lines.
 pub fn asked_by(key: &PromptKey, src: &Sources) -> Option<RowFocus> {

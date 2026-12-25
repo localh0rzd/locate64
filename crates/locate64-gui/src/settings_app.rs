@@ -6,15 +6,15 @@ use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AddServerDialog,
     AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
     CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
-    FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MainWindow, MountLimitData, Preset,
-    PresetData, PromptData, PromptDialog, RemapAct as UiRemapAct, RemapKind as UiRemapKind,
+    FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MainWindow, MarkData, MountLimitData,
+    Preset, PresetData, PromptData, PromptDialog, RemapAct as UiRemapAct, RemapKind as UiRemapKind,
     RemapLabelsData, RemapLineData, ServerRowData, SessionsDialog, SettingsLine, SettingsWindow,
     SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
     UserAct as UiUserAct, UserKind as UiUserKind, UserLineData, WebLinkAct as UiWebLinkAct,
     WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
-    self as model, ExcludePreset, FieldId, Platform, Secret, SettingsCategory,
+    self as model, ExcludePreset, FieldId, Platform, SavedKey, Secret, SettingsCategory,
     SettingsSection as Sec, SettingsWindowCommand, SettingsWindowEvent as Ev,
 };
 use locate64_gui::config_watch::{ConfigPoller, watch_seen};
@@ -40,6 +40,10 @@ use locate64_gui::settings_certificates::{
 };
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredDialogData, CredKind, CredLine, CredRef, CredentialsUi, nearest_action,
+};
+use locate64_gui::settings_footer::{footer, held_back, sync_forms};
+use locate64_gui::settings_marks::{
+    SaveMarks, admin_line_keys, local_line_keys, remap_rule_keys, sync_line_keys, user_line_keys,
 };
 use locate64_gui::settings_page as page;
 use locate64_gui::settings_prefs_rows::{
@@ -78,12 +82,13 @@ use locate64_gui::window_placement::Over;
 use locate64_gui::window_size::{SETTINGS_WINDOW, WIZARD_WINDOW};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What opening Settings needs, fixed at startup.
 pub struct Environment {
@@ -195,8 +200,6 @@ struct Open {
     add_server_serial: i32,
     /// The step the Add Server dialog was last sized for.
     add_server_step: Option<i32>,
-    /// The Add Server dialog could not be shown: the model is told it is closed.
-    add_server_show_failed: bool,
     /// The installed schedule the controls were last set from.
     schedule_prefilled: Option<model::ScheduleStatus>,
     /// What each line of the Users part stands for.
@@ -209,6 +212,10 @@ struct Open {
     shown: Vec<(RowRef, Line)>,
     /// The Update whose Stop awaits the user's confirmation.
     pending_stop: Option<(model::DatabaseRowId, String)>,
+    /// The "Saved" marks on show.
+    marks: SaveMarks,
+    /// Renders again when one of them is due to fade.
+    marks_timer: slint::Timer,
 }
 
 thread_local! {
@@ -552,7 +559,6 @@ pub fn open(env: &Environment) {
             add_server_open: false,
             add_server_asker: None,
             add_server_step: None,
-            add_server_show_failed: false,
             add_server_serial: 0,
             schedule_prefilled: None,
             users_shown: Vec::new(),
@@ -560,6 +566,8 @@ pub fn open(env: &Environment) {
             _progress_timer: progress_timer,
             shown: Vec::new(),
             pending_stop: None,
+            marks: SaveMarks::default(),
+            marks_timer: slint::Timer::default(),
         })
     });
     dispatch(Some(Ev::OsColorSchemeChanged(
@@ -720,6 +728,8 @@ fn show_errors(index: i32, server: bool) {
 }
 
 fn wire(ui: &SettingsWindow) {
+    ui.on_close_requested(|| dispatch(Some(Ev::CloseRequested)));
+    ui.on_footer_pressed(|| dispatch(Some(Ev::FooterPressed)));
     ui.on_open_errors(|i| show_errors(i, false));
     ui.on_open_server_errors(|i| show_errors(i, true));
     ui.on_line_edited(|i, value| line_event(i, |r| r.edited(value.into())));
@@ -1239,22 +1249,70 @@ pub fn deliver_update_event(event: Ev) {
     dispatch(Some(event));
 }
 
+thread_local! {
+    /// What waits for `OPEN` to be let go of: every `show()` of a window. Showing runs the
+    /// change handlers that are queued (a field that lost the keyboard commits), and they
+    /// dispatch.
+    static AFTER_BORROW: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn after_borrow(run: impl FnOnce() + 'static) {
+    AFTER_BORROW.with(|a| a.borrow_mut().push_back(Box::new(run)));
+}
+
+/// Runs what `after_borrow` holds. Call with `OPEN` not borrowed.
+fn run_after_borrow() {
+    while let Some(run) = AFTER_BORROW.with(|a| a.borrow_mut().pop_front()) {
+        run();
+    }
+}
+
+/// Whether the window of `generation` still wants what `wanted` asks about: a handler run by
+/// an earlier `show()` may have closed it.
+fn still_wanted(generation: u64, wanted: impl FnOnce(&Open) -> bool) -> bool {
+    CURRENT.load(Ordering::SeqCst) == generation
+        && OPEN.with(|o| o.borrow().as_ref().is_some_and(wanted))
+}
+
+/// After a render: a control that had the keyboard may be gone, and Esc with it. Once the
+/// event loop is back, not from inside the handler that may belong to that very control.
+fn keep_the_keyboard() {
+    slint::Timer::single_shot(Duration::ZERO, || {
+        let ui = OPEN.with(|o| {
+            let o = o.try_borrow().ok()?;
+            let open = o.as_ref()?;
+            // a question's dialog has the keyboard: the blocked window keeps what it has
+            (CURRENT.load(Ordering::SeqCst) == open.generation && open.prompt_shown.is_none())
+                .then(|| open.ui.clone_strong())
+        });
+        if let Some(ui) = ui {
+            locate64_gui::keyboard::keep(ui.window(), || ui.invoke_take_keyboard());
+        }
+    });
+}
+
 /// Feeds an event to the model (if any), renders, and queues the commands it
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {
     let wrote = matches!(event, Some(Ev::ConfigWritten { .. }));
-    let (close, dialog_failed, cred_failed) = OPEN.with(|o| {
+    let (close, cred_failed) = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else {
-            return (false, false, Vec::new());
+            return (false, Vec::new());
         };
+        // a window on its way out takes nothing more: a field that loses the keyboard as
+        // it hides would write what Discard dropped
+        if CURRENT.load(Ordering::SeqCst) != open.generation {
+            return (false, Vec::new());
+        }
         let mut close = false;
-        if let Some(event) = event {
+        if let Some(event) = event.filter(|e| !held_back(&open.model.view(), e)) {
             open.admin.observe(&event);
             open.users.observe(&event);
             open.access.observe(&event);
             open.model.send(event);
         }
+        sync_forms(&mut open.model, &mut open.admin, &mut open.access);
         let mut view = open.model.view();
         // the Admin section was shown: ask each administered Server for its Databases
         let mut opened = open.admin.sections_to_open(&view);
@@ -1265,7 +1323,9 @@ fn dispatch(event: Option<Ev>) {
             }
             view = open.model.view();
         }
+        open.marks.observe(&view.marks, Instant::now());
         render(open, &view);
+        fade_marks(open);
         render_wizard(open, &view);
         render_add_server(open, &view);
         render_cred_dialog(open, &view);
@@ -1355,16 +1415,10 @@ fn dispatch(event: Option<Ev>) {
                 }
             }
         }
-        (
-            close,
-            std::mem::take(&mut open.add_server_show_failed),
-            std::mem::take(&mut open.cred_close),
-        )
+        (close, std::mem::take(&mut open.cred_close))
     });
-    if dialog_failed {
-        // after the borrow of the window: the model closes the dialog it could not show
-        dispatch(Some(Ev::AddServerClosed));
-    }
+    run_after_borrow();
+    keep_the_keyboard();
     for server in cred_failed {
         dispatch(Some(Ev::AdminCredentialsClosed { server }));
     }
@@ -1377,6 +1431,32 @@ fn dispatch(event: Option<Ev>) {
     }
     if close {
         close_window();
+    }
+}
+
+/// Renders again when the next "Saved" on show is due to fade.
+fn fade_marks(open: &Open) {
+    let Some(at) = open.marks.next_expiry() else {
+        return;
+    };
+    let generation = open.generation;
+    open.marks_timer.start(
+        slint::TimerMode::SingleShot,
+        at.saturating_duration_since(Instant::now()),
+        move || {
+            if CURRENT.load(Ordering::SeqCst) == generation {
+                dispatch(None);
+            }
+        },
+    );
+}
+
+/// The mark of a place that stands for the controls `keys`.
+fn mark(marks: &SaveMarks, keys: &[SavedKey]) -> MarkData {
+    let drawn = marks.draw(keys);
+    MarkData {
+        saving: drawn.saving,
+        saved: drawn.saved,
     }
 }
 
@@ -1403,6 +1483,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 (
                     *r,
                     SettingsLine {
+                        mark: mark(&open.marks, &local_line_keys(*r, l)),
                         kind: match l.kind {
                             LineKind::DatabaseName => UiKind::DatabaseName,
                             LineKind::ScanPath => UiKind::ScanPath,
@@ -1465,7 +1546,15 @@ fn render(open: &mut Open, view: &model::ViewState) {
         &open.admin_lines,
         admin_shown
             .iter()
-            .map(|(_, l)| admin_line_data(l))
+            .map(|(r, l)| {
+                let mut mark = mark(&open.marks, &admin_line_keys(r));
+                // the Public URL's status line says that it is being saved
+                mark.saving &= l.kind != AdminKind::PublicUrl;
+                AdminLineData {
+                    mark,
+                    ..admin_line_data(l)
+                }
+            })
             .collect(),
     );
     open.admin_shown = admin_shown;
@@ -1477,7 +1566,13 @@ fn render(open: &mut Open, view: &model::ViewState) {
         .collect();
     sync_rows(
         &open.user_lines,
-        users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
+        users_shown
+            .iter()
+            .map(|(r, l)| UserLineData {
+                mark: mark(&open.marks, &user_line_keys(r)),
+                ..user_line_data(l)
+            })
+            .collect(),
     );
     open.users_shown = users_shown;
     let sync_shown = if page::shows(view, Sec::Servers) {
@@ -1487,7 +1582,13 @@ fn render(open: &mut Open, view: &model::ViewState) {
     };
     sync_rows(
         &open.sync_lines,
-        sync_shown.iter().map(|(_, l)| sync_line_data(l)).collect(),
+        sync_shown
+            .iter()
+            .map(|(r, l)| SyncLineData {
+                mark: mark(&open.marks, &sync_line_keys(r)),
+                ..sync_line_data(l)
+            })
+            .collect(),
     );
     open.sync_shown = sync_shown;
     open.sync_prompt = deletion_prompt(view);
@@ -1513,7 +1614,19 @@ fn render(open: &mut Open, view: &model::ViewState) {
                     WebLinkKind::Row => open.web_link_keys.key(r),
                     _ => -1,
                 };
-                ((r.clone(), l.kind), web_link_line_data(l, row_id))
+                let keys = match (r.scope, r.id) {
+                    (Some(scope), Some(id)) => vec![SavedKey::WebLink {
+                        server: r.server.clone(),
+                        scope,
+                        id,
+                    }],
+                    _ => Vec::new(),
+                };
+                let data = WebLinkLineData {
+                    mark: mark(&open.marks, &keys),
+                    ..web_link_line_data(l, row_id)
+                };
+                ((r.clone(), l.kind), data)
             })
             .collect(),
     );
@@ -1527,7 +1640,16 @@ fn render(open: &mut Open, view: &model::ViewState) {
         &open.remap_lines,
         remap_shown
             .iter()
-            .map(|(_, l)| remap_line_data(l))
+            .map(|(r, l)| {
+                let keys = match (l.kind, r.index) {
+                    (RemapKind::Row, Some(i)) => remap_rule_keys(view, &r.server, i),
+                    _ => Vec::new(),
+                };
+                RemapLineData {
+                    mark: mark(&open.marks, &keys),
+                    ..remap_line_data(l)
+                }
+            })
             .collect(),
     );
     open.remap_shown = remap_shown;
@@ -1573,15 +1695,21 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 d.set_opened(open.link_serial);
                 // at the size of its content (not the one it was last left with), and the
                 // keyboard on its Close
-                match show_fitted(
-                    d.window(),
-                    d.get_wanted_width(),
-                    || d.get_wanted_height(),
-                    || d.show(),
-                ) {
-                    Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
-                    Err(e) => tracing::error!("cannot show the sign-in link dialog: {e}"),
-                }
+                let (generation, d, ui) = (open.generation, d.clone_strong(), ui.clone_strong());
+                after_borrow(move || {
+                    if !still_wanted(generation, |open| open.link_shown.is_some()) {
+                        return;
+                    }
+                    match show_fitted(
+                        d.window(),
+                        d.get_wanted_width(),
+                        || d.get_wanted_height(),
+                        || d.show(),
+                    ) {
+                        Ok(()) => locate64_gui::window_placement::show_over(&d, &ui, Over::Owned),
+                        Err(e) => tracing::error!("cannot show the sign-in link dialog: {e}"),
+                    }
+                });
             }
             open.link_shown = Some(target);
         }
@@ -1593,7 +1721,19 @@ fn render(open: &mut Open, view: &model::ViewState) {
     }
     render_schedule(ui, &mut open.schedule_prefilled, view);
     render_page(open, view);
-    render_prefs(ui, view);
+    render_prefs(ui, &open.marks, view);
+    let single = |key| mark(&open.marks, &[key]);
+    ui.set_theme_mark(single(SavedKey::Theme));
+    ui.set_language_mark(single(SavedKey::Language));
+    ui.set_history_mark(single(SavedKey::Field(FieldId::HistoryLimit)));
+    ui.set_network_mark(single(SavedKey::Field(FieldId::NetworkLimit)));
+    ui.set_slow_link_mark(single(SavedKey::SlowLink));
+    ui.set_schedule_mark(single(SavedKey::Schedule));
+    let shown = footer(view);
+    ui.set_footer_label(shown.label.into());
+    ui.set_footer_save(shown.save);
+    ui.set_footer_status(shown.status.into());
+    ui.set_close_asked(view.close_question.is_some());
     let access_shown: Vec<_> = open
         .access
         .lines(view)
@@ -1733,6 +1873,7 @@ fn sync_answer(delete: bool) {
 
 fn sync_line_data(l: &SyncLine) -> SyncLineData {
     SyncLineData {
+        mark: Default::default(),
         kind: match l.kind {
             SyncKind::Server => UiSyncKind::Server,
             SyncKind::Database => UiSyncKind::Database,
@@ -1765,6 +1906,7 @@ fn cred_line_data(l: &CredLine) -> CredLineData {
 
 fn user_line_data(l: &UserLine) -> UserLineData {
     UserLineData {
+        mark: Default::default(),
         kind: match l.kind {
             UserKind::Server => UiUserKind::Server,
             UserKind::User => UiUserKind::User,
@@ -1790,6 +1932,7 @@ fn user_line_data(l: &UserLine) -> UserLineData {
 fn admin_line_data(l: &AdminLine) -> AdminLineData {
     let update = update_props(l.update.as_ref());
     AdminLineData {
+        mark: Default::default(),
         kind: match l.kind {
             AdminKind::Root => UiAdminKind::Root,
             AdminKind::PublicUrl => UiAdminKind::PublicUrl,
@@ -1884,7 +2027,7 @@ fn render_schedule(
 }
 
 /// The Appearance, History and Thumbnails parts and the SSO line.
-fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
+fn render_prefs(ui: &SettingsWindow, marks: &SaveMarks, view: &model::ViewState) {
     let b = prefs_block(view);
     ui.set_theme_choice(b.theme_choice as i32);
     ui.set_language_choice(b.language_choice as i32);
@@ -1904,6 +2047,7 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
         t.mounts
             .into_iter()
             .map(|(mount, limit)| MountLimitData {
+                mark: self::mark(marks, &[SavedKey::MountLimit(mount.clone())]),
                 mount: mount.into(),
                 limit: limit.into(),
             })
@@ -1913,6 +2057,7 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
 
 fn web_link_line_data(l: &WebLinkLine, row_id: i32) -> WebLinkLineData {
     WebLinkLineData {
+        mark: Default::default(),
         kind: match l.kind {
             WebLinkKind::Server => UiWebLinkKind::Server,
             WebLinkKind::Loading => UiWebLinkKind::Loading,
@@ -1959,6 +2104,7 @@ fn remap_labels_data(l: &RemapLabels) -> RemapLabelsData {
 
 fn remap_line_data(l: &RemapLine) -> RemapLineData {
     RemapLineData {
+        mark: Default::default(),
         kind: match l.kind {
             RemapKind::Intro => UiRemapKind::Intro,
             RemapKind::Draft => UiRemapKind::Draft,
@@ -2135,8 +2281,13 @@ fn render_wizard(open: &mut Open, view: &model::ViewState) {
     if !open.wizard_open {
         open.wizard_open = true;
         WIZARD_WINDOW.place(d, window_bounds!(d), &open.config_dir);
-        let _ = d.show();
-        locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned);
+        let (generation, d, ui) = (open.generation, d.clone_strong(), open.ui.clone_strong());
+        after_borrow(move || {
+            if still_wanted(generation, |open| open.wizard_open) {
+                let _ = d.show();
+                locate64_gui::window_placement::show_over(&d, &ui, Over::Owned);
+            }
+        });
     }
 }
 
@@ -2161,6 +2312,7 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
             // question that is still up keeps it blocked)
             open.ui.set_prompt_open(settings_blocked(open));
             focus_window(open.ui.window());
+            open.ui.invoke_take_keyboard();
             if let Some(key) = open.add_server_asker.take() {
                 open.ui.invoke_focus_row(key.into());
             }
@@ -2194,22 +2346,32 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
         // Settings are blocked behind the dialog
         open.ui.set_prompt_open(true);
         // it opens at the size of its step, not at the one it was last left with
-        match show_fitted(
-            d.window(),
-            d.get_wanted_width(),
-            || d.get_wanted_height(),
-            || d.show(),
-        ) {
-            Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
-            Err(e) => {
-                tracing::error!("cannot show the Add Server dialog: {e}");
-                // nothing is up: Settings are not blocked, and the model is told after the borrow
-                open.add_server_open = false;
-                open.add_server_step = None;
-                open.ui.set_prompt_open(settings_blocked(open));
-                open.add_server_show_failed = true;
+        let (generation, d, ui) = (open.generation, d.clone_strong(), open.ui.clone_strong());
+        after_borrow(move || {
+            if !still_wanted(generation, |open| open.add_server_open) {
+                return;
             }
-        }
+            match show_fitted(
+                d.window(),
+                d.get_wanted_width(),
+                || d.get_wanted_height(),
+                || d.show(),
+            ) {
+                Ok(()) => locate64_gui::window_placement::show_over(&d, &ui, Over::Owned),
+                Err(e) => {
+                    tracing::error!("cannot show the Add Server dialog: {e}");
+                    // nothing is up: Settings are not blocked, and the model is told
+                    OPEN.with(|o| {
+                        if let Some(open) = o.borrow_mut().as_mut() {
+                            open.add_server_open = false;
+                            open.add_server_step = None;
+                            open.ui.set_prompt_open(settings_blocked(open));
+                        }
+                    });
+                    dispatch(Some(Ev::AddServerClosed));
+                }
+            }
+        });
     } else if open.add_server_step != Some(p.step) {
         // A step wants its own height: the window follows it once the step is laid out (the
         // dialog says so by `wanted-height-changed`), keeping what the user made of the width.
@@ -2251,6 +2413,7 @@ fn render_cred_dialog(open: &mut Open, view: &model::ViewState) {
             d.set_lines(slint::ModelRc::default());
             open.ui.set_prompt_open(settings_blocked(open));
             focus_window(open.ui.window());
+            open.ui.invoke_take_keyboard();
             if let Some(at) = open.cred_asker.take() {
                 // by the User, not by the row it was on: the list may have changed meanwhile
                 if let Some(i) = open.users_shown.iter().position(|(r, _)| *r == at) {
@@ -2278,21 +2441,32 @@ fn render_cred_dialog(open: &mut Open, view: &model::ViewState) {
         // Settings are blocked behind the dialog
         open.ui.set_prompt_open(true);
         // it opens at the size of its content, not at the one it was last left with
-        match show_fitted(
-            d.window(),
-            d.get_wanted_width(),
-            || d.get_wanted_height(),
-            || d.show(),
-        ) {
-            Ok(()) => locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned),
-            Err(e) => {
-                tracing::error!("cannot show the Sessions and tokens dialog: {e}");
-                // nothing is up: Settings are not blocked, and the model is told after the borrow
-                open.cred_open = false;
-                open.ui.set_prompt_open(settings_blocked(open));
-                open.cred_close.push(data.server);
+        let (generation, d, ui) = (open.generation, d.clone_strong(), open.ui.clone_strong());
+        let server = data.server;
+        after_borrow(move || {
+            if !still_wanted(generation, |open| open.cred_open) {
+                return;
             }
-        }
+            match show_fitted(
+                d.window(),
+                d.get_wanted_width(),
+                || d.get_wanted_height(),
+                || d.show(),
+            ) {
+                Ok(()) => locate64_gui::window_placement::show_over(&d, &ui, Over::Owned),
+                Err(e) => {
+                    tracing::error!("cannot show the Sessions and tokens dialog: {e}");
+                    // nothing is up: Settings are not blocked, and the model is told
+                    OPEN.with(|o| {
+                        if let Some(open) = o.borrow_mut().as_mut() {
+                            open.cred_open = false;
+                            open.ui.set_prompt_open(settings_blocked(open));
+                        }
+                    });
+                    dispatch(Some(Ev::AdminCredentialsClosed { server }));
+                }
+            }
+        });
     }
 }
 
@@ -2411,13 +2585,14 @@ pub fn open_at(env: &Environment, category: Option<SettingsCategory>) {
 pub fn open_add_folder(env: &Environment, server: String) {
     open(env);
     dispatch(Some(Ev::FolderWizardOpened { server, edit: None }));
-    OPEN.with(|o| {
-        if let Some(open) = o.borrow().as_ref()
-            && open.wizard_open
-        {
-            let _ = open.wizard.show();
-        }
+    let wizard = OPEN.with(|o| {
+        let o = o.borrow();
+        let open = o.as_ref()?;
+        open.wizard_open.then(|| open.wizard.clone_strong())
     });
+    if let Some(wizard) = wizard {
+        let _ = wizard.show();
+    }
 }
 
 /// Shows the question or form that is pending (the first by `pick`'s order),
@@ -2460,23 +2635,37 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
             d.set_data(data);
             if fresh {
                 d.set_opened($serial);
-                // every showing starts at the size of its own content, not at the one the user
-                // or the window system left the window of an earlier question with
-                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
-                    d.get_wanted_height()
+                let (generation, d, ui) =
+                    (open.generation, d.clone_strong(), open.ui.clone_strong());
+                after_borrow(move || {
+                    let wanted =
+                        |open: &Open| open.prompt_shown.is_some() && open.prompt_serial == $serial;
+                    if !still_wanted(generation, wanted) {
+                        return;
+                    }
+                    // every showing starts at the size of its own content, not at the one the
+                    // user or the window system left the window of an earlier question with
+                    locate64_gui::window_fit::fit_to_content(
+                        d.window(),
+                        d.get_wanted_width(),
+                        || d.get_wanted_height(),
+                    );
+                    let shown = d.show();
+                    locate64_gui::window_fit::fit_to_content(
+                        d.window(),
+                        d.get_wanted_width(),
+                        || d.get_wanted_height(),
+                    );
+                    locate64_gui::window_placement::show_over(&d, &ui, Over::Owned);
+                    // The first fit may have used the one change the window follows (the texts
+                    // are measured at the width of a window that was never laid out): the
+                    // first layout after showing still says what height the content needs.
+                    PROMPT_RESIZE_PENDING.with(|r| r.set(true));
+                    if let Err(e) = shown {
+                        tracing::error!("cannot show the question's dialog: {e}");
+                        prompt_not_shown();
+                    }
                 });
-                let shown = d.show();
-                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
-                    d.get_wanted_height()
-                });
-                locate64_gui::window_placement::show_over(d, &open.ui, Over::Owned);
-                // The first fit may have used the one change the window follows (the texts
-                // are measured at the width of a window that was never laid out): the first
-                // layout after showing still says what height the content needs.
-                PROMPT_RESIZE_PENDING.with(|r| r.set(true));
-                shown
-            } else {
-                Ok(())
             }
         }};
     }
@@ -2488,15 +2677,12 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
             }
             let data = prompt_data(p);
             let serial = open.prompt_serial;
-            let shown = if p.alt.is_some() {
+            if p.alt.is_some() {
                 show!(open.choice_dialog, open.prompt_dialog, data, serial)
             } else {
                 show!(open.prompt_dialog, open.choice_dialog, data, serial)
-            };
-            match shown {
-                Ok(()) => up = true,
-                Err(e) => tracing::error!("cannot show the question's dialog: {e}"),
             }
+            up = true;
         }
         None => {
             hide_dialog(&open.prompt_dialog);
@@ -2516,11 +2702,26 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
         }
         open.prompt_shown = prompt;
     } else {
-        let was_up = open.prompt_shown.take().is_some();
-        if was_up {
+        if let Some(was) = open.prompt_shown.take() {
+            // the close question left the keyboard where it was
+            if was.key != PromptKey::CloseQuestion {
+                open.ui.invoke_take_keyboard();
+            }
             give_back_the_keyboard(open, view);
         }
     }
+}
+
+/// A question's dialog could not be shown: nothing is up, so the window is not blocked.
+fn prompt_not_shown() {
+    OPEN.with(|o| {
+        if let Some(open) = o.borrow_mut().as_mut() {
+            open.prompt_shown = None;
+            open.ui.set_prompt_open(settings_blocked(open));
+            open.add_server.set_blocked(false);
+            open.cred_dialog.set_blocked(false);
+        }
+    });
 }
 
 /// The question's dialog is gone: the Settings window comes forward and the
@@ -2660,15 +2861,21 @@ fn raise_prompt() {
         let o = o.borrow();
         let Some(open) = o.as_ref() else { return };
         // the question first, else the Add Server dialog the Settings window is blocked behind
-        let window = match &open.prompt_shown {
-            Some(p) if p.alt.is_some() => open.choice_dialog.window(),
-            Some(_) => open.prompt_dialog.window(),
-            None if open.add_server_open => open.add_server.window(),
-            None if open.cred_open => open.cred_dialog.window(),
-            None => return,
-        };
-        let _ = window.show();
-        focus_window(window);
+        match &open.prompt_shown {
+            Some(p) if p.alt.is_some() => raise_later(open.choice_dialog.clone_strong()),
+            Some(_) => raise_later(open.prompt_dialog.clone_strong()),
+            None if open.add_server_open => raise_later(open.add_server.clone_strong()),
+            None if open.cred_open => raise_later(open.cred_dialog.clone_strong()),
+            None => {}
+        }
+    });
+    run_after_borrow();
+}
+
+fn raise_later<C: ComponentHandle + 'static>(dialog: C) {
+    after_borrow(move || {
+        let _ = dialog.show();
+        focus_window(dialog.window());
     });
 }
 
@@ -2678,6 +2885,8 @@ fn prompt_data(p: &Prompt) -> PromptData {
         title_text: p.title.clone().into(),
         text: p.text.clone().into(),
         detail: p.detail.clone().into(),
+        items: p.items.clone().into(),
+        destructive: p.destructive,
         error: p.error.clone().into(),
         action_text: p.action.clone().into(),
         alt_text: p.alt.clone().unwrap_or_default().into(),
@@ -2802,5 +3011,159 @@ fn prompt_answer(answer: Answer) {
         Outcome::Access(i, act) => access_act(i as i32, act),
         Outcome::User(i, act) => user_act(i as i32, act),
         Outcome::Cred(i, act) => cred_act(i as i32, act),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::Model;
+    use slint::platform::software_renderer::MinimalSoftwareWindow;
+    use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize};
+
+    struct Headless;
+
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(Default::default()))
+        }
+    }
+
+    const WIDTH: f32 = 900.0;
+    const HEIGHT: f32 = 1400.0;
+
+    /// The window that is open is known process-wide (`CURRENT`): one test at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Settings window as the app opens it, on General, on a config of its own.
+    fn settings(dir: &std::path::Path, config: &str) -> (SettingsWindow, PathBuf) {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, config).unwrap();
+        open_at(
+            &Environment {
+                config_path: config_path.clone(),
+                data_dir: dir.join("data"),
+                config_dir: dir.to_path_buf(),
+                secrets: Arc::new(SecretStore::new(dir.to_path_buf(), None)),
+                notify: Rc::new(|_| {}),
+                history_cleared: Rc::new(|| {}),
+                history_limit_changed: Rc::new(|_| {}),
+                config_written: Rc::new(|| {}),
+                main: slint::Weak::default(),
+            },
+            Some(SettingsCategory::General),
+        );
+        let ui = OPEN.with(|o| o.borrow().as_ref().unwrap().ui.clone_strong());
+        ui.window().set_size(LogicalSize::new(WIDTH, HEIGHT));
+        (ui, config_path)
+    }
+
+    fn key(ui: &SettingsWindow, text: &str) {
+        let text: slint::SharedString = text.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    /// Clicks up the field column until `typed` says the key went into the wanted field.
+    fn type_into(ui: &SettingsWindow, x: f32, typed: impl Fn(&SettingsWindow) -> bool) {
+        let mut y = HEIGHT - 80.0;
+        while y > 0.0 {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            key(ui, "7");
+            if typed(ui) {
+                return;
+            }
+            y -= 6.0;
+        }
+        panic!("no field found");
+    }
+
+    /// The window loses the keyboard and is closed before the event loop ran: the field's
+    /// focus loss is still queued, as with Alt+F4.
+    fn alt_f4(ui: &SettingsWindow) {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+    }
+
+    fn asked() -> bool {
+        OPEN.with(|o| {
+            o.borrow()
+                .as_ref()
+                .is_some_and(|open| open.model.view().close_question.is_some())
+        })
+    }
+
+    /// Lets the timers that are due run.
+    fn idle() {
+        std::thread::sleep(Duration::from_millis(2));
+        slint::platform::update_timers_and_animations();
+    }
+
+    #[test]
+    fn esc_is_still_heard_after_the_row_with_the_keyboard_is_gone() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[databases.docs]\n[[databases.docs.roots]]\nscan_path = \"/data/docs\"\n";
+        let (ui, _) = settings(dir.path(), config);
+        dispatch(Some(Ev::SettingsOpened {
+            category: Some(SettingsCategory::IndexedFolders),
+        }));
+        type_into(&ui, 400.0, |ui| {
+            ui.get_lines().iter().any(|l| l.text.contains('7'))
+        });
+        // the Database is removed from the file: its rows go, the focused field with them
+        dispatch(Some(Ev::ConfigReloaded {
+            text: String::new(),
+        }));
+        idle();
+        let heard = Rc::new(std::cell::Cell::new(false));
+        let sink = heard.clone();
+        ui.on_close_requested(move || sink.set(true));
+        key(
+            &ui,
+            &slint::SharedString::from(slint::platform::Key::Escape),
+        );
+        assert!(heard.get(), "Esc reached the window");
+    }
+
+    #[test]
+    fn closing_from_a_mount_limit_field_asks() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (ui, _) = settings(dir.path(), "");
+        type_into(&ui, WIDTH - 150.0, |ui| {
+            ui.get_mount_new_limit().contains('7')
+        });
+        alt_f4(&ui);
+        assert!(asked());
+    }
+
+    #[test]
+    fn a_focus_loss_queued_at_close_is_held_back_so_discard_writes_nothing() {
+        let _one = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (ui, config) = settings(dir.path(), "");
+        type_into(&ui, WIDTH - 150.0, |ui| {
+            ui.get_network_limit().contains('7')
+        });
+        alt_f4(&ui);
+        assert!(asked());
+        prompt_answer(Answer::Alt);
+        finish_queued_work(Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "");
     }
 }

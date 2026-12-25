@@ -3,8 +3,8 @@
 //! path", the Server's field errors and the folder row's "Add a web link for
 //! me…".
 use locate64_core::settings_window::{
-    Platform, SettingsCategory as Cat, SettingsSection as Section, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Viewer, WebLinkField,
+    Platform, SaveMark, SavedKey, SettingsCategory as Cat, SettingsSection as Section,
+    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Viewer, WebLinkField,
     WebLinkFieldError, WebLinkProblem, WebLinkScope as Scope, WebLinkText, WebLinksFailure,
     WebLinksServerView, {CloseAnswer, FooterButton, ServerConfigPart},
 };
@@ -191,6 +191,15 @@ fn changed_on_the_server() -> Ev {
     }
 }
 
+/// Whether the list is marked "Saving…".
+fn list_saving(w: &SettingsWindow, scope: Scope) -> bool {
+    let key = SavedKey::WebLinks {
+        server: SRV.into(),
+        scope,
+    };
+    w.view().mark(&key) == Some(SaveMark::Saving)
+}
+
 const A: (&str, &str) = ("/a", "https://f.test/a");
 const B: (&str, &str) = ("/b", "https://f.test/b");
 
@@ -279,12 +288,12 @@ fn committing_a_row_sends_the_list_once() {
         sent(&mut w),
         [list(Scope::Admin, &[("/a", "https://f.test/a2"), B])]
     );
-    assert!(server(&w).admin.saving);
+    assert!(list_saving(&w, Scope::Admin));
     // the focus leaving after Return
     w.send(commit(&w, Scope::Admin, 0, "/a", "https://f.test/a2"));
     assert!(sent(&mut w).is_empty());
     answer(&mut w, Scope::Admin, Ok(()));
-    assert!(!server(&w).admin.saving);
+    assert!(!list_saving(&w, Scope::Admin));
     assert!(sent(&mut w).is_empty());
     assert_eq!(footer(&w), FooterButton::Close);
 }
@@ -578,8 +587,8 @@ fn a_store_that_failed_for_another_reason_keeps_the_edits_and_says_so() {
     w.send(add(Scope::Own, "/a", "https://f.test/a"));
     w.drain_commands();
     answer(&mut w, Scope::Own, Err(WebLinksFailure::Failed));
+    assert!(!list_saving(&w, Scope::Own));
     let s = server(&w);
-    assert!(!s.own.saving);
     assert_eq!(s.own.error.unwrap().id, "settings-web-links-error-store");
     assert_eq!(s.own.rows.len(), 1);
     assert!(sent(&mut w).is_empty(), "not asked again by itself");

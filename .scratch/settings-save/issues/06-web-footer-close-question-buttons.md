@@ -28,7 +28,7 @@ See spec and ADR-0019.
   - a confirmation's Esc does not.
 - [x] wasm rebuilt; the web build passes
 - [x] Hand check in a browser: the prototype's six walkthroughs in light and dark, narrow and wide
-- [ ] When both 05 and 06 draw "Saving…" from the marks: the core's `saving` fields of `PublicUrlView`, `ServerGlobalExclusionsView` and `WebLinkListView` are gone
+- [x] When both 05 and 06 draw "Saving…" from the marks: the core's `saving` fields of `PublicUrlView`, `ServerGlobalExclusionsView` and `WebLinkListView` are gone
 - [x] CHANGELOG entry (with 05 if done together)
 
 ## Comments

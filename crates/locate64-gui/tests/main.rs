@@ -40,6 +40,8 @@ mod settings_add_server;
 mod settings_admin_rows;
 mod settings_certificates;
 mod settings_credentials_rows;
+mod settings_footer;
+mod settings_marks;
 mod settings_page;
 mod settings_prefs_rows;
 mod settings_prompt;

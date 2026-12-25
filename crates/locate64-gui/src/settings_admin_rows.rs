@@ -14,10 +14,10 @@ use crate::views::{StopStep, confirmed_stop_if, stop_decision};
 use locate64_core::TransformPreset;
 use locate64_core::settings_window::MessageArg;
 use locate64_core::settings_window::{
-    AdminCall, AdminServerView, FolderWizardTarget, Message, ServerDatabaseAction,
-    ServerDatabaseSpec, ServerDatabaseView, ServerDatabasesView, ServerFieldProblem,
-    ServerRootSpec, ServerUpdateRecordView, SettingsWindowEvent as Ev, TRANSFORM_CHOICES,
-    ViewState,
+    AdminCall, AdminServerView, FolderWizardTarget, Message, SaveMark, SavedKey,
+    ServerDatabaseAction, ServerDatabaseForm, ServerDatabaseSpec, ServerDatabaseView,
+    ServerDatabasesView, ServerFieldProblem, ServerRootSpec, ServerUpdateRecordView,
+    SettingsWindowEvent as Ev, TRANSFORM_CHOICES, ViewState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -266,6 +266,8 @@ pub struct AdminDraft {
     saving: bool,
     /// `ServerDatabasesView::saved` when it was saved.
     saved_base: u64,
+    /// The form as it was opened: a report of it says nothing was typed.
+    opened_as: Option<ServerDatabaseForm>,
 }
 
 impl AdminDraft {
@@ -284,7 +286,9 @@ impl AdminDraft {
             schedule_reason: String::new(),
             saving: false,
             saved_base: 0,
+            opened_as: None,
         }
+        .opened()
     }
 
     fn edit(server: &str, db: &ServerDatabaseView) -> AdminDraft {
@@ -326,6 +330,21 @@ impl AdminDraft {
                 .unwrap_or_default(),
             saving: false,
             saved_base: 0,
+            opened_as: None,
+        }
+        .opened()
+    }
+
+    fn opened(mut self) -> AdminDraft {
+        self.opened_as = Some(self.form());
+        self
+    }
+
+    /// The form as the model holds it.
+    fn form(&self) -> ServerDatabaseForm {
+        ServerDatabaseForm {
+            replaces: self.editing.is_some(),
+            spec: self.spec(),
         }
     }
 
@@ -349,6 +368,12 @@ impl AdminDraft {
                 .map(|r| {
                     let scan = r.scan_path.trim();
                     let published = r.published_path.trim();
+                    let mut exclude = r.exclude.clone();
+                    // a pattern still in the add field goes with the rest
+                    let typed = r.add_text.trim();
+                    if !typed.is_empty() && !exclude.iter().any(|g| g == typed) {
+                        exclude.push(typed.to_string());
+                    }
                     ServerRootSpec {
                         scan_path: scan.to_string(),
                         published_path: if published.is_empty() {
@@ -357,7 +382,7 @@ impl AdminDraft {
                             published
                         }
                         .to_string(),
-                        exclude: r.exclude.clone(),
+                        exclude,
                         global_exclude: r.global_exclude,
                     }
                 })
@@ -383,6 +408,8 @@ impl AdminDraft {
 #[derive(Debug, Default)]
 pub struct AdminUi {
     draft: Option<AdminDraft>,
+    /// The form as the model was last told it, with its Server.
+    reported: Option<(String, ServerDatabaseForm)>,
     pending_stop: Option<PendingStop>,
     requested: HashSet<String>,
     /// The Update history panels that are open, as (Server, Database).
@@ -575,6 +602,36 @@ impl AdminUi {
             .collect()
     }
 
+    /// The report of the form, if it changed since the last one: the form
+    /// while something was typed in it, `None` once it was closed or is as it
+    /// was opened.
+    pub fn form_report(&mut self) -> Option<Ev> {
+        let now = self.draft.as_ref().and_then(|d| {
+            let form = d.form();
+            (d.opened_as.as_ref() != Some(&form)).then(|| (d.server.clone(), form))
+        });
+        if now == self.reported {
+            return None;
+        }
+        let server = now.as_ref().or(self.reported.as_ref())?.0.clone();
+        let form = now.as_ref().map(|(_, f)| f.clone());
+        self.reported = now;
+        Some(Ev::ServerDatabaseFormEdited { server, form })
+    }
+
+    /// Closes the form the model was told of and has no more: it was saved,
+    /// or discarded with the rest.
+    pub fn settle_form(&mut self, view: &ViewState) {
+        self.settle(view);
+        let Some((server, _)) = &self.reported else {
+            return;
+        };
+        if server_of(view, server).is_none_or(|s| s.databases.form.is_none()) {
+            self.draft = None;
+            self.reported = None;
+        }
+    }
+
     /// An event is on its way to the model: a status answer frees its Server
     /// for the next poll.
     pub fn observe(&mut self, event: &Ev) {
@@ -639,12 +696,18 @@ impl AdminUi {
         self.settle(view);
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
-            self.server_lines(s, &mut out);
+            self.server_lines(view, s, &mut out);
         }
         out
     }
 
-    fn server_lines(&self, s: &AdminServerView, out: &mut Vec<(AdminRef, AdminLine)>) {
+    fn server_lines(
+        &self,
+        view: &ViewState,
+        s: &AdminServerView,
+        out: &mut Vec<(AdminRef, AdminLine)>,
+    ) {
+        let saving = |key| view.mark(&key) == Some(SaveMark::Saving);
         let d = &s.databases;
         let mut push = |row: AdminRow, l: AdminLine| {
             out.push((
@@ -670,7 +733,10 @@ impl AdminUi {
         );
         let pu = &s.public_url;
         // one status line: "Saving…" takes the place of what else it says
-        let reasons: Vec<String> = if pu.saving {
+        let public_url_saving = saving(SavedKey::PublicUrl {
+            server: s.server.clone(),
+        });
+        let reasons: Vec<String> = if public_url_saving {
             vec!["Saving\u{2026}".into()]
         } else {
             [&pu.locked_reason, &pu.warning]
@@ -688,12 +754,15 @@ impl AdminUi {
                 error: text(&pu.error),
                 // not while loading: disabling would take the focus from it
                 enabled: !pu.locked && pu.loaded,
-                busy: pu.saving,
+                busy: public_url_saving,
                 ..line(AdminKind::PublicUrl)
             },
         );
         let g = &d.global_exclusions;
-        let editable = !g.read_only && !g.saving;
+        let editable = !g.read_only
+            && !saving(SavedKey::ServerExclusions {
+                server: s.server.clone(),
+            });
         push(
             AdminRow::GlobalHeader,
             AdminLine {

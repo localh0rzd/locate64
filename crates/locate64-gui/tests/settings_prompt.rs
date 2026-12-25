@@ -3,8 +3,9 @@
 
 use locate64_core::Fingerprint;
 use locate64_core::settings_window::{
-    AdminAction, AdminOutcome, CredentialAction, ListedSession, ListedToken, ListedUser,
-    ManagedUser, Message, Platform, Secret, SettingsWindow, SettingsWindowEvent as Ev, ViewState,
+    AdminAction, AdminOutcome, CloseAnswer, CredentialAction, FieldId, ListedSession, ListedToken,
+    ListedUser, ManagedUser, Message, Platform, Secret, SettingsWindow, SettingsWindowEvent as Ev,
+    ViewState,
 };
 use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessRow};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminRow};
@@ -794,4 +795,80 @@ fn removing_a_web_link_is_asked_with_its_action_on_the_button() {
             scope: WebLinkScope::Own,
         })
     );
+}
+
+/// A window with a half-typed Database name and the close question asked.
+fn asked_to_close() -> SettingsWindow {
+    let mut w = window();
+    let database = w.view().databases[0].id;
+    w.send(Ev::FieldEdited {
+        field: FieldId::DatabaseName(database),
+        value: "music".into(),
+    });
+    w.send(Ev::CloseRequested);
+    w
+}
+
+#[test]
+fn closing_with_something_pending_asks_and_lists_what_is_pending() {
+    let w = asked_to_close();
+    let (mut users, mut creds) = nothing_pending();
+    let p = shown(&w, &mut users, &mut creds).unwrap();
+    assert_eq!(p.key, PromptKey::CloseQuestion);
+    assert_eq!(p.text, "Save your changes before closing?");
+    assert_eq!(p.items, "• Database media");
+    assert_eq!(p.action, "Save");
+    assert_eq!(p.alt.as_deref(), Some("Discard"));
+    assert_eq!(p.cancel, "Keep editing");
+    assert!(!p.destructive);
+}
+
+#[test]
+fn the_close_question_comes_before_any_other_question() {
+    let mut w = asked_to_close();
+    w.send(Ev::RemoveServerRequested { url: SRV.into() });
+    let (mut users, mut creds) = nothing_pending();
+    let p = shown(&w, &mut users, &mut creds).unwrap();
+    assert_eq!(p.key, PromptKey::CloseQuestion);
+}
+
+#[test]
+fn the_close_questions_buttons_are_its_three_answers() {
+    for (answer, expected) in [
+        (Answer::Action, CloseAnswer::Save),
+        (Answer::Alt, CloseAnswer::Discard),
+        (Answer::Cancel, CloseAnswer::KeepEditing),
+    ] {
+        assert_eq!(
+            outcome(&PromptKey::CloseQuestion, answer),
+            Outcome::Event(Ev::CloseQuestionAnswered { answer: expected })
+        );
+    }
+}
+
+#[test]
+fn only_a_question_that_destroys_something_has_a_destructive_button() {
+    let (mut users, mut creds) = nothing_pending();
+    let mut w = window();
+    w.send(Ev::RemoveServerRequested { url: SRV.into() });
+    assert!(shown(&w, &mut users, &mut creds).unwrap().destructive);
+
+    let mut w = window();
+    let database = w.view().databases[0].id;
+    w.send(Ev::RemoveDatabaseRequested { database });
+    assert!(shown(&w, &mut users, &mut creds).unwrap().destructive);
+
+    let view = window().view();
+    let p = pick(&Sources {
+        stop: Some("media"),
+        ..bare(&view)
+    })
+    .unwrap();
+    assert!(!p.destructive, "stopping an Update destroys nothing");
+    let p = pick(&Sources {
+        root: Some("/data/media"),
+        ..bare(&view)
+    })
+    .unwrap();
+    assert!(p.destructive);
 }

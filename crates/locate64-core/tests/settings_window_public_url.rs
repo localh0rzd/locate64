@@ -4,8 +4,8 @@
 use locate64_core::Fingerprint;
 use locate64_core::settings_window::{
     AdminAction, AdminFailure, AdminOutcome, AdminServerView, CloseAnswer, FooterButton, Platform,
-    PublicUrlAction, ServerConfigPart, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev,
+    PublicUrlAction, SaveMark, SavedKey, ServerConfigPart, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
 
 const SRV: &str = "http://srv.test";
@@ -95,6 +95,12 @@ fn get(w: &mut SettingsWindow) -> AdminAction {
     public_url_requests(&w.drain_commands()).remove(0)
 }
 
+/// Whether the Public URL is marked "Saving…".
+fn saving(w: &SettingsWindow) -> bool {
+    let key = SavedKey::PublicUrl { server: SRV.into() };
+    w.view().mark(&key) == Some(SaveMark::Saving)
+}
+
 #[test]
 fn the_section_reads_the_public_url_and_says_what_it_is_for() {
     let mut w = admin();
@@ -146,16 +152,16 @@ fn setting_it_sends_the_text_and_an_http_address_warns() {
 #[test]
 fn saving_is_told_while_a_set_is_under_way_and_not_while_reading() {
     let mut w = admin();
-    assert!(!view(&w).saving, "reading is not saving");
+    assert!(!saving(&w), "reading is not saving");
     set(&mut w, "https://a.example");
     let sent = public_url_requests(&w.drain_commands());
-    assert!(view(&w).saving);
+    assert!(saving(&w));
     answer(
         &mut w,
         &sent[0],
         Ok(state(Some("https://a.example"), false, false)),
     );
-    assert!(!view(&w).saving);
+    assert!(!saving(&w));
 }
 
 #[test]
@@ -253,7 +259,7 @@ fn typing_is_pending_and_committing_sends_once() {
         public_url_requests(&w.drain_commands()),
         vec![put("https://b.test")]
     );
-    assert!(view(&w).saving);
+    assert!(saving(&w));
     assert_eq!(view(&w).text, "https://b.test");
     assert_eq!(w.view().footer.button, FooterButton::Close);
 }

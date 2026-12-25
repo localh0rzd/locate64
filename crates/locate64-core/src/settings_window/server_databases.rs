@@ -117,8 +117,6 @@ pub struct ServerGlobalExclusionsView {
     pub read_only: bool,
     /// The Server has told the list (until then the controls are inert).
     pub loaded: bool,
-    /// A change is on its way to the Server; further edits wait for its answer.
-    pub saving: bool,
 }
 
 /// A Database definition as sent to and listed by the Server.
@@ -569,7 +567,6 @@ impl DatabasesState {
                 managed_reason: managed_by.map(ManagedBy::exclude_reason),
                 read_only: managed_by.is_some() || !loaded,
                 loaded,
-                saving: self.exclude_saving.is_some(),
             },
             databases: self
                 .order

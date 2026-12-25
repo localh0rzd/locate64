@@ -13,8 +13,8 @@ use crate::format::{
 };
 use crate::settings_admin_rows::server_of;
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AccessRuleView, AccessView,
-    AdminCall, PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AccessRuleForm, AccessRuleView,
+    AccessView, AdminCall, PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
 };
 use std::collections::BTreeMap;
 
@@ -213,6 +213,28 @@ impl Default for Form {
 }
 
 impl Form {
+    /// The form as the model holds it, while there is something in it to save:
+    /// a Subtree of a new rule, a change of an edited one.
+    fn typed(&self, access: &AccessView) -> Option<AccessRuleForm> {
+        let form = AccessRuleForm {
+            id: self.editing,
+            database: self.database(access)?.to_string(),
+            path: self.path.clone(),
+            effect: self.effect,
+            permission: self.permission,
+        };
+        let changed = match self.editing.and_then(|id| rule_of(access, id)) {
+            Some(r) => {
+                r.database != form.database
+                    || r.path.clone().unwrap_or_default() != form.path
+                    || r.effect != form.effect
+                    || r.permission != form.permission
+            }
+            None => !form.path.trim().is_empty(),
+        };
+        changed.then_some(form)
+    }
+
     /// The Database the form is about: its own choice if the Server still has
     /// it, else the filter's, else the first.
     fn database<'a>(&'a self, access: &'a AccessView) -> Option<&'a str> {
@@ -229,6 +251,8 @@ impl Form {
 #[derive(Debug, Default)]
 pub struct AccessUi {
     forms: BTreeMap<String, Form>,
+    /// Each form as the model was last told it.
+    reported: BTreeMap<String, AccessRuleForm>,
     /// The rule (Server, id) whose deletion is asked about.
     asking: Option<(String, i64)>,
 }
@@ -286,6 +310,42 @@ impl AccessUi {
             form.path.clear();
             form.editing = None;
         }
+    }
+
+    /// The reports of the forms that changed since the last ones: a form
+    /// while something was typed in it, `None` once it is as it was.
+    pub fn form_reports(&mut self, view: &ViewState) -> Vec<Ev> {
+        let mut out = Vec::new();
+        for (server, form) in &self.forms {
+            let now = server_of(view, server).and_then(|s| form.typed(&s.access));
+            if now.as_ref() == self.reported.get(server) {
+                continue;
+            }
+            match &now {
+                Some(f) => self.reported.insert(server.clone(), f.clone()),
+                None => self.reported.remove(server),
+            };
+            out.push(Ev::AccessRuleFormEdited {
+                server: server.clone(),
+                form: now,
+            });
+        }
+        out
+    }
+
+    /// Empties the forms the model was told of and has no more: they were
+    /// saved, or discarded with the rest.
+    pub fn settle_forms(&mut self, view: &ViewState) {
+        self.settle(view);
+        let forms = &mut self.forms;
+        self.reported.retain(|server, _| {
+            let held = server_of(view, server).is_some_and(|s| s.access.form.is_some());
+            if !held && let Some(form) = forms.get_mut(server) {
+                form.path.clear();
+                form.editing = None;
+            }
+            held
+        });
     }
 
     /// The lines of every administered Server, in display order.

@@ -11,8 +11,8 @@
 
 use crate::format::message_text;
 use locate64_core::settings_window::{
-    SettingsCategory, SettingsWindowEvent as Ev, ViewState, WebLinkListView, WebLinkScope,
-    WebLinksServerView,
+    SaveMark, SavedKey, SettingsCategory, SettingsWindowEvent as Ev, ViewState, WebLinkListView,
+    WebLinkScope, WebLinksServerView,
 };
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
@@ -127,6 +127,7 @@ fn list_lines(
     server: &WebLinksServerView,
     scope: WebLinkScope,
     list: &WebLinkListView,
+    saving: bool,
 ) {
     let at = |id: Option<u64>| WebLinkRef {
         server: server.url.clone(),
@@ -180,7 +181,7 @@ fn list_lines(
         out.push((
             at(None),
             WebLinkLine {
-                saving: list.saving,
+                saving,
                 note: list.error.as_ref().map(message_text).unwrap_or_default(),
                 ..line(WebLinkKind::Status, "")
             },
@@ -242,8 +243,17 @@ pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {
         if server.loading {
             continue;
         }
-        list_lines(&mut out, server, WebLinkScope::Admin, &server.admin);
-        list_lines(&mut out, server, WebLinkScope::Own, &server.own);
+        for (scope, list) in [
+            (WebLinkScope::Admin, &server.admin),
+            (WebLinkScope::Own, &server.own),
+        ] {
+            let mark = view.mark(&SavedKey::WebLinks {
+                server: server.url.clone(),
+                scope,
+            });
+            let saving = mark == Some(SaveMark::Saving);
+            list_lines(&mut out, server, scope, list, saving);
+        }
         out.push((
             own(None, None),
             line(WebLinkKind::TestPath, &server.test_path),
