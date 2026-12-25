@@ -9,10 +9,11 @@ export interface AdminResponse {
 }
 
 /**
- * The answers of the Admin calls as the host receives them, for the page's
- * own forms (a password reset the Server accepted closes its form, a refused
- * one keeps it open). The desktop's Settings window does the same by looking
- * at the events it passes to the model.
+ * The answers of the Admin calls as the host receives them, for what the
+ * page's own forms hold beside the model (an Access rule the Server accepted
+ * empties the rule form's fields, a refused one keeps them). The desktop's
+ * Settings window does the same by looking at the events it passes to the
+ * model.
  */
 export class AdminResponses {
   private listeners = new Set<(response: AdminResponse) => void>();

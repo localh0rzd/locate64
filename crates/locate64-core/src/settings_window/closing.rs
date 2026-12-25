@@ -114,6 +114,10 @@ enum PendingWork {
     /// The edited suggested Remap rules of a Server's Database.
     ServerRemapSuggestions(String, String),
     AccessRuleForm(String),
+    /// A Server's "Add User" form.
+    NewUser(String),
+    /// The password typed for a reset: Server and User.
+    PasswordReset(String, String),
     /// A change of the config file that could not be written.
     Unwritten,
 }
@@ -188,6 +192,12 @@ impl SettingsWindow {
                 .pending_access_forms()
                 .map(PendingWork::AccessRuleForm),
         );
+        pending.extend(self.admin.pending_new_users().map(PendingWork::NewUser));
+        pending.extend(
+            self.admin
+                .pending_password_resets()
+                .map(|(server, user)| PendingWork::PasswordReset(server, user)),
+        );
         if self.write_error.is_some() && self.pending_writes.is_empty() {
             pending.push(PendingWork::Unwritten);
         }
@@ -237,6 +247,14 @@ impl SettingsWindow {
             PendingWork::AccessRuleForm(server) => {
                 with("settings-pending-access-rule-form", "server", server)
             }
+            PendingWork::NewUser(server) => with("settings-pending-new-user", "server", server),
+            PendingWork::PasswordReset(server, name) => Message {
+                id: "settings-pending-password-reset",
+                args: vec![
+                    ("name", MessageArg::Text(name.clone())),
+                    ("server", MessageArg::Text(server.clone())),
+                ],
+            },
             PendingWork::Unwritten => Message::plain("settings-pending-unwritten"),
         }
     }
@@ -418,6 +436,14 @@ impl SettingsWindow {
                 self.submit_remap_suggestions(&server, &name)
             }
             PendingWork::AccessRuleForm(server) => self.submit_access_form(&server),
+            PendingWork::NewUser(server) => {
+                let (send, wait) = self.admin.submit_new_user(&server);
+                self.send_and_await_call(&server, send, wait);
+            }
+            PendingWork::PasswordReset(server, _) => {
+                let (send, wait) = self.admin.submit_password_reset(&server);
+                self.send_and_await_call(&server, send, wait);
+            }
             // the save that follows tries the write again
             PendingWork::Unwritten => {}
         }
@@ -531,11 +557,21 @@ impl SettingsWindow {
         send: Option<AdminAction>,
         wait: Option<AdminAction>,
     ) {
+        let wait = wait.map(|a| a.call());
+        self.send_and_await_call(server, send, wait);
+    }
+
+    fn send_and_await_call(
+        &mut self,
+        server: &str,
+        send: Option<AdminAction>,
+        wait: Option<AdminCall>,
+    ) {
         self.admin_call(server, send);
-        if let (Some(closing), Some(action)) = (&mut self.closing, wait) {
+        if let (Some(closing), Some(call)) = (&mut self.closing, wait) {
             closing.awaiting.push(Awaited::Admin {
                 server: server.to_string(),
-                call: action.call(),
+                call,
             });
         }
     }
@@ -569,6 +605,10 @@ impl SettingsWindow {
         call: &AdminCall,
         result: &Result<AdminOutcome, AdminFailure>,
     ) {
+        // the form's newer text went out after this answer: that one's counts
+        if self.admin.user_form_call_open(server, call) {
+            return;
+        }
         let Some(closing) = &mut self.closing else {
             return;
         };
@@ -699,6 +739,8 @@ impl SettingsWindow {
                     a.drop_form();
                 }
             }
+            PendingWork::NewUser(server) => self.admin.drop_new_user(&server),
+            PendingWork::PasswordReset(server, _) => self.admin.drop_password_reset(&server),
             // listed last: the Databases are as written by now, but for the
             // removals
             PendingWork::Unwritten => self.give_up_unwritten(),

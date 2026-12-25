@@ -1193,6 +1193,8 @@ pub fn message_text(message: &Message) -> String {
         "settings-pending-remap-suggestions" => format!("The suggested Remap rules of {} on {}", arg_text(&message.args, "database"), arg_text(&message.args, "server")),
         "settings-pending-database-form" => format!("The Database form for {}", arg_text(&message.args, "server")),
         "settings-pending-access-rule-form" => format!("The Access rule form for {}", arg_text(&message.args, "server")),
+        "settings-pending-new-user" => format!("The new User form for {}", arg_text(&message.args, "server")),
+        "settings-pending-password-reset" => format!("The new password for {} on {}", arg_text(&message.args, "name"), arg_text(&message.args, "server")),
         "settings-pending-unwritten" => "Changes that could not be written".into(),
         "settings-history-error-limit" => "Enter a number from 0 to 1000.".into(),
         "settings-thumbnails-error-limit" => "Enter a size from 1 to 10000 MB.".into(),

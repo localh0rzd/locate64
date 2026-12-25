@@ -6,8 +6,16 @@ A typed password stays in memory only as long as its form: it goes when the form
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core tests for both forms: pending, Save, refusal, Discard, the User gone, certificate change, several Servers; the password is in no `Debug` output
-- [ ] The random model knows the events
-- [ ] The web reports them, with tests; both forms keep their text while another category is shown
+- [x] Core tests for both forms: pending, Save, refusal, Discard, the User gone, certificate change, several Servers; the password is in no `Debug` output
+- [x] The random model knows the events
+- [x] The web reports them, with tests; both forms keep their text while another category is shown
+
+## Comments
+
+- Opening "Reset password" on another User drops the password typed for the first one without asking, as before.
+- A refusal of a form in a category that is not shown (the footer's Save pressed elsewhere) is question 3 of ticket 11.
+- The view hands a typed password back to the web as a `Secret`, so the input can be drawn again after another category.
+- One call per form and User is open at a time; a newer password asked for with Save or the form's button waits for its answer. It is still sent when the Admin then presses × and chooses "Keep editing": Save was pressed. Nothing on the form says that it waits, and the web's Admin calls have no timeout, so it waits as long as the browser does.
+- Add User sent again with another password after the first was accepted ends in "A User with that name exists."; the User has the first password.

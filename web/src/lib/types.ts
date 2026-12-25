@@ -855,12 +855,28 @@ export interface PublicUrlView {
   error: Message | null;
 }
 
+export interface NewUserForm {
+  name: string;
+  password: string;
+}
+
+export interface PasswordResetForm {
+  user: string;
+  password: string;
+}
+
 export interface AdminServerView {
   server: string;
   users: AdminUserView[];
   loading: boolean;
   error: Message | null;
   pending_delete: string | null;
+  /** The "Add User" form as last reported, and why it was refused. */
+  new_user: NewUserForm | null;
+  new_user_error: Message | null;
+  /** The open "Reset password" form. */
+  password_reset: PasswordResetForm | null;
+  password_reset_error: Message | null;
   /** Who the Access rules can be edited for: the Guest first, then the Users. */
   access_principals: AccessPrincipal[];
   guest_access: GuestAccessView;

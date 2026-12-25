@@ -5,10 +5,10 @@ use crate::common;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessRuleForm, AdminAction, AdminCall,
     AdminFailure, AdminOutcome, AdminServerView, CloseAnswer, DatabaseRowId, FieldId, FooterButton,
-    MessageArg, Platform, RootRowId, ServerDatabase, ServerDatabaseAction as Db,
-    ServerDatabaseForm, ServerDatabaseSpec, ServerDatabaseView, ServerFieldProblem,
-    ServerGlobalExclusions, ServerRemapSuggestion, ServerRootSpec, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    ListedUser, MessageArg, NewUserForm, PasswordResetForm, Platform, RootRowId, Secret,
+    ServerDatabase, ServerDatabaseAction as Db, ServerDatabaseForm, ServerDatabaseSpec,
+    ServerDatabaseView, ServerFieldProblem, ServerGlobalExclusions, ServerRemapSuggestion,
+    ServerRootSpec, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 use locate64_core::{Fingerprint, TransformPreset};
 
@@ -1727,4 +1727,498 @@ fn deleting_another_database_keeps_the_forms_reason() {
     assert_eq!(reason(&w), Some("settings-databases-error-name"));
     delete(&mut w);
     assert_eq!(reason(&w), Some("settings-databases-error-name"));
+}
+
+// The Add User and Reset password forms.
+
+const SECRET: &str = "hunter2-never-shown";
+
+fn list_users(w: &mut SettingsWindow, names: &[&str]) {
+    let users = names
+        .iter()
+        .map(|n| ListedUser {
+            name: n.to_string(),
+            is_admin: *n == "root",
+            disabled: false,
+            managed: Default::default(),
+        })
+        .collect();
+    respond(w, AdminCall::ListUsers, Ok(AdminOutcome::Users(users)));
+}
+
+fn users_window() -> SettingsWindow {
+    let mut w = admin_window();
+    list_users(&mut w, &["root", "ann", "bo"]);
+    w.drain_commands();
+    w
+}
+
+fn new_user(w: &mut SettingsWindow, name: &str, password: &str) {
+    w.send(Ev::AdminUserFormEdited {
+        server: SRV.into(),
+        form: Some(NewUserForm {
+            name: name.into(),
+            password: Secret::new(password),
+        }),
+    });
+}
+
+fn reset_form(w: &mut SettingsWindow, user: &str, password: &str) {
+    w.send(Ev::AdminPasswordFormEdited {
+        server: SRV.into(),
+        form: Some(PasswordResetForm {
+            user: user.into(),
+            password: Secret::new(password),
+        }),
+    });
+}
+
+fn create_call(name: &str) -> AdminCall {
+    AdminCall::CreateUser { name: name.into() }
+}
+
+fn reset_call(name: &str) -> AdminCall {
+    AdminCall::ResetPassword { name: name.into() }
+}
+
+fn create_action(name: &str, password: &str) -> AdminAction {
+    AdminAction::CreateUser {
+        name: name.into(),
+        password: Secret::new(password),
+    }
+}
+
+fn reset_action(name: &str, password: &str) -> AdminAction {
+    AdminAction::ResetPassword {
+        name: name.into(),
+        password: Secret::new(password),
+    }
+}
+
+fn new_user_view(w: &SettingsWindow) -> Option<(String, Option<&'static str>)> {
+    let s = server(w);
+    let error = s.new_user_error.map(|m| m.id);
+    s.new_user.map(|f| (f.name, error))
+}
+
+fn reset_view(w: &SettingsWindow) -> Option<(String, Option<&'static str>)> {
+    let s = server(w);
+    let error = s.password_reset_error.map(|m| m.id);
+    s.password_reset.map(|f| (f.user, error))
+}
+
+#[test]
+fn typed_user_forms_are_pending_and_listed_without_the_password() {
+    let mut w = users_window();
+    new_user(&mut w, "", "");
+    reset_form(&mut w, "ann", "");
+    assert_eq!(button(&w), FooterButton::Close);
+    assert_eq!(reset_view(&w), Some(("ann".into(), None)), "open, empty");
+    new_user(&mut w, "carol", "");
+    assert_eq!(button(&w), FooterButton::Save);
+    new_user(&mut w, "", SECRET);
+    assert_eq!(button(&w), FooterButton::Save);
+    reset_form(&mut w, "ann", SECRET);
+    w.send(Ev::CloseRequested);
+    let lines = w.view().close_question.unwrap().pending;
+    let ids: Vec<&str> = lines.iter().map(|m| m.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "settings-pending-new-user",
+            "settings-pending-password-reset"
+        ]
+    );
+    assert_eq!(
+        lines[1].args,
+        [
+            ("name", MessageArg::Text("ann".into())),
+            ("server", MessageArg::Text(SRV.into())),
+        ]
+    );
+}
+
+#[test]
+fn the_footer_sends_the_user_forms_once_and_closes_after_the_answers() {
+    let mut w = users_window();
+    new_user(&mut w, " carol ", SECRET);
+    reset_form(&mut w, "ann", "n3w");
+    w.send(Ev::FooterPressed);
+    assert_eq!(
+        calls(&w.drain_commands()),
+        [create_action("carol", SECRET), reset_action("ann", "n3w")]
+    );
+    w.send(Ev::FooterPressed);
+    assert!(w.drain_commands().is_empty());
+    respond(&mut w, create_call("carol"), Ok(AdminOutcome::Done));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    respond(&mut w, reset_call("ann"), Ok(AdminOutcome::Done));
+    assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(new_user_view(&w), None);
+    assert_eq!(reset_view(&w), None);
+}
+
+#[test]
+fn a_forms_own_button_pressed_twice_sends_once() {
+    let mut w = users_window();
+    new_user(&mut w, "carol", "pw");
+    reset_form(&mut w, "ann", "n3w");
+    for _ in 0..2 {
+        w.send(Ev::AdminUserCreateRequested {
+            server: SRV.into(),
+            name: "carol".into(),
+            password: Secret::new("pw"),
+        });
+        w.send(Ev::AdminPasswordResetRequested {
+            server: SRV.into(),
+            name: "ann".into(),
+            password: Secret::new("n3w"),
+        });
+    }
+    assert_eq!(calls(&w.drain_commands()).len(), 2);
+}
+
+#[test]
+fn refusals_keep_each_form_its_reason_and_the_window() {
+    let mut w = users_window();
+    // a name without a password is refused before sending
+    new_user(&mut w, "carol", "");
+    reset_form(&mut w, "ann", "n3w");
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()), [reset_action("ann", "n3w")]);
+    let empty = Some("settings-admin-error-password-empty");
+    assert_eq!(new_user_view(&w), Some(("carol".into(), empty)));
+    respond(&mut w, reset_call("ann"), Err(AdminFailure::Unreachable));
+    // the Users listed again do not take the reasons with them
+    list_users(&mut w, &["root", "ann", "bo"]);
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(new_user_view(&w), Some(("carol".into(), empty)));
+    assert_eq!(
+        reset_view(&w),
+        Some(("ann".into(), Some("settings-admin-error-unreachable")))
+    );
+    assert_eq!(server(&w).error, None, "said at the forms only");
+    assert_eq!(button(&w), FooterButton::Save);
+    // the reason goes with the text
+    new_user(&mut w, "", "");
+    assert_eq!(new_user_view(&w), Some((String::new(), None)));
+    reset_form(&mut w, "ann", "");
+    assert_eq!(reset_view(&w), Some(("ann".into(), None)));
+}
+
+#[test]
+fn the_servers_refusal_of_a_new_user_keeps_what_was_typed() {
+    let mut w = users_window();
+    new_user(&mut w, "ann", "pw");
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    respond(&mut w, create_call("ann"), Err(AdminFailure::UserExists));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(
+        new_user_view(&w),
+        Some(("ann".into(), Some("settings-admin-error-user-exists")))
+    );
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()), [create_action("ann", "pw")]);
+}
+
+#[test]
+fn a_form_typed_in_after_sending_outlives_the_answer() {
+    let mut w = users_window();
+    new_user(&mut w, "carol", "pw");
+    w.send(Ev::FooterPressed);
+    w.drain_commands();
+    new_user(&mut w, "dora", "pw");
+    respond(&mut w, create_call("carol"), Ok(AdminOutcome::Done));
+    assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+    assert_eq!(new_user_view(&w), Some(("dora".into(), None)));
+}
+
+#[test]
+fn discard_drops_the_user_forms_and_sends_nothing() {
+    let mut w = users_window();
+    new_user(&mut w, "carol", SECRET);
+    reset_form(&mut w, "ann", SECRET);
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Discard);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert_eq!(new_user_view(&w), None);
+    assert_eq!(reset_view(&w), None);
+    // closed the other way, too
+    new_user(&mut w, "carol", SECRET);
+    w.send(Ev::SettingsClosed);
+    assert_eq!(new_user_view(&w), None);
+}
+
+#[test]
+fn a_password_reset_goes_with_its_user_and_every_form_with_the_sign_in() {
+    let mut w = users_window();
+    new_user(&mut w, "carol", "pw");
+    reset_form(&mut w, "ann", "n3w");
+    list_users(&mut w, &["root", "bo"]);
+    assert_eq!(reset_view(&w), None);
+    assert!(new_user_view(&w).is_some());
+    respond(&mut w, AdminCall::ListUsers, Err(AdminFailure::NotSignedIn));
+    assert_eq!(button(&w), FooterButton::Close);
+    assert!(w.view().admin.is_none());
+}
+
+#[test]
+fn a_changed_certificate_lets_the_user_forms_be_sent_again() {
+    after_certificate_change(|w| new_user(w, "carol", "pw"));
+    after_certificate_change(|w| reset_form(w, "ann", "n3w"));
+}
+
+#[test]
+fn each_server_has_its_own_user_forms() {
+    const OTHER: &str = "http://other.test";
+    let doc = format!(
+        "[servers.\"{SRV}\"]\nusername = \"admin\"\n[servers.\"{OTHER}\"]\nusername = \"admin\"\n"
+    );
+    let platform = Platform {
+        admin_servers: vec![SRV.into(), OTHER.into()],
+        ..Platform::default()
+    };
+    let mut w = SettingsWindow::new(&doc, platform).unwrap();
+    for url in [SRV, OTHER] {
+        w.send(Ev::AdminUserFormEdited {
+            server: url.into(),
+            form: Some(NewUserForm {
+                name: "carol".into(),
+                password: Secret::new(url),
+            }),
+        });
+    }
+    w.send(Ev::FooterPressed);
+    let mut passwords: Vec<String> = calls(&w.drain_commands())
+        .into_iter()
+        .map(|a| match a {
+            AdminAction::CreateUser { password, .. } => password.expose().to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    passwords.sort();
+    assert_eq!(passwords, [OTHER, SRV]);
+}
+
+#[test]
+fn a_typed_password_is_in_no_debug_output() {
+    let mut w = users_window();
+    let event = Ev::AdminUserFormEdited {
+        server: SRV.into(),
+        form: Some(NewUserForm {
+            name: "carol".into(),
+            password: Secret::new(SECRET),
+        }),
+    };
+    assert!(!format!("{event:?}").contains(SECRET));
+    w.send(event);
+    reset_form(&mut w, "ann", SECRET);
+    w.send(Ev::CloseRequested);
+    assert!(!format!("{:?}", w.view()).contains(SECRET));
+    answer(&mut w, CloseAnswer::Save);
+    assert!(!format!("{:?}", w.drain_commands()).contains(SECRET));
+    respond(&mut w, create_call("carol"), Err(AdminFailure::UserExists));
+    assert!(!format!("{:?}", w.view()).contains(SECRET));
+}
+
+/// Both forms, as one: type a password, press the form's button, and the call
+/// that goes out.
+struct Form {
+    type_in: fn(&mut SettingsWindow, &str),
+    button: fn(&mut SettingsWindow, &str),
+    call: AdminCall,
+    action: fn(&str) -> AdminAction,
+    error: fn(&SettingsWindow) -> Option<&'static str>,
+}
+
+fn user_forms() -> [Form; 2] {
+    [
+        Form {
+            type_in: |w, pw| new_user(w, "carol", pw),
+            button: |w, pw| {
+                w.send(Ev::AdminUserCreateRequested {
+                    server: SRV.into(),
+                    name: "carol".into(),
+                    password: Secret::new(pw),
+                })
+            },
+            call: create_call("carol"),
+            action: |pw| create_action("carol", pw),
+            error: |w| new_user_view(w).and_then(|v| v.1),
+        },
+        Form {
+            type_in: |w, pw| reset_form(w, "ann", pw),
+            button: |w, pw| {
+                w.send(Ev::AdminPasswordResetRequested {
+                    server: SRV.into(),
+                    name: "ann".into(),
+                    password: Secret::new(pw),
+                })
+            },
+            call: reset_call("ann"),
+            action: |pw| reset_action("ann", pw),
+            error: |w| reset_view(w).and_then(|v| v.1),
+        },
+    ]
+}
+
+/// What a Server says to the second of two sends.
+fn second_refusal(form: &Form) -> (AdminFailure, &'static str) {
+    match form.call {
+        AdminCall::CreateUser { .. } => {
+            (AdminFailure::UserExists, "settings-admin-error-user-exists")
+        }
+        _ => (AdminFailure::ServerError, "settings-admin-error-server"),
+    }
+}
+
+/// `pw1` is on its way, `pw2` typed over it and Save pressed.
+fn sent_and_typed_over(form: &Form) -> SettingsWindow {
+    let mut w = users_window();
+    (form.type_in)(&mut w, "pw1");
+    w.send(Ev::FooterPressed);
+    assert_eq!(calls(&w.drain_commands()), [(form.action)("pw1")]);
+    (form.type_in)(&mut w, "pw2");
+    w.send(Ev::CloseRequested);
+    answer(&mut w, CloseAnswer::Save);
+    assert_eq!(calls(&w.drain_commands()), [], "one call at a time");
+    w
+}
+
+#[test]
+fn a_text_typed_over_a_sent_one_follows_it_and_its_refusal_is_not_lost() {
+    for form in user_forms() {
+        let mut w = sent_and_typed_over(&form);
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        let commands = w.drain_commands();
+        assert!(calls(&commands).contains(&(form.action)("pw2")));
+        assert!(!commands.contains(&Cmd::CloseWindow));
+        let (failure, reason) = second_refusal(&form);
+        respond(&mut w, form.call.clone(), Err(failure));
+        assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+        assert_eq!((form.error)(&w), Some(reason));
+        assert_eq!(server(&w).error, None);
+        assert_eq!(button(&w), FooterButton::Save);
+    }
+}
+
+#[test]
+fn the_newer_text_is_sent_after_a_refusal_and_the_save_waits_for_it() {
+    for form in user_forms() {
+        let mut w = sent_and_typed_over(&form);
+        respond(&mut w, form.call.clone(), Err(AdminFailure::Unreachable));
+        let commands = w.drain_commands();
+        assert_eq!(calls(&commands), [(form.action)("pw2")]);
+        assert!(!commands.contains(&Cmd::CloseWindow));
+        assert_eq!(server(&w).error, None);
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    }
+}
+
+#[test]
+fn the_forms_button_asks_for_the_newer_text_too() {
+    for form in user_forms() {
+        let mut w = users_window();
+        (form.type_in)(&mut w, "pw1");
+        (form.button)(&mut w, "pw1");
+        (form.type_in)(&mut w, "pw2");
+        (form.button)(&mut w, "pw2");
+        assert_eq!(calls(&w.drain_commands()), [(form.action)("pw1")]);
+        respond(&mut w, form.call.clone(), Err(AdminFailure::Unreachable));
+        assert_eq!(calls(&w.drain_commands()), [(form.action)("pw2")]);
+    }
+}
+
+#[test]
+fn a_newer_text_nothing_asked_for_is_not_sent() {
+    for form in user_forms() {
+        // typed over, not submitted
+        let mut w = users_window();
+        (form.type_in)(&mut w, "pw1");
+        (form.button)(&mut w, "pw1");
+        (form.type_in)(&mut w, "pw2");
+        w.drain_commands();
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        assert!(!calls(&w.drain_commands()).contains(&(form.action)("pw2")));
+        assert_eq!(button(&w), FooterButton::Save);
+        // submitted, then typed over again: that is not what was asked for
+        let mut w = sent_and_typed_over(&form);
+        (form.type_in)(&mut w, "pw3");
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        let sent = calls(&w.drain_commands());
+        assert!(!sent.iter().any(|a| a.call() == form.call), "{sent:?}");
+        // submitted, then discarded
+        let mut w = sent_and_typed_over(&form);
+        w.send(Ev::CloseRequested);
+        answer(&mut w, CloseAnswer::Discard);
+        w.drain_commands();
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        let sent = calls(&w.drain_commands());
+        assert!(!sent.iter().any(|a| a.call() == form.call), "{sent:?}");
+    }
+}
+
+#[test]
+fn typed_again_while_the_call_is_open_after_a_discard_waits_its_turn() {
+    for form in user_forms() {
+        let mut w = users_window();
+        (form.type_in)(&mut w, "pw1");
+        (form.button)(&mut w, "pw1");
+        w.send(Ev::CloseRequested);
+        answer(&mut w, CloseAnswer::Discard);
+        w.drain_commands();
+        (form.type_in)(&mut w, "pw2");
+        w.send(Ev::FooterPressed);
+        assert_eq!(calls(&w.drain_commands()), []);
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        assert!(calls(&w.drain_commands()).contains(&(form.action)("pw2")));
+    }
+}
+
+#[test]
+fn a_changed_certificate_between_the_two_sends_keeps_the_newer_text() {
+    for form in user_forms() {
+        let pin = Fingerprint::parse(&"aa".repeat(32)).unwrap();
+        let toml = format!("tls_fingerprint = \"{pin}\"\n");
+        let mut w = admin_window_with(&toml);
+        list_users(&mut w, &["root", "ann", "bo"]);
+        (form.type_in)(&mut w, "pw1");
+        (form.button)(&mut w, "pw1");
+        (form.type_in)(&mut w, "pw2");
+        w.send(Ev::FooterPressed);
+        w.drain_commands();
+        certificate_changes(&mut w);
+        assert!(!w.drain_commands().contains(&Cmd::CloseWindow));
+        assert_eq!(button(&w), FooterButton::Save);
+        w.send(Ev::FooterPressed);
+        assert_eq!(calls(&w.drain_commands()), [(form.action)("pw2")]);
+        respond(&mut w, form.call.clone(), Ok(AdminOutcome::Done));
+        assert!(w.drain_commands().contains(&Cmd::CloseWindow));
+    }
+}
+
+#[test]
+fn a_form_that_takes_the_reason_clears_the_sections() {
+    let mut w = users_window();
+    w.send(Ev::AdminUserCreateRequested {
+        server: SRV.into(),
+        name: String::new(),
+        password: Secret::new(""),
+    });
+    assert!(server(&w).error.is_some());
+    new_user(&mut w, "carol", "");
+    w.send(Ev::FooterPressed);
+    assert_eq!(server(&w).error, None);
+    assert!(new_user_view(&w).unwrap().1.is_some());
+}
+
+fn certificate_changes(w: &mut SettingsWindow) {
+    let pin = |byte: &str| Fingerprint::parse(&byte.repeat(32)).unwrap();
+    w.send(Ev::CertificateChanged {
+        url: SRV.into(),
+        pinned: pin("aa"),
+        presented: pin("bb"),
+    });
 }

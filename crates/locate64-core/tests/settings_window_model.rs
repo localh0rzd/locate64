@@ -19,13 +19,14 @@
 use crate::common;
 use locate64_core::settings_window::{
     AccessEffect, AccessPermission, AccessRuleForm, AdminCall, AdminFailure, AdminOutcome,
-    CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, PickTarget, Platform,
-    RootRowId, SaveMark, ScheduleFailure, ScheduleRequest, ScheduleSetting, ScheduleStatus, Secret,
-    ServerConfigPart, ServerDatabase, ServerDatabaseAction, ServerDatabaseForm, ServerDatabaseSpec,
-    ServerRemapSuggestion, ServerRootSpec, SettingsCategory, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme, WebLinkField,
-    WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
-    history_limit_from_text, language_from_text, theme_from_text, thumbnail_settings_from_text,
+    CloseAnswer, DatabaseRowId, ExcludePreset, FieldId, FooterButton, ListedUser, NewUserForm,
+    PasswordResetForm, PickTarget, Platform, RootRowId, SaveMark, ScheduleFailure, ScheduleRequest,
+    ScheduleSetting, ScheduleStatus, Secret, ServerConfigPart, ServerDatabase,
+    ServerDatabaseAction, ServerDatabaseForm, ServerDatabaseSpec, ServerRemapSuggestion,
+    ServerRootSpec, SettingsCategory, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, Theme, WebLinkField, WebLinkFieldError, WebLinkProblem,
+    WebLinkScope, WebLinkText, WebLinksFailure, history_limit_from_text, language_from_text,
+    theme_from_text, thumbnail_settings_from_text,
 };
 use locate64_core::{Config, TransformPreset, WebLinkRule};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1131,11 +1132,66 @@ impl Model {
         }
     }
 
+    /// The "Add User" and "Reset password" forms: typed, closed, sent by
+    /// their buttons; the Users listed, at times without one of them.
+    fn user_forms_step(&mut self) {
+        let server = SERVER.to_string();
+        let name = ["", "ann", "carol"][self.rng.below(3)].to_string();
+        let password = Secret::new(["", "hunter2"][self.rng.below(2)]);
+        match self.rng.below(6) {
+            0 | 1 => {
+                let form = (self.rng.below(4) > 0).then_some(NewUserForm { name, password });
+                self.send(Ev::AdminUserFormEdited { server, form });
+            }
+            2 | 3 => {
+                let form = (self.rng.below(4) > 0).then_some(PasswordResetForm {
+                    user: name,
+                    password,
+                });
+                self.send(Ev::AdminPasswordFormEdited { server, form });
+            }
+            4 => {
+                let ev = if self.rng.chance(50) {
+                    Ev::AdminUserCreateRequested {
+                        server,
+                        name,
+                        password,
+                    }
+                } else {
+                    Ev::AdminPasswordResetRequested {
+                        server,
+                        name,
+                        password,
+                    }
+                };
+                self.send(ev);
+            }
+            _ => {
+                let users = ["ann", "carol"]
+                    .iter()
+                    .filter(|_| self.rng.chance(80))
+                    .map(|n| ListedUser {
+                        name: n.to_string(),
+                        is_admin: false,
+                        disabled: false,
+                        managed: Default::default(),
+                    })
+                    .collect();
+                self.send(Ev::AdminResponded {
+                    server,
+                    call: AdminCall::ListUsers,
+                    result: Ok(AdminOutcome::Users(users)),
+                });
+            }
+        }
+        assert!(!format!("{:?}", self.w.view()).contains("hunter2"));
+    }
+
     fn step(&mut self) {
         self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(63);
+        let pick = self.rng.below(64);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -1727,6 +1783,7 @@ impl Model {
                 }
             }
             62 => self.list_suggestions(),
+            63 => self.user_forms_step(),
             36 => self.send(Ev::FooterPressed),
             37 => self.send(Ev::CloseRequested),
             38 => {

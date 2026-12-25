@@ -21,6 +21,9 @@
 //! disable / enable switch `AdminUserDisabledSet`; its "Reset password" form
 //! `AdminPasswordResetRequested`; its delete button `AdminUserDeleteRequested`,
 //! then the confirmation `AdminUserDeleteConfirmed` / `AdminUserDeleteCancelled`.
+//! The web's two forms are also reported while they are typed in
+//! (`AdminUserFormEdited`, `AdminPasswordFormEdited`): what they hold is
+//! pending work.
 
 use super::Secret;
 use super::access::{AccessAction, AccessState, AccessView, DatabasePreview, ListedRule};
@@ -49,6 +52,214 @@ pub struct ListedUser {
     pub disabled: bool,
     /// What overwrites each of the User's settings on restart.
     pub managed: ManagedUser,
+}
+
+/// What the Admin typed into the "Add User" form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub struct NewUserForm {
+    /// The name typed.
+    pub name: String,
+    /// The password typed.
+    pub password: Secret,
+}
+
+/// What the Admin typed into the "Reset password" form of a User.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub struct PasswordResetForm {
+    /// The User whose form is open.
+    pub user: String,
+    /// The password typed.
+    pub password: Secret,
+}
+
+/// A User form the window holds for its host.
+trait UserForm: Clone + PartialEq {
+    /// Something was typed in.
+    fn has_content(&self) -> bool;
+    /// The call that sends the form; it says which User it is for.
+    fn call(&self) -> AdminCall;
+    fn password(&self) -> &Secret;
+}
+
+impl UserForm for NewUserForm {
+    fn has_content(&self) -> bool {
+        !self.name.trim().is_empty() || !self.password.expose().is_empty()
+    }
+
+    fn call(&self) -> AdminCall {
+        AdminCall::CreateUser {
+            name: self.name.trim().to_string(),
+        }
+    }
+
+    fn password(&self) -> &Secret {
+        &self.password
+    }
+}
+
+impl UserForm for PasswordResetForm {
+    fn has_content(&self) -> bool {
+        !self.password.expose().is_empty()
+    }
+
+    fn call(&self) -> AdminCall {
+        AdminCall::ResetPassword {
+            name: self.user.clone(),
+        }
+    }
+
+    fn password(&self) -> &Secret {
+        &self.password
+    }
+}
+
+/// A call a form was sent with, not answered yet: at most one per User.
+struct OpenCall {
+    call: AdminCall,
+    /// The password it carries; forgotten when the form is closed.
+    sent: Option<Secret>,
+    /// The form's newer text was submitted meanwhile: it goes after the answer.
+    asked: bool,
+}
+
+/// A User form, why it was last refused, and its calls on the way.
+struct HeldForm<F> {
+    form: Option<F>,
+    error: Option<Message>,
+    open: Vec<OpenCall>,
+}
+
+impl<F> Default for HeldForm<F> {
+    fn default() -> Self {
+        HeldForm {
+            form: None,
+            error: None,
+            open: Vec::new(),
+        }
+    }
+}
+
+/// What an answer means for a form.
+#[derive(PartialEq, Eq)]
+enum FormAnswer {
+    /// The section's: not the form's call, or not about what it holds now.
+    Section,
+    /// The form's refusal, said at the form.
+    Refused,
+    /// The newer text, submitted meanwhile, is to be sent.
+    SendNewer,
+}
+
+impl<F: UserForm> HeldForm<F> {
+    /// The form changed; `None` when it was closed.
+    fn edited(&mut self, form: Option<F>) {
+        // the same form reported again: what was asked for still stands
+        if self.form == form {
+            return;
+        }
+        let Some(form) = form else {
+            return self.close();
+        };
+        // the reason goes with the text
+        if !form.has_content() {
+            self.error = None;
+        }
+        // what was submitted is no longer what the form holds
+        for o in &mut self.open {
+            o.asked = false;
+        }
+        self.form = Some(form);
+    }
+
+    fn has_content(&self) -> bool {
+        self.form.as_ref().is_some_and(F::has_content)
+    }
+
+    fn close(&mut self) {
+        self.form = None;
+        self.error = None;
+        for o in &mut self.open {
+            o.sent = None;
+            o.asked = false;
+        }
+    }
+
+    fn drop_empty(&mut self) {
+        if !self.has_content() {
+            self.close();
+        }
+    }
+
+    /// The form's call that is on its way, if one is.
+    fn open_call(&self) -> Option<AdminCall> {
+        let call = self.form.as_ref()?.call();
+        self.open.iter().any(|o| o.call == call).then_some(call)
+    }
+
+    /// `call` is to be sent with `password`: whether it goes out now. While
+    /// the form's call for that User is open, a newer password waits for the
+    /// answer and the same one is not sent twice.
+    fn submitted(&mut self, call: AdminCall, password: &Secret) -> bool {
+        let of_form = self
+            .form
+            .as_ref()
+            .is_some_and(|f| f.call() == call && f.password() == password);
+        if !of_form {
+            return true;
+        }
+        self.error = None;
+        if let Some(o) = self.open.iter_mut().find(|o| o.call == call) {
+            o.asked = o.sent.as_ref() != Some(password);
+            return false;
+        }
+        self.open.push(OpenCall {
+            call,
+            sent: Some(password.clone()),
+            asked: false,
+        });
+        true
+    }
+
+    /// Takes the reason, when there is a form to say it at.
+    fn refused(&mut self, reason: &Message) -> bool {
+        if self.form.is_some() {
+            self.error = Some(reason.clone());
+        }
+        self.form.is_some()
+    }
+
+    fn answered(
+        &mut self,
+        call: &AdminCall,
+        result: &Result<AdminOutcome, AdminFailure>,
+    ) -> FormAnswer {
+        let Some(i) = self.open.iter().position(|o| o.call == *call) else {
+            return FormAnswer::Section;
+        };
+        let answered = self.open.remove(i);
+        let Some(form) = self.form.as_ref().filter(|f| f.call() == *call) else {
+            return FormAnswer::Section;
+        };
+        if answered.sent.as_ref() == Some(form.password()) {
+            if matches!(result, Ok(AdminOutcome::Done)) {
+                self.close();
+                return FormAnswer::Section;
+            }
+            self.error = Some(problem(result.clone()));
+            FormAnswer::Refused
+        } else if answered.asked {
+            FormAnswer::SendNewer
+        } else {
+            FormAnswer::Section
+        }
+    }
+
+    /// The calls that were open get no answer.
+    fn calls_lost(&mut self) {
+        self.open.clear();
+    }
 }
 
 /// A call to the Guest access switch. Besides the call itself the host reads
@@ -402,6 +613,14 @@ pub struct AdminServerView {
     pub error: Option<Message>,
     /// The User whose deletion awaits the Admin's confirmation.
     pub pending_delete: Option<String>,
+    /// The "Add User" form, as the host last reported it.
+    pub new_user: Option<NewUserForm>,
+    /// Why it was refused (`settings-admin-error-*`).
+    pub new_user_error: Option<Message>,
+    /// The open "Reset password" form, as the host last reported it.
+    pub password_reset: Option<PasswordResetForm>,
+    /// Why it was refused (`settings-admin-error-*`).
+    pub password_reset_error: Option<Message>,
     /// Who the Access rules can be edited for: the Guest first, then the
     /// listed Users.
     pub access_principals: Vec<AccessPrincipal>,
@@ -478,6 +697,8 @@ struct ServerState {
     loading: bool,
     error: Option<Message>,
     pending_delete: Option<String>,
+    new_user: HeldForm<NewUserForm>,
+    password_reset: HeldForm<PasswordResetForm>,
     access: AccessState,
     databases: DatabasesState,
     credentials: CredentialsState,
@@ -900,6 +1121,8 @@ impl AdminSection {
                 s.access.drop_form();
             }
             s.databases.drop_empty_remaps();
+            s.new_user.drop_empty();
+            s.password_reset.drop_empty();
         }
     }
 
@@ -908,6 +1131,8 @@ impl AdminSection {
             s.databases.drop_form();
             s.databases.drop_remaps();
             s.access.drop_form();
+            s.new_user.close();
+            s.password_reset.close();
         }
     }
 
@@ -943,6 +1168,10 @@ impl AdminSection {
                     loading: s.loading,
                     error: s.error.clone(),
                     pending_delete: s.pending_delete.clone(),
+                    new_user: s.new_user.form.clone(),
+                    new_user_error: s.new_user.error.clone(),
+                    password_reset: s.password_reset.form.clone(),
+                    password_reset_error: s.password_reset.error.clone(),
                     access_principals: std::iter::once(AccessPrincipal::Guest)
                         .chain(
                             s.users
@@ -976,6 +1205,8 @@ impl AdminSection {
             state.public_url.forget_open_calls();
             state.databases.calls_lost();
             state.access.calls_lost();
+            state.new_user.calls_lost();
+            state.password_reset.calls_lost();
         }
     }
 
@@ -1090,6 +1321,105 @@ impl AdminSection {
         g.ask_set(enabled)
     }
 
+    /// The "Add User" form changed; `None` when it was closed.
+    pub(super) fn new_user_edited(&mut self, server: &str, form: Option<NewUserForm>) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.new_user.edited(form);
+        }
+    }
+
+    /// The "Reset password" form changed; `None` when it was closed.
+    pub(super) fn password_reset_edited(&mut self, server: &str, form: Option<PasswordResetForm>) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.password_reset.edited(form);
+        }
+    }
+
+    /// The Servers whose "Add User" form holds text.
+    pub(super) fn pending_new_users(&self) -> impl Iterator<Item = String> {
+        self.servers
+            .iter()
+            .filter(|(_, s)| s.new_user.has_content())
+            .map(|(url, _)| url.clone())
+    }
+
+    /// The Servers and Users with a password typed for a reset.
+    pub(super) fn pending_password_resets(&self) -> impl Iterator<Item = (String, String)> {
+        self.servers.iter().filter_map(|(url, s)| {
+            let form = s.password_reset.form.as_ref().filter(|f| f.has_content())?;
+            Some((url.clone(), form.user.clone()))
+        })
+    }
+
+    /// Submits the "Add User" form, or closes it when it is empty: the call to
+    /// send, and the one whose answer a close waits for (the one open already,
+    /// if there is one). A refused form stays.
+    pub(super) fn submit_new_user(
+        &mut self,
+        server: &str,
+    ) -> (Option<AdminAction>, Option<AdminCall>) {
+        self.submit_user_form(
+            server,
+            |s| &mut s.new_user,
+            |admin, f| admin.create(server, &f.name, f.password),
+        )
+    }
+
+    /// The same for the "Reset password" form.
+    pub(super) fn submit_password_reset(
+        &mut self,
+        server: &str,
+    ) -> (Option<AdminAction>, Option<AdminCall>) {
+        self.submit_user_form(
+            server,
+            |s| &mut s.password_reset,
+            |admin, f| admin.reset_password(server, &f.user, f.password),
+        )
+    }
+
+    fn submit_user_form<F: UserForm>(
+        &mut self,
+        server: &str,
+        held: fn(&mut ServerState) -> &mut HeldForm<F>,
+        send: impl FnOnce(&mut Self, F) -> Option<AdminAction>,
+    ) -> (Option<AdminAction>, Option<AdminCall>) {
+        let Some(state) = self.servers.get_mut(server) else {
+            return (None, None);
+        };
+        held(state).drop_empty();
+        let Some(form) = held(state).form.clone() else {
+            return (None, None);
+        };
+        let action = send(self, form);
+        let wait = self
+            .servers
+            .get_mut(server)
+            .and_then(|s| held(s).open_call());
+        (action, wait)
+    }
+
+    /// A User form sent `call` (or its newer text, just now) and has no answer.
+    pub(super) fn user_form_call_open(&self, server: &str, call: &AdminCall) -> bool {
+        self.servers.get(server).is_some_and(|s| {
+            let new_user = s.new_user.open.iter();
+            new_user
+                .chain(&s.password_reset.open)
+                .any(|o| o.call == *call)
+        })
+    }
+
+    pub(super) fn drop_new_user(&mut self, server: &str) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.new_user.close();
+        }
+    }
+
+    pub(super) fn drop_password_reset(&mut self, server: &str) {
+        if let Some(s) = self.servers.get_mut(server) {
+            s.password_reset.close();
+        }
+    }
+
     pub(super) fn create(
         &mut self,
         server: &str,
@@ -1098,19 +1428,30 @@ impl AdminSection {
     ) -> Option<AdminAction> {
         let state = self.servers.get_mut(server)?;
         let name = name.trim();
-        if name.is_empty() {
-            state.error = Some(Message::plain("settings-admin-error-name-empty"));
+        let missing = if name.is_empty() {
+            Some("settings-admin-error-name-empty")
+        } else if password.expose().is_empty() {
+            Some("settings-admin-error-password-empty")
+        } else {
+            None
+        };
+        if let Some(id) = missing {
+            let reason = Message::plain(id);
+            state.error = (!state.new_user.refused(&reason)).then_some(reason);
             return None;
         }
-        if password.expose().is_empty() {
-            state.error = Some(Message::plain("settings-admin-error-password-empty"));
-            return None;
-        }
-        state.error = None;
-        Some(AdminAction::CreateUser {
+        let action = AdminAction::CreateUser {
             name: name.to_string(),
             password,
-        })
+        };
+        state.error = None;
+        let send = match &action {
+            AdminAction::CreateUser { password, .. } => {
+                state.new_user.submitted(action.call(), password)
+            }
+            _ => true,
+        };
+        send.then_some(action)
     }
 
     pub(super) fn set_disabled(
@@ -1142,19 +1483,27 @@ impl AdminSection {
         password: Secret,
     ) -> Option<AdminAction> {
         let state = self.servers.get_mut(server)?;
-        if password.expose().is_empty() {
-            state.error = Some(Message::plain("settings-admin-error-password-empty"));
+        let refusal = if password.expose().is_empty() {
+            Some(Message::plain("settings-admin-error-password-empty"))
+        } else {
+            state.managed(name).password.map(ManagedBy::user_reason)
+        };
+        if let Some(reason) = refusal {
+            state.error = (!state.password_reset.refused(&reason)).then_some(reason);
             return None;
         }
-        if let Some(by) = state.managed(name).password {
-            state.error = Some(by.user_reason());
-            return None;
-        }
-        state.error = None;
-        Some(AdminAction::ResetPassword {
+        let action = AdminAction::ResetPassword {
             name: name.to_string(),
             password,
-        })
+        };
+        state.error = None;
+        let send = match &action {
+            AdminAction::ResetPassword { password, .. } => {
+                state.password_reset.submitted(action.call(), password)
+            }
+            _ => true,
+        };
+        send.then_some(action)
     }
 
     pub(super) fn delete_requested(&mut self, server: &str, name: &str) {
@@ -1260,9 +1609,23 @@ impl AdminSection {
         if matches!(call, AdminCall::ListUsers) {
             state.loading = false;
         }
-        match result {
+        // each form is sent with its own kind of call
+        let new_user = state.new_user.answered(call, &result);
+        let reset = state.password_reset.answered(call, &result);
+        let at_form = [&new_user, &reset]
+            .iter()
+            .any(|a| **a != FormAnswer::Section);
+        let mut next = match result {
             Ok(AdminOutcome::Users(users)) => {
                 state.users = users;
+                let gone = state
+                    .password_reset
+                    .form
+                    .as_ref()
+                    .is_some_and(|f| !state.users.iter().any(|u| u.name == f.user));
+                if gone {
+                    state.password_reset.close();
+                }
                 // a User who was deleted meanwhile has no sessions and tokens to manage
                 let gone = state
                     .credentials
@@ -1283,10 +1646,17 @@ impl AdminSection {
                 vec![AdminAction::ListUsers]
             }
             other => {
-                state.error = Some(problem(other));
+                state.error = (!at_form).then(|| problem(other));
                 Vec::new()
             }
+        };
+        if new_user == FormAnswer::SendNewer {
+            next.extend(self.submit_new_user(server).0);
         }
+        if reset == FormAnswer::SendNewer {
+            next.extend(self.submit_password_reset(server).0);
+        }
+        next
     }
 
     /// The Databases state of an administered Server.

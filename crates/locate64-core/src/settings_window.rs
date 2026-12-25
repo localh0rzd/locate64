@@ -47,8 +47,8 @@ pub use access::{
 };
 pub use admin::{
     AccessPrincipal, AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView,
-    AdminUserView, AdminView, GuestAccessAction, GuestAccessView, ListedUser, PublicUrlAction,
-    PublicUrlView,
+    AdminUserView, AdminView, GuestAccessAction, GuestAccessView, ListedUser, NewUserForm,
+    PasswordResetForm, PublicUrlAction, PublicUrlView,
 };
 use admin::{AdminSection, problem};
 use closing::Closing;
@@ -259,9 +259,11 @@ pub struct StoredPreferences {
 ///
 /// With the `json` feature (the wasm boundary only) `Serialize` writes the
 /// plain value, because a command that carries a secret must reach the host
-/// that sends it to the Server; it exposes the value, so nothing else should
-/// enable the feature or serialize a `Secret` into a log or a view.
-#[derive(Clone, PartialEq, Eq)]
+/// that sends it to the Server, and so must a User form the Admin is typing in,
+/// which the view gives back to the input it came from. It exposes the value,
+/// so nothing else should enable the feature or serialize a `Secret` into a
+/// log or a view.
+#[derive(Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Deserialize, serde::Serialize))]
 pub struct Secret(String);
 
@@ -1271,6 +1273,22 @@ pub enum SettingsWindowEvent {
         name: String,
         /// Their password.
         password: Secret,
+    },
+    /// Admin: the "Add User" form changed (on every change), or was closed
+    /// (`None`). What it holds is pending until it is submitted or dropped.
+    AdminUserFormEdited {
+        /// The Server's base URL.
+        server: String,
+        /// What it holds.
+        form: Option<NewUserForm>,
+    },
+    /// Admin: the "Reset password" form of a User was opened or changed, or
+    /// was closed (`None`).
+    AdminPasswordFormEdited {
+        /// The Server's base URL.
+        server: String,
+        /// What it holds.
+        form: Option<PasswordResetForm>,
     },
     /// Admin: a User is to be disabled or enabled.
     AdminUserDisabledSet {
@@ -3581,6 +3599,12 @@ impl SettingsWindow {
             } => {
                 let action = self.admin.create(&server, &name, password);
                 self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminUserFormEdited { server, form } => {
+                self.admin.new_user_edited(&server, form)
+            }
+            SettingsWindowEvent::AdminPasswordFormEdited { server, form } => {
+                self.admin.password_reset_edited(&server, form)
             }
             SettingsWindowEvent::AdminUserDisabledSet {
                 server,

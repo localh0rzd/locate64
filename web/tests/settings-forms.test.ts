@@ -368,3 +368,107 @@ describe.skipIf(!built)("the suggested Remap rules editor: typing, refusals and 
     expect(puts(requests).map((r) => r.body)).toEqual([{ rules: [{ from: "/srv/docs", to: "/mine" }, theirs] }]);
   });
 });
+
+describe.skipIf(!built)("the User forms are pending work", () => {
+  const USERS = [
+    { name: "root", is_admin: true, disabled: false, managed: {} },
+    { name: "alice", is_admin: false, disabled: false, managed: {} },
+  ];
+  const users =
+    (create: () => ReturnType<Route> = () => json({}, 201)): Route =>
+    (r: Request) => {
+      if (r.path === "api/v1/users" && r.method === "GET") return json(USERS);
+      if (r.path === "api/v1/users" && r.method === "POST") return create();
+      if (r.path === "api/v1/users/alice" && r.method === "PATCH") return { status: 204 };
+      return server()(r);
+    };
+  const section = () => screen.getByRole("region", { name: "Users" });
+  const field = (label: string) => within(section()).getByLabelText(label) as HTMLInputElement;
+  const put = async (label: string, value: string) => {
+    await fireEvent.input(field(label), { target: { value } });
+    await settle();
+  };
+  const press = async (name: string, at = 0) => {
+    await fireEvent.click(within(section()).getAllByRole("button", { name }).at(at)!);
+    await settle();
+  };
+  const openUsers = (route = users()) => openSettings({ admin: true, category: "Server", route });
+  const sent = (requests: Request[]) => requests.filter((r) => r.method === "POST" || r.method === "PATCH");
+
+  it("keeps both forms' text while another category is shown, and the footer's Save sends them", async () => {
+    const { requests, back } = await openUsers();
+    await press("Reset password", 1); // alice's, below root's
+    expect(footerButton().textContent).toBe("Close");
+    await put("New password", "n3w");
+    await put("New User name", "carol");
+    await put("Password", "s3cret");
+    expect(footerButton().textContent).toBe("Save");
+    await nav("General");
+    await settle();
+    await nav("Server");
+    await settle();
+    expect([field("New User name").value, field("Password").value, field("New password").value]).toEqual(["carol", "s3cret", "n3w"]);
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(sent(requests).map((r) => r.body)).toEqual([{ name: "carol", password: "s3cret" }, { password: "n3w" }]);
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("lists them in the close question without the passwords, and Discard drops them", async () => {
+    const { requests, back } = await openUsers();
+    await press("Reset password", 1); // alice's, below root's
+    await put("New password", "hidden-1");
+    await put("Password", "hidden-2");
+    await fireEvent.keyDown(field("Password"), { key: "Escape" });
+    await settle();
+    const question = screen.getByRole("alertdialog");
+    expect(question.textContent).toContain("The new User form for");
+    expect(question.textContent).toContain("The new password for alice on");
+    expect(question.textContent).not.toContain("hidden-");
+    await fireEvent.click(within(question).getByRole("button", { name: "Discard" }));
+    await settle();
+    expect(back).toHaveBeenCalledOnce();
+    expect(sent(requests)).toHaveLength(0);
+    expect(field("Password").value).toBe("");
+    expect(within(section()).queryByLabelText("New password")).toBeNull();
+  });
+
+  it("stays with the reason and the text when the footer's Save is refused", async () => {
+    const { back } = await openUsers(users(() => json({ code: "user_exists" }, 409)));
+    await put("New User name", "alice");
+    await put("Password", "pw");
+    await fireEvent.click(footerButton());
+    await settle();
+    expect(within(section()).getByRole("alert").textContent).toBe("A User with that name exists.");
+    expect([field("New User name").value, field("Password").value]).toEqual(["alice", "pw"]);
+    expect(back).not.toHaveBeenCalled();
+    expect(footerButton().textContent).toBe("Save");
+  });
+
+  it("says at the reset form why the reset was refused, and keeps the password", async () => {
+    const { back } = await openUsers((r) => (r.method === "PATCH" ? json({ code: "not_found" }, 404) : users()(r)));
+    await press("Reset password", 1); // alice's, below root's
+    await put("New password", "n3w");
+    await fireEvent.click(footerButton());
+    await settle();
+    const row = screen.getByText("alice", { selector: "strong" }).closest("li")!;
+    expect(within(row).getByRole("alert").textContent).toBe("The Server does not know that User.");
+    expect(field("New password").value).toBe("n3w");
+    expect(back).not.toHaveBeenCalled();
+  });
+
+  it("keeps the browser from filling in the new User's name", async () => {
+    await openUsers();
+    expect(field("New User name").autocomplete).toBe("off");
+  });
+
+  it("drops the typed password with Cancel", async () => {
+    await openUsers();
+    await press("Reset password", 1); // alice's, below root's
+    await put("New password", "n3w");
+    await press("Cancel");
+    expect(footerButton().textContent).toBe("Close");
+    await press("Reset password", 1); // alice's, below root's
+    expect(field("New password").value).toBe("");
+  });
+});

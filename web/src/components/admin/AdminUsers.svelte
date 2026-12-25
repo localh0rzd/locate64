@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { getContext, onMount } from "svelte";
-  import { ADMIN_RESPONSES, type AdminResponses } from "../../lib/admin-responses";
   import { m, t } from "../../lib/i18n.svelte";
   import InlineConfirm from "../InlineConfirm.svelte";
   import SaveMark from "../SaveMark.svelte";
@@ -9,11 +7,18 @@
   let { view, send }: { view: AdminServerView; send: (e: ModelEvent) => void } = $props();
   const server = $derived(view.server);
 
-  let name = $state("");
-  let password = $state("");
-  /** The User whose password-reset form is open, and what was typed. */
-  let resetting = $state<string | null>(null);
-  let resetPassword = $state("");
+  // The model holds both forms: what is typed counts as pending, and is drawn again after another category.
+  const name = $derived(view.new_user?.name ?? "");
+  const password = $derived(view.new_user?.password ?? "");
+
+  function typed(form: { name: string; password: string }) {
+    send({ AdminUserFormEdited: { server, form } });
+  }
+
+  /** The "Reset password" form of a User: opened or typed in, or closed (`null`). */
+  function resetForm(form: { user: string; password: string } | null) {
+    send({ AdminPasswordFormEdited: { server, form } });
+  }
 
   function create(e: SubmitEvent) {
     e.preventDefault();
@@ -22,25 +27,8 @@
 
   function reset(e: SubmitEvent, user: string) {
     e.preventDefault();
-    send({ AdminPasswordResetRequested: { server, name: user, password: resetPassword } });
+    send({ AdminPasswordResetRequested: { server, name: user, password: view.password_reset?.password ?? "" } });
   }
-
-  function closeReset() {
-    resetting = null;
-    resetPassword = "";
-  }
-
-  // What the Server accepted empties its form (a created User, a password reset); a refused or failed call keeps what was typed.
-  const responses = getContext<Pick<AdminResponses, "subscribe"> | undefined>(ADMIN_RESPONSES);
-  onMount(() =>
-    responses?.subscribe((r) => {
-      if (!("Ok" in r.result) || r.server !== server || typeof r.call !== "object") return;
-      if ("CreateUser" in r.call) {
-        name = "";
-        password = "";
-      } else if ("ResetPassword" in r.call && r.call.ResetPassword.name === resetting) closeReset();
-    }),
-  );
 </script>
 
 <section aria-labelledby={`users-title-${server}`}>
@@ -62,7 +50,7 @@
         <button type="button" disabled={!user.can_disable} onclick={() => send({ AdminUserDisabledSet: { server, name: user.name, disabled: !user.disabled } })}>
           {user.disabled ? t("ui-admin-user-enable") : t("ui-admin-user-disable")}
         </button>
-        <button type="button" disabled={!user.can_reset_password} onclick={() => { resetting = user.name; resetPassword = ""; }}>{t("ui-admin-user-reset")}</button>
+        <button type="button" disabled={!user.can_reset_password} onclick={() => resetForm({ user: user.name, password: "" })}>{t("ui-admin-user-reset")}</button>
         <button type="button" disabled={!user.can_delete} onclick={() => send({ AdminUserDeleteRequested: { server, name: user.name } })}>{t("ui-admin-user-delete")}</button>
         </div>
         {#each [user.disabled_managed_reason, user.password_managed_reason, user.delete_managed_reason] as reason}
@@ -73,20 +61,22 @@
             {t("ui-admin-user-delete-confirm", { name: user.name })}
           </InlineConfirm>
         {/if}
-        {#if resetting === user.name}
+        {#if view.password_reset?.user === user.name}
           <form class="inline-form" onsubmit={(e) => reset(e, user.name)}>
-            <label>{t("ui-admin-new-password")} <input type="password" autocomplete="new-password" value={resetPassword} oninput={(e) => (resetPassword = e.currentTarget.value)} /></label>
+            <label>{t("ui-admin-new-password")} <input type="password" autocomplete="new-password" value={view.password_reset.password} oninput={(e) => resetForm({ user: user.name, password: e.currentTarget.value })} /></label>
             <button type="submit" class="accent">{t("ui-admin-user-reset")}</button>
-            <button type="button" onclick={closeReset}>{t("ui-cancel")}</button>
+            <button type="button" onclick={() => resetForm(null)}>{t("ui-cancel")}</button>
           </form>
+          {#if view.password_reset_error}<p class="query-error" role="alert">{m(view.password_reset_error)}</p>{/if}
         {/if}
       </li>
     {/each}
   </ul>
   <form class="inline-form" onsubmit={create}>
-    <label>{t("ui-admin-new-user")} <input value={name} oninput={(e) => (name = e.currentTarget.value)} /></label>
-    <label>{t("ui-admin-password")} <input type="password" autocomplete="new-password" value={password} oninput={(e) => (password = e.currentTarget.value)} /></label>
+    <label>{t("ui-admin-new-user")} <input autocomplete="off" value={name} oninput={(e) => typed({ name: e.currentTarget.value, password })} /></label>
+    <label>{t("ui-admin-password")} <input type="password" autocomplete="new-password" value={password} oninput={(e) => typed({ name, password: e.currentTarget.value })} /></label>
     <button type="submit" class="accent">{t("ui-admin-user-add")}</button>
   </form>
+  {#if view.new_user_error}<p class="query-error" role="alert">{m(view.new_user_error)}</p>{/if}
   <button type="button" class="start" onclick={() => send({ AdminUsersRequested: { server } })}>{t("ui-settings-tokens-reload")}</button>
 </section>
