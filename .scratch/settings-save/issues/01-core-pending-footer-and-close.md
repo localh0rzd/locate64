@@ -49,3 +49,4 @@ This replaces the current close, which commits valid typed text and drops forms 
   - The inline forms live in the hosts, which report every change with `ServerDatabaseFormEdited` / `AccessRuleFormEdited` (`None` on Cancel) and close their form when the view's goes from `Some` to `None`. 05 and 06 wire this.
   - "Not signed in" during Save keeps the window open, but the Server's section goes, and a form typed in it with it.
   - Not tracked: the suggested Remap rules editor in the admin section, and the text of a form's per-Root "add exclusion" field.
+- 2026-12-25, final review: a new Access rule counts as pending only once a path is typed, although a rule without one (the whole Database) is complete. Intended: Save would otherwise create a rule for a whole Database out of a choice made in passing.
